@@ -345,6 +345,7 @@ pub fn hot_event_index(name: &str) -> Option<usize> {
 #[derive(Debug, Clone)]
 pub struct ModifierDef {
     pub name: String,
+    pub(crate) empty_marker: bool,
     pub stacking: StackingType,
     pub has_explicit_stacking: bool,
     pub count: Option<DynamicFloatSpec>,
@@ -353,6 +354,8 @@ pub struct ModifierDef {
     pub life_time: Option<DynamicFloatSpec>,
     pub life_step_moment: String,
     pub behavior_flags: FxHashSet<String>,
+    pub target_select_restrict: Option<Value>,
+    pub target_select_restrict_type: String,
     pub status_type: String,
     pub can_dispel: Option<bool>,
     pub use_snapshot_entity: bool,
@@ -378,6 +381,7 @@ impl Default for ModifierDef {
     fn default() -> Self {
         Self {
             name: String::new(),
+            empty_marker: false,
             stacking: StackingType::Unique,
             has_explicit_stacking: false,
             count: None,
@@ -386,6 +390,8 @@ impl Default for ModifierDef {
             life_time: None,
             life_step_moment: "TurnEnd".to_string(),
             behavior_flags: FxHashSet::default(),
+            target_select_restrict: None,
+            target_select_restrict_type: String::new(),
             status_type: String::new(),
             can_dispel: None,
             use_snapshot_entity: false,
@@ -499,6 +505,8 @@ impl ModifierDef {
             return def;
         };
 
+        // prune_modifier_value retains the top-level keys, including emptied callback lists.
+        def.empty_marker = map.is_empty();
         if let Some(s) = map.get("Stacking").and_then(Value::as_str) {
             def.stacking = StackingType::from_str_name(s);
             def.has_explicit_stacking = true;
@@ -519,6 +527,10 @@ impl ModifierDef {
             if !lsm.is_empty() {
                 def.life_step_moment = lsm.to_string();
             }
+        }
+        def.target_select_restrict = map.get("TargetSelectRestrict").cloned();
+        if let Some(kind) = map.get("TargetSelectRestrictType").and_then(Value::as_str) {
+            def.target_select_restrict_type = kind.to_owned();
         }
         if let Some(Value::Array(flags)) = map.get("BehaviorFlagList") {
             for f in flags {
@@ -560,10 +572,17 @@ impl ModifierDef {
                                 .and_then(Value::as_str)
                                 .unwrap_or("None");
                             if rtype.is_empty() || rtype == "None" {
-                                // TurnBasedGameData omits non-zero initial values for ReadInfo=None floats.
-                                match fh {
-                                    -905709724 => def.default_dynamic_floats.push((fh, 0.5)),
-                                    -2027692504 => def.default_dynamic_floats.push((fh, -1.0)),
+                                // ReadInfo=None does not distinguish an absent value from a known zero.
+                                match (name, fh) {
+                                    (_, -905709724) => def.default_dynamic_floats.push((fh, 0.5)),
+                                    // 4.8.0 actions.raw.jsonl:22388, k5680 modifier.defaults[6,13,14].
+                                    ("MMonster_W5_Gluttony_00_Part2_Game", -2027692504) => {
+                                        def.default_dynamic_floats.push((fh, -1.0))
+                                    }
+                                    // Skill06 uses these defaults; Skill07 supplies explicit reductions.
+                                    ("MMonster_W5_Gluttony_00_Part2_Game", 598450421 | -2143069028) => {
+                                        def.default_dynamic_floats.push((fh, 0.0))
+                                    }
                                     _ => {}
                                 }
                             }
@@ -2703,6 +2722,26 @@ impl CompiledAbilityBundle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn round_default_is_local_to_the_game_modifier() {
+        let game = "MMonster_W5_Gluttony_00_Part2_Game";
+        for (key, initial) in [
+            ("MDF_Round", -1.0),
+            ("MDF_ChanceReducePerElation", 0.0),
+            ("MDF_ChanceReduceMax", 0.0),
+        ] {
+            let hash = dotnet_hash(key);
+            let mut data = serde_json::json!({"DynamicValues":{"Floats":{
+                (hash.to_string()):{"ReadInfo":{"Type":"None","Index":0}}
+            }}});
+            let defaults = |name, data: &Value| ModifierDef::from_json(name, data).default_dynamic_floats;
+            assert_eq!(defaults(game, &data), [(hash, initial)]);
+            assert!(defaults("MMonster_W5_Gluttony_00_Part2_Game_HPPreShow", &data).is_empty());
+            data["DynamicValues"]["Floats"][hash.to_string()]["Value"] = serde_json::json!(0.4);
+            assert!(defaults(game, &data).is_empty());
+        }
+    }
 
     #[test]
     fn test_compile_ability_json_and_postfix() {

@@ -1,0 +1,12 @@
+{
+  "challengeHistory": [{"group_id":1038,"maze_id":5701,"stage_id":30128011,"tierce":false,"node":1,"avatar_ids":[1511,1503],"relic_count":12,"selected_buff_id":null,"outcome":"Win","reason":"DarkTeamDestroyCheck/WaitForTurnEnd/OnListenCharacterDie","progress":{"MemoryOfChaos":{"wave_turns":[1,1],"avatar_deaths":[],"incapacitated":[]}}}],
+  "steps": [
+    {"anchor":{"wave":1,"turn":1,"actor":"UID_1501","spawn":2,"action":3,"window":"Primary","occurrence":0},"command":{"Cast":{"actor":"UID_1501","kind":"Basic","skill_key":"Skill01","targets":["Monster_1003010"]}}},
+    {"anchor":{"wave":1,"turn":2,"actor":"UID_1506","spawn":1,"action":4,"window":"Primary","occurrence":1},"command":{"Cast":{"actor":"UID_1506","kind":"Basic","skill_key":"Skill01","targets":["Monster_1003010"]}}},
+    {"anchor":{"wave":2,"turn":3,"actor":"UID_1501","spawn":2,"action":9,"window":"Insert","occurrence":2},"command":{"Cast":{"actor":"UID_1501","kind":"Basic","skill_key":"Skill01","targets":["Monster_1003010"]}}},
+    {"anchor":{"wave":2,"turn":4,"actor":"UID_1506","spawn":1,"action":10,"window":"Primary","occurrence":3},"command":{"Cast":{"actor":"UID_1506","kind":"Basic","skill_key":"Skill01","targets":["Monster_1003010"]}}},
+    {"anchor":{"wave":2,"turn":5,"actor":"UID_1501","spawn":2,"action":11,"window":"Primary","occurrence":4},"command":{"Cast":{"actor":"UID_1501","kind":"Basic","skill_key":"Skill01","targets":["Monster_1003010"]}}},
+    {"anchor":{"wave":2,"turn":5,"actor":"UID_1501","spawn":2,"action":12,"window":"AfterAction","occurrence":5},"command":"Wait"},
+    {"anchor":{"wave":2,"turn":5,"actor":"UID_1501","spawn":2,"action":12,"window":"AfterTurn","occurrence":6},"command":"Wait"}
+  ]
+}

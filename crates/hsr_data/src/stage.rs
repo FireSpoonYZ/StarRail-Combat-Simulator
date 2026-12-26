@@ -169,6 +169,826 @@ pub struct CompiledStageSpec {
     pub has_cycle_aha_extra_turn: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeakTier {
+    Knight,
+    King,
+    Extreme,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChallengeCondition {
+    TurnsAtMost,
+    DeathsAtMost,
+    RoundsLeftAtLeast,
+    TotalScoreAtLeast,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChallengeTarget {
+    pub id: i64,
+    pub condition: ChallengeCondition,
+    pub threshold: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PeakRules {
+    pub stage_id: i64,
+    pub group_id: i64,
+    pub level_id: i64,
+    pub knight_ids: Vec<i64>,
+    pub knight_stages: Vec<i64>,
+    pub knight_cycle_limit: u32,
+    pub knight_targets: Vec<ChallengeTarget>,
+    pub tier: PeakTier,
+    pub battle_event_id: i64,
+    pub cycle_limit: u32,
+    pub rage_window_cycles: u32,
+    pub reset_cycle_gauge_on_wave_switch: bool,
+    pub tag_buff_ids: Vec<i64>,
+    pub selectable_buff_ids: Vec<i64>,
+    pub targets: Vec<ChallengeTarget>,
+    pub wave_count: usize,
+    /// (monster ID, phase count) for each required appearance, not its summoned parts.
+    pub final_wave: Vec<(i64, usize)>,
+}
+
+impl PeakRules {
+    pub fn validate_selection(&self, selected: Option<i64>) -> Result<(), String> {
+        match (self.tier, selected) {
+            (PeakTier::Knight, None) => Ok(()),
+            (PeakTier::King | PeakTier::Extreme, Some(id))
+                if self.selectable_buff_ids.contains(&id) =>
+            {
+                Ok(())
+            }
+            _ => Err(format!(
+                "stage {}: invalid selectedBuffId {selected:?}, options {:?}",
+                self.stage_id, self.selectable_buff_ids
+            )),
+        }
+    }
+}
+
+fn invalid_rule(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+fn challenge_row<'a>(
+    tables: &'a mut ExcelTables,
+    file: &str,
+    key: &str,
+    id: i64,
+) -> io::Result<&'a Value> {
+    let rows = tables
+        .read_excel_rows(file)
+        .map_err(|e| invalid_rule(format!("{file}: {e}")))?;
+    let mut matched = rows.iter().filter(|row| row[key].as_i64() == Some(id));
+    let row = matched
+        .next()
+        .ok_or_else(|| invalid_rule(format!("{file}: missing {key} {id}")))?;
+    if matched.next().is_some() {
+        return Err(invalid_rule(format!("{file}: duplicate {key} {id}")));
+    }
+    Ok(row)
+}
+
+fn rule_id(row: &Value, key: &str) -> io::Result<i64> {
+    row[key]
+        .as_i64()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| invalid_rule(format!("missing or invalid {key}")))
+}
+
+fn rule_ids(row: &Value, key: &str) -> io::Result<Vec<i64>> {
+    let Some(list) = row[key].as_array().filter(|list| !list.is_empty()) else {
+        return Err(invalid_rule(format!("missing or empty {key}")));
+    };
+    let mut ids = Vec::with_capacity(list.len());
+    for value in list {
+        let Some(id) = value.as_i64().filter(|id| *id > 0 && !ids.contains(id)) else {
+            return Err(invalid_rule(format!("invalid or duplicate ID in {key}")));
+        };
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+fn rule_count(value: &Value, key: &str) -> io::Result<u32> {
+    value
+        .as_u64()
+        .and_then(|n| n.try_into().ok())
+        .ok_or_else(|| invalid_rule(format!("missing or invalid {key}")))
+}
+
+fn has_event(row: &Value, key: &str, stage_id: i64) -> bool {
+    row[key]
+        .as_array()
+        .is_some_and(|ids| ids.iter().any(|id| id.as_i64() == Some(stage_id)))
+}
+
+fn peak_target(tables: &mut ExcelTables, id: i64) -> io::Result<ChallengeTarget> {
+    let row = challenge_row(tables, "BattleTargetConfig.json", "ID", id)?;
+    if row["Type"] != "ChallengeTarget" || row["ParamType"] != "LessEqual" || row["IconNum"] != 1 {
+        return Err(invalid_rule(format!("unsupported BattleTargetConfig {id}")));
+    }
+    let (condition, threshold) = match row["AbilityName"].as_str() {
+        Some(name) if name.starts_with("BattleTarget_TurnLimit_PeakBattle_") => {
+            let limit = rule_count(&row["TargetParam"], "TargetParam")?;
+            let name = name.to_owned();
+            let graph = tables.read_rel_json(
+                "Config/ConfigAbility/BattleEventAbility_ChallengePeakBattle.json",
+            )?;
+            let ability = graph["AbilityList"]
+                .as_array()
+                .and_then(|list| list.iter().find(|ab| ab["Name"] == name))
+                .ok_or_else(|| invalid_rule(format!("missing Peak target ability {name}")))?;
+            let callbacks = &ability["Modifiers"][format!("Modifier_{name}")]["_CallbackList"];
+            let binding = &callbacks[0]["CallbackConfig"][0];
+            let task = &callbacks[1]["CallbackConfig"][0];
+            let predicate = &task["Predicate"]["PredicateList"][0];
+            let write = &task["SuccessTaskList"][0];
+            if callbacks[0]["Event"] != "OnCreate"
+                || binding["AbilityName"] != name
+                || binding["BattleTargetIDKey"] != "_BattleTargetKey"
+                || callbacks[1]["Event"] != "OnListenTurnEnd"
+                || predicate["$type"] != "RPG.GameCore.ByIsBattleEventEntity"
+                || predicate["TargetType"]["Alias"] != "CurrentTurnOwnerEntity"
+                || predicate["ExpectSubType"] != "BattleVersusBarWarningEvent"
+                || write["$type"] != "RPG.GameCore.SetBattleTargetProgress"
+                || write["BattleTargetID"]["PostfixExpr"]["DynamicHashes"]
+                    != json!([dotnet_hash("_BattleTargetKey")])
+                || write["ModifyValue"]["FixedValue"]["Value"] != 1
+            {
+                return Err(invalid_rule(format!("unsupported Peak turn target {id}")));
+            }
+            (ChallengeCondition::TurnsAtMost, limit)
+        }
+        // TextMapCHS 2308537234688475763: no character incapacitated (zero is omitted).
+        Some("BattleTarget_DeathCount") if row["TargetName"]["Hash"] == 2308537234688475763_u64 => {
+            (ChallengeCondition::DeathsAtMost, 0)
+        }
+        _ => {
+            return Err(invalid_rule(format!(
+                "unsupported BattleTargetConfig ability {id}"
+            )))
+        }
+    };
+    Ok(ChallengeTarget {
+        id,
+        condition,
+        threshold: Some(threshold),
+    })
+}
+
+/// Resolve the actual stage binding. Normal and extreme kings may use the same monster ID.
+pub fn load_peak_rules(
+    tables: &mut ExcelTables,
+    stage: &CompiledStageSpec,
+) -> io::Result<PeakRules> {
+    let stage_id = stage.stage_id;
+    let err = |key: &str| {
+        invalid_rule(format!(
+            "Peak stage {stage_id}: missing or inconsistent {key}"
+        ))
+    };
+    let normal = tables
+        .read_excel_rows("ChallengePeakConfig.json")?
+        .iter()
+        .find(|row| has_event(row, "EventIDList", stage_id))
+        .cloned();
+    let hard = tables
+        .read_excel_rows("ChallengePeakBossConfig.json")?
+        .iter()
+        .find(|row| has_event(row, "HardEventIDList", stage_id))
+        .cloned();
+    let (level, extreme) = match (normal, hard) {
+        (Some(row), None) => (row, false),
+        (None, Some(row)) => (row, true),
+        _ => {
+            return Err(err(
+                "ChallengePeakConfig/ChallengePeakBossConfig stage binding",
+            ))
+        }
+    };
+    let level_id = rule_id(&level, "ID")?;
+    let group = tables
+        .read_excel_rows("ChallengePeakGroupConfig.json")?
+        .iter()
+        .find(|row| row["BossLevelID"] == level_id || has_event(row, "PreLevelIDList", level_id))
+        .ok_or_else(|| err("ChallengePeakGroupConfig"))?;
+    let group_id = rule_id(group, "ID")?;
+    let knight_ids = rule_ids(group, "PreLevelIDList")?;
+    let mut knight_stages = Vec::new();
+    let mut knight_target_ids = Vec::new();
+    for &id in &knight_ids {
+        let knight = challenge_row(tables, "ChallengePeakConfig.json", "ID", id)?;
+        let stages = rule_ids(knight, "EventIDList")?;
+        let targets = rule_ids(knight, "NormalTargetList")?;
+        if stages.len() != 1 || (!knight_target_ids.is_empty() && knight_target_ids != targets) {
+            return Err(err("knight stages/targets"));
+        }
+        knight_stages.push(stages[0]);
+        knight_target_ids = targets;
+    }
+    // 4.8 uses one countdown config for all three knights, not the king's limit.
+    let mut knight_event = None;
+    for id in &knight_stages {
+        let event = tables
+            .stages
+            .as_ref()
+            .and_then(|stages| stages.get(id))
+            .and_then(|s| s["StageConfigData"].as_array())
+            .and_then(|data| {
+                data.iter()
+                    .find(|row| row["BFLIFKBEOPJ"] == "_CreateBattleEvent")
+            })
+            .and_then(|row| row["MNDFOPKBHKP"].as_str())
+            .and_then(|value| value.parse::<i64>().ok())
+            .ok_or_else(|| err("knight _CreateBattleEvent"))?;
+        if knight_event
+            .replace(event)
+            .is_some_and(|prior| prior != event)
+        {
+            return Err(err("different knight countdown bindings"));
+        }
+    }
+    let knight_clock = knight_event
+        .and_then(|id| tables.battle_events.as_ref()?.get(&id))
+        .ok_or_else(|| err("knight countdown"))?;
+    let knight_cycle_limit =
+        rule_count(&knight_clock["ParamList"][1]["Value"], "knight cycle limit")?;
+    if knight_cycle_limit == 0
+        || knight_clock["EventSubType"] != "BattleVersusBarWarningEvent"
+        || !knight_clock["AbilityList"].as_array().is_some_and(|list| {
+            list.iter()
+                .any(|name| name == "BattleEventAbility_ChallengePeakBattle_CountDown")
+        })
+    {
+        return Err(err("knight ChallengePeakBattle_CountDown"));
+    }
+    let knight_targets = knight_target_ids
+        .into_iter()
+        .map(|id| peak_target(tables, id))
+        .collect::<io::Result<_>>()?;
+    let tier = match (knight_ids.contains(&level_id), extreme) {
+        (true, false) => PeakTier::Knight,
+        (false, false) => PeakTier::King,
+        (false, true) => PeakTier::Extreme,
+        _ => return Err(err("HardEventIDList")),
+    };
+    let tag_buff_ids = rule_ids(&level, if extreme { "HardTagList" } else { "TagList" })?;
+    let selectable_buff_ids = if tier == PeakTier::Knight {
+        Vec::new()
+    } else {
+        let boss = challenge_row(tables, "ChallengePeakBossConfig.json", "ID", level_id)?;
+        rule_ids(boss, "BuffList")?
+    };
+    let target_ids = if extreme {
+        vec![rule_id(&level, "HardTarget")?]
+    } else {
+        rule_ids(&level, "NormalTargetList")?
+    };
+    let targets = target_ids
+        .into_iter()
+        .map(|id| peak_target(tables, id))
+        .collect::<io::Result<_>>()?;
+    let tags = resolve_maze_buff_abilities(tables, &tag_buff_ids)?;
+    if tags.len() != tag_buff_ids.len()
+        || !stage.stage_affix_abilities.starts_with(&tags)
+        || resolve_maze_buff_abilities(tables, &selectable_buff_ids)?.len()
+            != selectable_buff_ids.len()
+    {
+        return Err(err("MazeBuff bindings"));
+    }
+    let battle_event_id = stage
+        .stage_config_data
+        .get("_CreateBattleEvent")
+        .and_then(|s| s.parse::<i64>().ok())
+        .ok_or_else(|| err("_CreateBattleEvent"))?;
+    let event = stage
+        .battle_events
+        .iter()
+        .find(|be| be.battle_event_id == battle_event_id)
+        .ok_or_else(|| err("BattleEventConfig"))?;
+    if event.event_sub_type != "BattleVersusBarWarningEvent"
+        || event.effective_speed <= 0.0
+        || !event
+            .ability_list
+            .iter()
+            .any(|s| s == "BattleEventAbility_ChallengePeakBattle_CountDown")
+    {
+        return Err(err("ChallengePeakBattle_CountDown"));
+    }
+    let raw = tables
+        .battle_events
+        .as_ref()
+        .and_then(|m| m.get(&battle_event_id))
+        .ok_or_else(|| err("BattleEventConfig"))?;
+    // CountDown.OnAdd maps BattleEventTurnLeftParam{,2} to ParamList[1,2].
+    let cycle_limit = rule_count(&raw["ParamList"][1]["Value"], "BattleEventTurnLeftParam")?;
+    let rage_window_cycles =
+        rule_count(&raw["ParamList"][2]["Value"], "BattleEventTurnLeftParam2")?;
+    if cycle_limit == 0 || rage_window_cycles > cycle_limit {
+        return Err(err("BattleEventConfig.ParamList"));
+    }
+    let wave_count = stage.waves.len();
+    if stage.stage_infinite_group_id.is_none()
+        || stage
+            .stage_config_data
+            .get("_Wave")
+            .and_then(|v| v.parse().ok())
+            != Some(wave_count)
+        || stage.waves.iter().any(|wave| {
+            wave.infinite_wave_id.is_none()
+                || wave.monsters.is_empty()
+                || ![&tables.infinite_elite_groups, &tables.elite_groups]
+                    .iter()
+                    .any(|rows| {
+                        rows.as_ref()
+                            .is_some_and(|map| map.contains_key(&wave.elite_group))
+                    })
+        })
+    {
+        return Err(err("StageInfiniteGroup/waves/EliteGroup"));
+    }
+    let final_wave = stage
+        .waves
+        .last()
+        .ok_or_else(|| err("final wave"))?
+        .monsters
+        .iter()
+        .map(|m| (m.monster_id, m.max_phase))
+        .collect();
+    Ok(PeakRules {
+        stage_id,
+        group_id,
+        level_id,
+        knight_ids,
+        knight_stages,
+        knight_cycle_limit,
+        knight_targets,
+        tier,
+        battle_event_id,
+        cycle_limit,
+        // CountDown.OnEnterBattle initializes delay and Lose limit only on wave 1.
+        reset_cycle_gauge_on_wave_switch: false,
+        rage_window_cycles,
+        tag_buff_ids,
+        selectable_buff_ids,
+        targets,
+        wave_count,
+        final_wave,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChallengeMode {
+    MemoryOfChaos,
+    ApocalypticShadow,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChallengeRules {
+    pub mode: ChallengeMode,
+    pub stage_id: i64,
+    pub maze_id: i64,
+    pub group_id: i64,
+    pub node: usize,
+    pub stage_ids: Vec<i64>,
+    pub node_wave_counts: Vec<usize>,
+    pub cycle_limit: Option<u32>,
+    pub battle_event_id: Option<i64>,
+    pub environment_buff_id: i64,
+    pub selectable_buff_ids: Vec<i64>,
+    pub node_buffs: Vec<Vec<i64>>,
+    pub targets: Vec<ChallengeTarget>,
+    pub tierce_target: Option<ChallengeTarget>,
+    pub wave_count: usize,
+    pub final_wave: Vec<(i64, usize)>,
+    pub scoring: Option<ShadowScoring>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ShadowScoring {
+    pub hp_cap: u32,
+    pub delay_cap: u32,
+    pub max_delay_slice: u32,
+}
+
+impl ChallengeRules {
+    pub fn validate_selection(&self, selected: Option<i64>) -> Result<(), String> {
+        match (self.mode, selected) {
+            (ChallengeMode::MemoryOfChaos, None) => Ok(()),
+            (ChallengeMode::ApocalypticShadow, Some(id))
+                if self.selectable_buff_ids.contains(&id) =>
+            {
+                Ok(())
+            }
+            _ => Err(format!(
+                "stage {} node {}: invalid selectedBuffId {selected:?}, options {:?}",
+                self.stage_id, self.node, self.selectable_buff_ids
+            )),
+        }
+    }
+
+    /// StageCommonTemplate.CreateBattleEventEntityFromStage adds the default countdown ability.
+    pub fn decorate_stage(&self, stage: &mut CompiledStageSpec) -> Result<(), String> {
+        if self.stage_id != stage.stage_id {
+            return Err(format!(
+                "challenge stage {} does not match {}",
+                self.stage_id, stage.stage_id
+            ));
+        }
+        if let Some(id) = self.battle_event_id {
+            let event = stage
+                .battle_events
+                .iter_mut()
+                .find(|be| be.battle_event_id == id)
+                .ok_or_else(|| format!("stage {}: missing BattleEvent {id}", self.stage_id))?;
+            let ability = "BattleEventAbility_ChallengeTurnLimit";
+            if !event.ability_list.iter().any(|name| name == ability) {
+                event.ability_list.push(ability.to_owned());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn challenge_target(tables: &mut ExcelTables, file: &str, id: i64) -> io::Result<ChallengeTarget> {
+    let row = challenge_row(tables, file, "ID", id)?;
+    let condition = match row["ChallengeTargetType"].as_str() {
+        Some("ROUNDS_LEFT") => ChallengeCondition::RoundsLeftAtLeast,
+        Some("DEAD_AVATAR") if row["ChallengeTargetName"]["Hash"] == 15997122175768211822_u64 => {
+            ChallengeCondition::DeathsAtMost
+        }
+        Some("TOTAL_SCORE") => ChallengeCondition::TotalScoreAtLeast,
+        _ => return Err(invalid_rule(format!("{file}: unknown target {id}"))),
+    };
+    // 4.8.0 endgame-schedules.json:45819,39295 also has null for DEAD_AVATAR 253/603.
+    let threshold = match row.get("ChallengeTargetParam1") {
+        None if condition == ChallengeCondition::DeathsAtMost => None,
+        _ => Some(rule_count(
+            &row["ChallengeTargetParam1"],
+            "ChallengeTargetParam1",
+        )?),
+    };
+    Ok(ChallengeTarget {
+        id,
+        condition,
+        threshold,
+    })
+}
+
+fn shadow_scoring(tables: &mut ExcelTables, group: i64) -> io::Result<ShadowScoring> {
+    let constants = tables.read_excel_rows("ConstValueChallengeCommon.json")?;
+    let read = |key: &str| {
+        let full = format!("Strong_Challenge_Battle_{key}");
+        let row = constants
+            .iter()
+            .find(|row| row["ConstValueName"] == full)
+            .ok_or_else(|| invalid_rule(format!("missing {full}")))?;
+        rule_count(&row["Value"]["IntValue"], &full)
+    };
+    let hp_id = i64::from(read("HPScoringID")?);
+    let delay_id = i64::from(read("DelayScoringID")?);
+    // 4.8.0 actions.raw.jsonl:7714 k=3880 MStrongChallenge_Scoring_Ability_0002 @14131090:
+    // defaults (ZigZag keys 237991194/2344327005) MaxDelaySlice = RemainDelaySlice = 2000.
+    let scoring = ShadowScoring {
+        hp_cap: read("MaxHPScore")?,
+        delay_cap: read("MaxDelaySliceScore")?,
+        max_delay_slice: 2000,
+    };
+    let config = challenge_row(tables, "ScoringGroup.json", "ScoringGroupID", group)?;
+    if group != 902
+        || (hp_id, delay_id) != (90004, 90005)
+        || config["DisplayType"] != "Countdown"
+        || rule_ids(config, "ScoringIDList")? != [hp_id, delay_id]
+    {
+        return Err(invalid_rule(format!("unsupported ScoringGroup {group}")));
+    }
+    for (id, name) in [
+        (hp_id, "StrongChallenge_Scoring_Ability_0001"),
+        (delay_id, "StrongChallenge_Scoring_Ability_0002"),
+    ] {
+        let row = challenge_row(tables, "ScoringConfig.json", "ScoringID", id)?;
+        if row["AbilityName"] != name {
+            return Err(invalid_rule(format!("unsupported ScoringConfig {id}")));
+        }
+    }
+    let graph = tables
+        .read_rel_json("Config/ConfigAbility/BattleEvent/StrongChallenge_Scoring_Ability.json")?;
+    let callback = |ability: &str, modifier: &str, event: &str| {
+        graph["AbilityList"]
+            .as_array()?
+            .iter()
+            .find(|ab| ab["Name"] == ability)?["Modifiers"][modifier]["_CallbackList"]
+            .as_array()?
+            .iter()
+            .find(|cb| cb["Event"] == event)?
+            .get("CallbackConfig")
+    };
+    let delay = |event: &str| {
+        callback(
+            "StrongChallenge_Scoring_Ability_0002",
+            "MStrongChallenge_Scoring_Ability_0002",
+            event,
+        )
+        .ok_or_else(|| invalid_rule(format!("missing 90005 {event}")))
+    };
+    let max = dotnet_hash("MaxDelaySlice");
+    let left = dotnet_hash("RemainDelaySlice");
+    let task = &delay("OnCreate")?[0];
+    let expr = &task["ModifyValue"]["PostfixExpr"];
+    let leave = &delay("OnLeaveBattle")?[0];
+    let reset = &leave["SuccessTaskList"][0];
+    let update = delay("OnListenGlobalActionDelayChanged")?;
+    let remainder = &update[1]["Value"]["PostfixExpr"];
+    let timeout = &update[3]["Predicate"];
+    let lose = &update[3]["SuccessTaskList"];
+    if task["ScoringID"] != delay_id
+        || task["$type"] != "RPG.GameCore.SetBattleScoringItem"
+        || task["ModifyFunction"] != "Set"
+        || expr["DynamicHashes"] != json!([left, max])
+        || expr["OpCodes"] != "AQABAQUAAAQR"
+        || expr["FixedValues"][0]["Value"] != scoring.delay_cap
+        || (max, left) != (118995597, -1172163503)
+        || leave["Predicate"]["PredicateList"][0]["$type"] != "RPG.GameCore.ByLocalWin"
+        || leave["Predicate"]["PredicateList"][0]["Inverse"] != true
+        || reset["ScoringID"] != delay_id
+        || reset["ModifyFunction"] != "Set"
+        || reset["ModifyValue"]["FixedValue"]["Value"] != 0
+        || update[0]["DynamicKey"] != "GlobalActionDelay"
+        || update[0]["VariateType"] != "ParamValue2"
+        || update[1]["DynamicKey"]["Value"] != "RemainDelaySlice"
+        || remainder["OpCodes"] != "AQAAAAEBAQIBAwABBAMQARACEQ=="
+        || remainder["DynamicHashes"]
+            != json!([
+                dotnet_hash("max"),
+                dotnet_hash("floor"),
+                max,
+                dotnet_hash("GlobalActionDelay")
+            ])
+        || remainder["FixedValues"] != json!([{"Value":0}, {"Value":10}])
+        || &update[2] != task
+        || timeout["DynamicKey"]["Value"] != "RemainDelaySlice"
+        || timeout["CompareType"] != "LessEqual"
+        || timeout["CompareValue"]["FixedValue"]["Value"] != 0
+        || lose[1]["Reason"] != "TimeLimit"
+        || lose[2]["CustomString"]["Value"] != "Level_SpecialLose"
+    {
+        return Err(invalid_rule("unverified 4.8.0 90005 countdown"));
+    }
+    let destroy = callback(
+        "StrongChallenge_Scoring_Ability_0001",
+        "MStrongChallenge_Scoring_Ability_0001_Enemy",
+        "OnDestroy",
+    )
+    .ok_or_else(|| invalid_rule("missing 90004 OnDestroy"))?;
+    let ordinary = &destroy[0]["SuccessTaskList"][3]["FailedTaskList"][1];
+    let hp = &ordinary["ModifyValue"]["PostfixExpr"];
+    if ordinary["$type"] != "RPG.GameCore.SetBattleScoringItem"
+        || ordinary["ScoringID"] != hp_id
+        || ordinary.get("ModifyFunction").is_some()
+        || hp["OpCodes"] != "AQABAQMBAgEDAgEEAwUAAAQR"
+        || hp["DynamicHashes"]
+            != json!([
+                "CurrentBossMaxHP",
+                "CurrentBossLeftHP",
+                "AllBossMaxHP",
+                "SummonMonsterTotalHP",
+                "NotIncludeMonsterTotalHP"
+            ]
+            .map(dotnet_hash))
+        || hp["FixedValues"][0]["Value"] != scoring.hp_cap
+    {
+        return Err(invalid_rule("unverified 4.8.0 90004 HP expression"));
+    }
+    Ok(scoring)
+}
+
+/// Resolve a node within the requested season. The same StageID can belong to several GroupIDs.
+pub fn load_challenge_rules(
+    tables: &mut ExcelTables,
+    stage: &CompiledStageSpec,
+    group_id: i64,
+    tierce: bool,
+) -> io::Result<ChallengeRules> {
+    use ChallengeMode::*;
+    let stage_id = stage.stage_id;
+    let err = |field: &str| {
+        invalid_rule(format!(
+            "challenge group {group_id}, stage {stage_id}: missing or inconsistent {field}"
+        ))
+    };
+    let (mode, group_file, maze_file, tierce_file, target_file) =
+        match stage.challenge_mode.as_str() {
+            "MoC" => (
+                MemoryOfChaos,
+                "ChallengeGroupConfig.json",
+                "ChallengeMazeConfig.json",
+                "ChallengeMazeTierce.json",
+                "ChallengeTargetConfig.json",
+            ),
+            "AS" => (
+                ApocalypticShadow,
+                "ChallengeBossGroupConfig.json",
+                "ChallengeBossMazeConfig.json",
+                "ChallengeBossMazeTierce.json",
+                "ChallengeBossTargetConfig.json",
+            ),
+            _ => return Err(err("MoC/AS mode binding")),
+        };
+    let group = challenge_row(tables, group_file, "GroupID", group_id)?.clone();
+    let third = if tierce {
+        let tierce_id = rule_id(&group, "TierceID")?;
+        Some(challenge_row(tables, tierce_file, "PHFMCACHFIJ", tierce_id)?.clone())
+    } else {
+        None
+    };
+    let mut matched = tables.read_excel_rows(maze_file)?.iter().filter(|row| {
+        row["GroupID"] == group_id
+            && match &third {
+                Some(t) => row["ID"] == t["DLCKKJFMJOB"],
+                None => {
+                    has_event(row, "EventIDList1", stage_id)
+                        || has_event(row, "EventIDList2", stage_id)
+                }
+            }
+    });
+    let maze = matched.next().ok_or_else(|| err("maze/node"))?.clone();
+    if matched.next().is_some() || maze["StageNum"] != 2 {
+        return Err(err("unique two-node maze"));
+    }
+    let maze_id = rule_id(&maze, "ID")?;
+    let environment_buff_id = rule_id(&maze, "MazeBuffID")?;
+    let one_stage = |row: &Value, key: &str| -> io::Result<i64> {
+        match rule_ids(row, key)?.as_slice() {
+            [id] => Ok(*id),
+            _ => Err(err("multiple events for one node")),
+        }
+    };
+    let mut stage_ids = vec![
+        one_stage(&maze, "EventIDList1")?,
+        one_stage(&maze, "EventIDList2")?,
+    ];
+    let (target_ids, tierce_target) = if let Some(t) = &third {
+        stage_ids.push(one_stage(t, "HFIAAGAKFMD")?);
+        (
+            rule_ids(t, "OGEOMCGNNMP")?,
+            Some(challenge_target(
+                tables,
+                target_file,
+                rule_id(t, "GNGENMHNLAH")?,
+            )?),
+        )
+    } else {
+        (rule_ids(&maze, "ChallengeTargetID")?, None)
+    };
+    if stage_ids.iter().copied().collect::<FxHashSet<_>>().len() != stage_ids.len() {
+        return Err(err("duplicate node"));
+    }
+    let node = stage_ids
+        .iter()
+        .position(|&id| id == stage_id)
+        .ok_or_else(|| err("node stage ID"))?
+        + 1;
+    let targets = target_ids
+        .into_iter()
+        .map(|id| challenge_target(tables, target_file, id))
+        .collect::<io::Result<Vec<_>>>()?;
+    let raw_stages = tables.stages.as_ref().ok_or_else(|| err("StageConfig"))?;
+    let raw = raw_stages
+        .get(&stage_id)
+        .ok_or_else(|| err("StageConfig"))?;
+    let node_wave_counts = stage_ids
+        .iter()
+        .map(|id| {
+            raw_stages
+                .get(id)
+                .and_then(|row| row["MonsterList"].as_array())
+                .filter(|waves| !waves.is_empty())
+                .map(Vec::len)
+                .ok_or_else(|| err("node wave count"))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let wave_count = stage.waves.len();
+    if wave_count == 0
+        || wave_count != node_wave_counts[node - 1]
+        || stage
+            .stage_config_data
+            .get("_Wave")
+            .and_then(|v| v.parse().ok())
+            != Some(wave_count)
+        || stage.waves.iter().any(|w| w.monsters.is_empty())
+        || raw["LevelGraphPath"] != "Config/Level/StageCommonTemplate.json"
+    {
+        return Err(err("StageConfig waves or LevelGraphPath"));
+    }
+    let final_wave = stage.waves[wave_count - 1]
+        .monsters
+        .iter()
+        .map(|m| (m.monster_id, m.max_phase))
+        .collect();
+    let mut node_buffs = vec![Vec::new(); stage_ids.len()];
+    let (cycle_limit, battle_event_id, scoring) = match mode {
+        MemoryOfChaos => {
+            if group["ChallengeGroupType"] != "Memory"
+                || group["MazeBuffID"] != environment_buff_id
+                || raw["LevelWinCondition"] != json!([])
+                || raw["LevelLoseCondition"] != json!([])
+            {
+                return Err(err("ChallengeGroupConfig or special conditions"));
+            }
+            let limit = match &third {
+                Some(t) => rule_count(&t["GNOOAGPBNLD"], "tierce countdown")?,
+                None => rule_count(&maze["ChallengeCountDown"], "ChallengeCountDown")?,
+            };
+            let id = stage
+                .stage_config_data
+                .get("_CreateBattleEvent")
+                .and_then(|s| s.parse::<i64>().ok())
+                .ok_or_else(|| err("MoC countdown"))?;
+            let be = stage
+                .battle_events
+                .iter()
+                .find(|be| be.battle_event_id == id)
+                .ok_or_else(|| err("BattleEventConfig"))?;
+            let buff = tables
+                .maze_buffs
+                .as_ref()
+                .and_then(|rows| rows.get(&environment_buff_id))
+                .ok_or_else(|| err("MazeBuff"))?;
+            let event = tables
+                .battle_events
+                .as_ref()
+                .and_then(|rows| rows.get(&id))
+                .ok_or_else(|| err("BattleEventConfig"))?;
+            if limit == 0
+                || !matches!(
+                    be.event_sub_type.as_str(),
+                    "ChallengerEvent" | "AbyssTurnCountDownEvent"
+                )
+                || be.effective_speed <= 0.0
+                || be.ability_list.is_empty()
+                || buff["InBattleBindingKey"] != ""
+                || !buff["ParamList"].is_array()
+                || buff["ParamList"] != event["ParamList"]
+            {
+                return Err(err("MoC MazeBuff/BattleEventConfig"));
+            }
+            (Some(limit), Some(id), None)
+        }
+        ApocalypticShadow => {
+            let scoring_group = rule_id(raw, "BattleScoringGroup")?;
+            if group["ChallengeGroupType"] != "Boss"
+                || raw["LevelWinCondition"] != json!(["[CDT_WaitCustomString:Level_SpecialWin]"])
+                || raw["LevelLoseCondition"] != json!(["[CDT_WaitCustomString:Level_SpecialLose]"])
+                || stage
+                    .stage_config_data
+                    .get("_BindingMazeBuff")
+                    .and_then(|v| v.parse::<i64>().ok())
+                    != Some(environment_buff_id)
+            {
+                return Err(err("AS stage bindings"));
+            }
+            let expected = resolve_maze_buff_abilities(tables, &[environment_buff_id])?;
+            if expected.len() != 1 || stage.stage_affix_abilities != expected {
+                return Err(err("AS environment MazeBuff"));
+            }
+            let extra = challenge_row(tables, "ChallengeBossGroupExtra.json", "GroupID", group_id)?;
+            for (i, buffs) in node_buffs.iter_mut().enumerate() {
+                *buffs = rule_ids(extra, &format!("BuffList{}", i + 1))?;
+            }
+            if resolve_maze_buff_abilities(tables, &node_buffs[node - 1])?.len()
+                != node_buffs[node - 1].len()
+            {
+                return Err(err("AS selectable MazeBuff"));
+            }
+            (None, None, Some(shadow_scoring(tables, scoring_group)?))
+        }
+    };
+    Ok(ChallengeRules {
+        mode,
+        stage_id,
+        maze_id,
+        group_id,
+        node,
+        stage_ids,
+        node_wave_counts,
+        cycle_limit,
+        battle_event_id,
+        environment_buff_id,
+        selectable_buff_ids: node_buffs[node - 1].clone(),
+        node_buffs,
+        targets,
+        tierce_target,
+        wave_count,
+        final_wave,
+        scoring,
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct StageInvasionInfo {
     pub invasion_id: i64,
@@ -1676,6 +2496,49 @@ fn value_contains_str(v: &Value, needle: &str) -> bool {
     }
 }
 
+// Recognize the complete 4.8 input, not a monster, stage, skill name or desired target.
+fn verified_hp_shield_ai(tables: &mut ExcelTables, skill: &Value) -> io::Result<bool> {
+    const GROUP: &str = "BattleEvent20030_Ultra";
+    const PATH: &str = "Config/ConfigAI/ComplexSkillAIGlobalGroup/BattleEvent/Avatar_BattleEvent20030_ComplexSkillAI.json";
+    if skill.get("ComplexSkillAI").is_none()
+        || skill["UseType"] != "SelectEntity"
+        || skill["TargetInfo"] != json!({"TargetType":"EnemySelect","AllowEnemyServant":"Forbidden"})
+        || skill["ComplexSkillAI"] != json!({
+            "SkillBasicPower":{"Value":90},
+            "Groups":[{"$type":"RPG.GameCore.ComplexSkillAIFactorGroupWeight", "GroupName":GROUP}]
+        })
+        || !tables.has_rel_file(PATH)
+    {
+        return Ok(false);
+    }
+    let factor = |prop: &str| json!({
+        "Source": {
+            "$type":"RPG.GameCore.ComplexSkillAISourcePropertyFormation",
+            "ValueList":[{"ValueName":prop,"Property":prop}],
+            "Expression":{"IsDynamic":true,"PostfixExpr":{
+                "OpCodes":"AQAR", "FixedValues":[], "DynamicHashes":[dotnet_hash(prop)]
+            }}
+        },
+        "Mapper": {
+            "$type":"RPG.GameCore.ComplexSkillAIMapperMultiRange",
+            "Ranges":[{"ymin":{"Value":1},"xmax":{"Value":100000},"ymax":{"Value":100000}}]
+        }
+    });
+    Ok(tables.read_rel_json(PATH)?["GroupsMap"][GROUP]
+        == json!({"Factors":[factor("CurrentHP"),factor("Shield")]}))
+}
+
+// A character-only variant gets its Excel metadata from the unique group that owns its entry.
+fn skill_variant_owner<'a>(groups: &'a Value, entry: &str) -> Option<&'a str> {
+    let mut owners = groups.as_array()?.iter().filter(|group| {
+        group["AbilityList"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|ab| ab == entry))
+    });
+    let owner = owners.next()?["Skill"].as_str()?;
+    owners.next().is_none().then_some(owner)
+}
+
 /// Compile a monster's `ConfigAI` + `ConfigCharacter` + `CompiledMonsterSpec` into the exact
 /// JSON string expected by `hsr_kernel::stage::enemy_ai::EnemyAISpec`.
 pub fn compile_monster_ai_json(
@@ -1696,35 +2559,43 @@ pub fn compile_monster_ai_json(
         .and_then(Value::as_i64)
         .unwrap_or(1) as i32;
 
-    let mut entry_by_key = FxHashMap::default();
-    let mut skill_tinfo_by_key = FxHashMap::default();
+    let mut skill_config = FxHashMap::default();
     if let Some(slist) = char_cfg.get("SkillList").and_then(Value::as_array) {
         for sk_cfg in slist {
             if let Some(sk_n) = sk_cfg.get("Name").and_then(Value::as_str) {
-                if let Some(ea) = sk_cfg.get("EntryAbility").and_then(Value::as_str) {
-                    if !ea.is_empty() {
-                        entry_by_key.insert(sk_n.to_string(), ea.to_string());
-                    }
-                }
-                if let Some(tt) = sk_cfg
-                    .get("TargetInfo")
-                    .and_then(|t| t.get("TargetType"))
-                    .and_then(Value::as_str)
-                {
-                    if !tt.is_empty() {
-                        skill_tinfo_by_key.insert(sk_n.to_string(), tt.to_string());
-                    }
-                }
+                skill_config.insert(sk_n, sk_cfg);
             }
         }
     }
 
+    let variants = skill_config.iter().filter_map(|(&key, &config)| {
+        if monster.skills_by_key.contains_key(key)
+            || config["SkillType"] != "Skill"
+            || config["UseType"] != "SelectEntity"
+            || config.get("UsableConditions").is_some()
+            || config.get("ComplexSkillAI").is_some()
+            || config["TargetInfo"].as_object()?.len() != 1
+            || !matches!(config["TargetInfo"]["TargetType"].as_str()?, "AllEnemy" | "FriendSelect")
+        {
+            return None;
+        }
+        let entry = config["EntryAbility"].as_str()?;
+        ability_index.get_ability(entry)?;
+        let owner = skill_variant_owner(&char_cfg["SkillAbilityList"], entry)?;
+        let parent = monster.skills_by_key.get(owner)?;
+        (!parent.is_passive).then_some((key, parent))
+    });
+    let direct = monster
+        .skills_by_key
+        .iter()
+        .map(|(key, sk)| (key.as_str(), sk));
     let mut skills_out = Map::new();
-    for (sk_key, sk) in &monster.skills_by_key {
-        let entry_ab = entry_by_key.get(sk_key).cloned().unwrap_or_default();
+    for (sk_key, sk) in direct.chain(variants) {
+        let config = skill_config.get(sk_key).copied().unwrap_or(&Value::Null);
+        let entry_ab = config["EntryAbility"].as_str().unwrap_or_default();
         let mut tinfo = if !entry_ab.is_empty() {
             ability_index
-                .get_ability(&entry_ab)
+                .get_ability(entry_ab)
                 .and_then(|ab| ab.get("TargetInfo"))
                 .and_then(|ti| ti.get("TargetType"))
                 .and_then(Value::as_str)
@@ -1734,24 +2605,33 @@ pub fn compile_monster_ai_json(
             String::new()
         };
         if tinfo.is_empty() || tinfo == "SkillTargetEntityList" {
-            if let Some(sk_tt) = &sk.target_type {
-                tinfo = sk_tt.clone();
+            if let Some(target) = config["TargetInfo"]["TargetType"]
+                .as_str()
+                .or(sk.target_type.as_deref())
+            {
+                tinfo = target.to_owned();
             }
         }
         let has_dmg = if !entry_ab.is_empty() {
-            ability_has_damage(ability_index, &entry_ab, &mut FxHashSet::default())
+            ability_has_damage(ability_index, entry_ab, &mut FxHashSet::default())
         } else {
             sk.damage_type.is_some()
         };
         skills_out.insert(
-            sk_key.clone(),
+            sk_key.to_owned(),
             json!({
                 "trigger_key": sk_key,
                 "skill_id": sk.skill_id,
                 "entry_ability": entry_ab,
                 "delay_ratio": sk.delay_ratio,
                 "target_type": tinfo,
-                "skill_target_type": skill_tinfo_by_key.get(sk_key).cloned().unwrap_or_default(),
+                "skill_target_type": config["TargetInfo"]["TargetType"].as_str().unwrap_or_default(),
+                "allow_enemy_servant": config["TargetInfo"]["AllowEnemyServant"].as_str().unwrap_or_default(),
+                "complex_skill_ai": config.get("ComplexSkillAI"),
+                "verified_hp_shield_ai": verified_hp_shield_ai(tables, config)?,
+                "friend_select_caster": config["UseType"] == "SelectEntity"
+                    && config["TargetInfo"] == json!({"TargetType":"FriendSelect"})
+                    && tinfo == "Caster" && config.get("ComplexSkillAI").is_none(),
                 "is_passive": sk.is_passive,
                 "has_damage": has_dmg,
                 "sp_hit_base": sk.sp_hit_base,
@@ -1987,7 +2867,15 @@ fn walk_ai_decision(node: &Value, inherited_axes: &[Value], out: &mut Vec<Value>
     for ax in &all_axes {
         if let Some(pred) = ax.get("Predicate").filter(|p| p.is_object()) {
             cond_preds.push(pred.clone());
-            extract_axis_conditions(pred, &mut phase_conds, &mut flag_conds);
+            if ax["$type"] == "RPG.GameCore.CheckPredicateAxis"
+                && ax.as_object().is_some_and(|fields| {
+                    fields
+                        .keys()
+                        .all(|k| matches!(k.as_str(), "$type" | "Predicate" | "SuccessScore"))
+                })
+            {
+                extract_axis_conditions(pred, &mut phase_conds, &mut flag_conds);
+            }
         }
         if ax.get("$type").and_then(Value::as_str) == Some("RPG.GameCore.CheckSkillUsabilityAxis") {
             if let Some(sk_nm) = ax.get("SkillName").and_then(Value::as_str) {
@@ -2099,63 +2987,50 @@ fn extract_axis_conditions(
     phase_conds: &mut Vec<(String, i64)>,
     flag_conds: &mut Vec<i64>,
 ) {
-    match pred {
-        Value::Array(arr) => {
-            for item in arr {
+    // A prefilter must be necessary: never lift one arm of ByAny, a negation, or another target.
+    let Some(obj) = pred.as_object() else { return };
+    if obj.contains_key("Inverse") {
+        return;
+    }
+    let kind = pred["$type"].as_str().unwrap_or_default();
+    if kind == "RPG.GameCore.ByAnd" && obj.len() == 2 {
+        if let Some(items) = pred["PredicateList"].as_array() {
+            for item in items {
                 extract_axis_conditions(item, phase_conds, flag_conds);
             }
         }
-        Value::Object(obj) => {
-            let t = obj.get("$type").and_then(Value::as_str).unwrap_or("");
-            if t == "RPG.GameCore.ByCompareMonsterPhase" {
-                if let Some(cv) = obj.get("CompareValue").and_then(Value::as_object) {
-                    if !cv.get("IsDynamic").and_then(Value::as_bool).unwrap_or(false) {
-                        if let Some(n) = cv
-                            .get("FixedValue")
-                            .and_then(|fv| fv.get("Value"))
-                            .and_then(Value::as_f64)
-                        {
-                            let cmp_t = obj
-                                .get("CompareType")
-                                .and_then(Value::as_str)
-                                .unwrap_or("Equal");
-                            if matches!(
-                                cmp_t,
-                                "Equal" | "GreaterEqual" | "Greater" | "LessEqual" | "Less"
-                            ) {
-                                phase_conds.push((cmp_t.to_string(), n.round() as i64));
-                            }
-                        }
-                    }
-                }
-            } else if t == "RPG.GameCore.ByCompareDynamicValue" {
-                let dk_name = obj
-                    .get("DynamicKey")
-                    .and_then(|d| d.get("Value").and_then(Value::as_str).or_else(|| d.as_str()))
-                    .unwrap_or("");
-                let cmp_t = obj
-                    .get("CompareType")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Equal");
-                if (dk_name == "AIFlag" || dk_name.ends_with("_AIFlag")) && cmp_t == "Equal" {
-                    if let Some(cv) = obj.get("CompareValue").and_then(Value::as_object) {
-                        if !cv.get("IsDynamic").and_then(Value::as_bool).unwrap_or(false) {
-                            if let Some(n) = cv
-                                .get("FixedValue")
-                                .and_then(|fv| fv.get("Value"))
-                                .and_then(Value::as_f64)
-                            {
-                                flag_conds.push(n.round() as i64);
-                            }
-                        }
-                    }
-                }
-            }
-            for (k, v) in obj {
-                if k != "$type" {
-                    extract_axis_conditions(v, phase_conds, flag_conds);
-                }
-            }
+        return;
+    }
+    let target = obj.get("TargetType");
+    if target.is_some_and(|t| *t != json!({"$type":"RPG.GameCore.TargetAlias", "Alias":"Caster"})) {
+        return;
+    }
+    let fields = obj.len() - usize::from(target.is_some());
+    let value = &pred["CompareValue"];
+    let Some(n) = value["FixedValue"]["Value"].as_i64() else {
+        return;
+    };
+    if i32::try_from(n).is_err() || *value != json!({"IsDynamic":false,"FixedValue":{"Value":n}}) {
+        return;
+    }
+    let cmp = pred["CompareType"].as_str().unwrap_or_default();
+    match kind {
+        "RPG.GameCore.ByCompareMonsterPhase"
+            if fields == 3
+                && matches!(
+                    cmp,
+                    "Equal" | "GreaterEqual" | "Greater" | "LessEqual" | "Less"
+                ) =>
+        {
+            phase_conds.push((cmp.to_string(), n));
+        }
+        "RPG.GameCore.ByCompareDynamicValue"
+            if fields == 5
+                && cmp == "Equal"
+                && pred["ContextScope"] == "TargetEntity"
+                && pred["DynamicKey"]["Value"] == "AIFlag" =>
+        {
+            flag_conds.push(n);
         }
         _ => {}
     }
@@ -2275,6 +3150,146 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    #[ignore = "requires fixed 4.8.0 tables from prepare-axis480.sh"]
+    fn challenge_rules_480_distinguish_tierce_group_and_node() {
+        let root = std::env::var_os("HSR_AXIS_DATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tbg-480"));
+        let mut tables = ExcelTables::new(root);
+        let index = AbilityIndex::default();
+        let mut stage = load_stage(&mut tables, &index, 30128121).unwrap();
+        let moc = load_challenge_rules(&mut tables, &stage, 1038, false).unwrap();
+        assert_eq!(
+            (moc.maze_id, moc.cycle_limit, moc.node),
+            (5712, Some(30), 1)
+        );
+        assert_eq!(moc.stage_ids, [30128121, 30128122]);
+        assert_eq!(moc.battle_event_id, Some(30151));
+        assert!(moc.validate_selection(Some(3111083)).is_err());
+        assert!(load_challenge_rules(&mut tables, &stage, 1037, false).is_err());
+        moc.decorate_stage(&mut stage).unwrap();
+        moc.decorate_stage(&mut stage).unwrap();
+        assert_eq!(
+            stage.battle_events[0]
+                .ability_list
+                .iter()
+                .filter(|a| { a.as_str() == "BattleEventAbility_ChallengeTurnLimit" })
+                .count(),
+            1
+        );
+        let third = load_stage(&mut tables, &index, 30128123).unwrap();
+        assert!(load_challenge_rules(&mut tables, &third, 1038, false).is_err());
+        let tierce = load_challenge_rules(&mut tables, &third, 1038, true).unwrap();
+        assert_eq!((tierce.node, tierce.cycle_limit), (3, Some(45)));
+        assert_eq!(tierce.tierce_target.unwrap().threshold, Some(33));
+        assert_eq!(tierce.targets[2].threshold, None);
+        let first = load_stage(&mut tables, &index, 420594).unwrap();
+        for (group_id, maze_id) in [(3023, 30234), (3024, 30244)] {
+            let shadow = load_challenge_rules(&mut tables, &first, group_id, false).unwrap();
+            assert_eq!(shadow.maze_id, maze_id);
+            assert_eq!(shadow.environment_buff_id, 3110019);
+            assert_eq!(shadow.selectable_buff_ids, [3111083, 3111084, 3111080]);
+            assert!(shadow.validate_selection(Some(3111083)).is_ok());
+            assert!(shadow.validate_selection(Some(3111092)).is_err());
+            let scoring = shadow.scoring.unwrap();
+            assert_eq!(
+                (scoring.hp_cap, scoring.delay_cap, scoring.max_delay_slice),
+                (2000, 2000, 2000)
+            );
+        }
+        let last = load_stage(&mut tables, &index, 420614).unwrap();
+        assert!(load_challenge_rules(&mut tables, &last, 3024, false).is_err());
+        let shadow = load_challenge_rules(&mut tables, &last, 3024, true).unwrap();
+        assert_eq!(shadow.stage_ids, [420594, 420604, 420614]);
+        assert_eq!(shadow.selectable_buff_ids, [3111089, 3111093, 3111068]);
+        assert_eq!(shadow.tierce_target.unwrap().threshold, Some(10200));
+    }
+
+    #[test]
+    #[ignore = "requires fixed 4.8.0 tables from prepare-axis480.sh"]
+    fn peak_rules_follow_480_stage_binding_not_shared_boss_id() {
+        let root = std::env::var_os("HSR_AXIS_DATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tbg-480"));
+        let mut tables = ExcelTables::new(root);
+        let index = AbilityIndex::default();
+        let hard = load_stage(&mut tables, &index, 30512022).unwrap();
+        let rules = load_peak_rules(&mut tables, &hard).unwrap();
+        assert_eq!(
+            (rules.group_id, rules.level_id, rules.tier),
+            (12, 1204, PeakTier::Extreme)
+        );
+        assert_eq!(rules.knight_ids, [1201, 1202, 1203]);
+        assert_eq!(rules.knight_cycle_limit, 7);
+        assert_eq!((hard.level, hard.waves[0].elite_group), (120, 169));
+        assert_eq!(rules.final_wave, [(503501202, 3)]);
+        assert_eq!(rules.tag_buff_ids, [3033094, 3033052, 3033072]);
+        assert_eq!(rules.selectable_buff_ids, [3033096, 3033060, 3033066]);
+        assert!(rules.validate_selection(Some(3033096)).is_ok());
+        assert!(rules.validate_selection(Some(3033094)).is_err());
+        assert!(rules.validate_selection(None).is_err());
+        assert_eq!(
+            (
+                rules.battle_event_id,
+                rules.cycle_limit,
+                rules.rage_window_cycles
+            ),
+            (30504, 3, 0)
+        );
+        assert!(!rules.reset_cycle_gauge_on_wave_switch);
+        assert_eq!(
+            rules.targets,
+            [ChallengeTarget {
+                id: 3007,
+                condition: ChallengeCondition::TurnsAtMost,
+                threshold: Some(2)
+            }]
+        );
+        let normal = load_stage(&mut tables, &index, 30512021).unwrap();
+        let king = load_peak_rules(&mut tables, &normal).unwrap();
+        assert_eq!(
+            (normal.level, normal.waves[0].elite_group, king.tier),
+            (100, 369, PeakTier::King)
+        );
+        assert_eq!(king.final_wave, rules.final_wave);
+        assert_eq!(king.tag_buff_ids, [3033093, 3033051]);
+        assert_eq!(king.selectable_buff_ids, rules.selectable_buff_ids);
+        assert_eq!(
+            (
+                king.battle_event_id,
+                king.cycle_limit,
+                king.rage_window_cycles
+            ),
+            (30503, 7, 4)
+        );
+        assert_eq!(
+            king.targets.iter().map(|t| t.threshold).collect::<Vec<_>>(),
+            [Some(6), Some(4), Some(2)]
+        );
+        for (stage_id, wave_count) in [(30512011, 2), (30512012, 3), (30512013, 2)] {
+            let stage = load_stage(&mut tables, &index, stage_id).unwrap();
+            let knight = load_peak_rules(&mut tables, &stage).unwrap();
+            assert_eq!(
+                (knight.tier, knight.wave_count),
+                (PeakTier::Knight, wave_count)
+            );
+            assert_eq!(
+                knight.targets[2].condition,
+                ChallengeCondition::DeathsAtMost
+            );
+            assert!(knight.validate_selection(None).is_ok());
+            assert!(knight.validate_selection(Some(3033096)).is_err());
+        }
+        tables
+            .battle_events
+            .as_mut()
+            .unwrap()
+            .get_mut(&30504)
+            .unwrap()["ParamList"][2] = Value::Null;
+        assert!(load_peak_rules(&mut tables, &hard).is_err());
+    }
+
+    #[test]
     fn test_resolve_selectable_stage_buffs_peak_normal() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
@@ -2287,5 +3302,115 @@ mod tests {
         let mut tables = ExcelTables::new(&root);
         let buffs = resolve_selectable_stage_buffs(&mut tables, 30510021);
         assert_eq!(buffs, vec![3033082, 3033083, 3033084]);
+    }
+
+    #[test]
+    fn ai_prefilter_only_extracts_required_caster_conditions() {
+        let flag = |n: i64| {
+            json!({
+                "$type": "RPG.GameCore.ByCompareDynamicValue", "ContextScope": "TargetEntity",
+                "DynamicKey": {"Value": "AIFlag"}, "CompareType": "Equal",
+                "CompareValue": {"IsDynamic": false, "FixedValue": {"Value": n}}
+            })
+        };
+        let phase = json!({
+            "$type": "RPG.GameCore.ByCompareMonsterPhase", "CompareType": "Equal",
+            "CompareValue": {"IsDynamic": false, "FixedValue": {"Value": 1}}
+        });
+        // Monster_W2_Xuanlu_00_AI_IF:56–97. Flag 3 must reach the full predicate too.
+        let either = json!({"$type":"RPG.GameCore.ByAny", "PredicateList":[flag(1), flag(3)]});
+        let mut decision = Vec::new();
+        walk_ai_decision(
+            &json!({"RootTask":{}, "ConsiderAxisList":[
+                {"$type":"RPG.GameCore.CheckPredicateAxis", "Predicate": either},
+                {"$type":"RPG.GameCore.CheckPredicateAxis", "Inverse":true, "Predicate":flag(2)}
+            ]}),
+            &[json!({"$type":"RPG.GameCore.CheckPredicateAxis",
+                "Predicate":{"$type":"RPG.GameCore.ByAnd", "PredicateList":[phase]}})],
+            &mut decision,
+        );
+        assert_eq!(decision[0]["phase_condition"], 1);
+        assert_eq!(decision[0]["ai_flag_condition"], Value::Null);
+        assert_eq!(decision[0]["condition_predicates"][1], either);
+
+        let mut phases = Vec::new();
+        let mut flags = Vec::new();
+        let mut other = phase.clone();
+        other["TargetType"] = json!({"$type":"RPG.GameCore.TargetAlias", "Alias":"PartEntity0"});
+        let mut scoped = flag(2);
+        scoped["ContextScope"] = json!("ContextTaskTemplate");
+        let mut inverse = flag(4);
+        inverse["Inverse"] = json!(true);
+        let mut local = flag(5);
+        local["DynamicKey"]["Value"] = json!("Monster_XP_Elite02_00_AIFlag");
+        let mut dynamic = flag(7);
+        dynamic["CompareValue"]["PostfixExpr"] = json!({});
+        for pred in [
+            other,
+            scoped,
+            inverse,
+            local,
+            dynamic,
+            json!({"$type":"RPG.GameCore.ByNot", "Predicate":flag(2)}),
+            json!({"$type":"RPG.GameCore.ByAnd", "Inverse":true, "PredicateList":[phase]}),
+            json!({"$type":"RPG.GameCore.ByAnd", "PredicateList":[flag(6), either]}),
+        ] {
+            extract_axis_conditions(&pred, &mut phases, &mut flags);
+        }
+        assert!(phases.is_empty());
+        assert_eq!(flags, [6]);
+    }
+
+    #[test]
+    fn skill_variant_owner_rejects_missing_or_ambiguous_entries() {
+        let groups = json!([
+            {"Skill":"A", "AbilityList":["one", "shared"]},
+            {"Skill":"B", "AbilityList":["shared"]}
+        ]);
+        assert_eq!(skill_variant_owner(&groups, "one"), Some("A"));
+        assert_eq!(skill_variant_owner(&groups, "shared"), None);
+        assert_eq!(skill_variant_owner(&groups, "missing"), None);
+    }
+
+    #[test]
+    #[ignore = "requires fixed 4.8.0 tables from prepare-axis480.sh"]
+    fn gluttony_ai_variants_use_their_own_entry_and_bound_excel_skill() {
+        let root = std::env::var_os("HSR_AXIS_DATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tbg-480"));
+        let mut tables = ExcelTables::new(root);
+        let mut index = AbilityIndex::default();
+        let path = "Config/ConfigAbility/Monster/Monster_W5_Gluttony_01_Ability.json";
+        index.ingest_json_value(path, tables.read_rel_json(path).unwrap());
+        let stage = load_stage(&mut tables, &index, 30512022).unwrap();
+        let king = stage.waves[0]
+            .monsters
+            .iter()
+            .find(|m| m.monster_id == 503501202)
+            .unwrap();
+        let ai = compile_monster_ai_json(&mut tables, &index, king).unwrap();
+        let ai: Value = serde_json::from_str(&ai).unwrap();
+        let rows = &ai["skills_by_key"];
+        let attack = &rows["Skill092"];
+        assert_eq!(
+            attack["entry_ability"],
+            "Monster_W5_Gluttony_01_Skill012_Phase01"
+        );
+        assert_eq!(attack["target_type"], "AllEnemy");
+        assert_eq!(attack["skill_id"], 503501211);
+        assert_eq!(attack["sp_hit_base"], 10.0);
+        assert_eq!(attack["has_damage"], true);
+        let charge = &rows["Skill102"];
+        assert_eq!(
+            charge["entry_ability"],
+            "Monster_W5_Gluttony_01_Skill022_Phase01"
+        );
+        assert_eq!(charge["skill_target_type"], "FriendSelect");
+        assert_eq!(charge["friend_select_caster"], true);
+        assert_eq!(charge["skill_id"], 503501212);
+        assert_eq!(charge["delay_ratio"], 1.0);
+        let (_, _, dyns) = collect_monster_blueprint_extras(&mut tables, king).unwrap();
+        assert_eq!(dyns[&-2072376638], 4.5); // Skill09[1] after 503501202 override
+        assert_eq!(dyns[&-1083274558], 50.0); // Skill10[2]
     }
 }

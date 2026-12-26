@@ -1,0 +1,8 @@
+[
+  {"anchor":{"wave":2,"turn":20,"actor":"UID_1511","spawn":1,"action":37,"window":"Primary","occurrence":54},"command":{"Cast":{"actor":"UID_1511","kind":"Basic","skill_key":"Skill01","targets":["Monster_2023020"]}}},
+  {"anchor":{"wave":2,"turn":20,"actor":"UID_1511","spawn":1,"action":38,"window":"AfterAction","occurrence":55},"command":"Wait"},
+  {"anchor":{"wave":2,"turn":20,"actor":"UID_1511","spawn":1,"action":38,"window":"AfterTurn","occurrence":56},"command":"Wait"},
+  {"anchor":{"wave":2,"turn":21,"actor":"UID_1503","spawn":2,"action":38,"window":"Primary","occurrence":57},"command":{"Cast":{"actor":"UID_1503","kind":"Basic","skill_key":"Skill01","targets":["Monster_2023020"]}}},
+  {"anchor":{"wave":2,"turn":21,"actor":"UID_1503","spawn":2,"action":39,"window":"AfterAction","occurrence":58},"command":"Wait"},
+  {"anchor":{"wave":2,"turn":21,"actor":"UID_1503","spawn":2,"action":39,"window":"AfterTurn","occurrence":59},"command":"Wait"}
+]

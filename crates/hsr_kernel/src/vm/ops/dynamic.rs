@@ -350,6 +350,10 @@ impl BattleWorld {
     }
 
     pub fn resolve_hash_value(&self, key_hash: i32, ctx: &ExecutionContext) -> f64 {
+        self.resolve_hash_value_or(key_hash, ctx, 0.0)
+    }
+
+    pub(crate) fn resolve_hash_value_or(&self, key_hash: i32, ctx: &ExecutionContext, missing: f64) -> f64 {
         if let Some(td) = &ctx.template_dynamics {
             if let Some(&v) = td.get(&key_hash) {
                 return v;
@@ -456,13 +460,13 @@ impl BattleWorld {
                     .find(|v| v.name == oid)
                     .map(|v| v.max_hp)
                     .or_else(|| self.get_entity(oid).map(|e| e.base_max_hp))
-                    .unwrap_or(0.0)
+                    .unwrap_or(missing)
             }
             -1000084691 => {
                 let oid = ctx.modifier_owner_id.as_deref().unwrap_or(&ctx.caster_id);
-                self.get_entity(oid).map(|e| e.current_hp).unwrap_or(0.0)
+                self.get_entity(oid).map(|e| e.current_hp).unwrap_or(missing)
             }
-            _ => 0.0,
+            _ => missing,
         }
     }
 

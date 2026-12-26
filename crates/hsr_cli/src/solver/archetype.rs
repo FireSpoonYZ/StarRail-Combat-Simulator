@@ -924,6 +924,7 @@ mod tests {
             max_sp: 0.0,
             element: String::new(),
             have_action_delay: false,
+            is_player_controlled: false,
             ability_list: Vec::new(),
             passive_start_abilities: Vec::new(),
             initial_dynamics: FxHashMap::default(),

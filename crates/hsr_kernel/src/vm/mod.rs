@@ -18,6 +18,7 @@ pub mod modifier_engine;
 pub mod ops;
 pub mod predicates;
 pub mod prunable;
+pub mod random;
 pub mod replay_oracle;
 pub mod target_alias;
 pub mod world;

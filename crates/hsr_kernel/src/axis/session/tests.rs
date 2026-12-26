@@ -1,0 +1,614 @@
+use super::*;
+use crate::axis::{ChallengeOptions, Endgame, PreBattle};
+use crate::priority_table::ActionKind;
+use crate::simulator::strict::{ReceiptPhase, Window};
+use crate::stage::modes::{ModeProgress, NodeScore};
+use serde_json::json;
+use std::path::PathBuf;
+
+#[allow(dead_code)]
+mod axis_sources {
+    use crate as hsr_kernel;
+    include!("../../../tests/fixtures/axis_sources.rs");
+}
+
+fn input() -> BattleInput {
+    serde_json::from_str(include_str!(
+        "../../../examples/axis480-peak-12-extreme-max.json"
+    ))
+    .unwrap()
+}
+
+#[test]
+fn step_rejects_embedded_random_overrides() {
+    let step = Step {
+        anchor: Anchor {
+            wave: 1,
+            turn: 0,
+            actor: "__LEVEL__".into(),
+            spawn: 0,
+            action: 0,
+            window: Window::Opening,
+            occurrence: 1,
+            source: None,
+        },
+        command: Command::Wait,
+    };
+    let mut value = json!(step);
+    assert_eq!(serde_json::from_value::<Step>(value.clone()).unwrap(), step);
+    value["random"] = json!([0.5]);
+    assert!(serde_json::from_value::<Step>(value).is_err());
+}
+
+#[test]
+fn strict_replay_rejects_source_free_and_mixed_axes_before_build() {
+    let config = input();
+    let mut loader = GameDataLoader::new_memory();
+    let mut axis = axis_sources::peak_verdict();
+    let source_free = axis.last_mut().unwrap();
+    assert!(source_free.anchor.source.take().is_some());
+    for steps in [&axis[430..], &axis[..]] {
+        assert!(verify_axis(&config, &mut loader, steps, &[71], &[99])
+            .unwrap_err()
+            .contains("missing source"));
+        let (row, session) = replay_axis(&config, &mut loader, steps, 99);
+        assert!(session.is_none() && !row.legacy_diagnostic);
+        assert!(
+            matches!(row.outcome, Outcome::Unknown(gap) if gap.detail.contains("missing source") && gap.prefix.is_empty())
+        );
+    }
+    let (legacy, session) = diagnose_legacy_axis(&config, &mut loader, &axis, 71);
+    assert!(session.is_none() && legacy.legacy_diagnostic);
+    assert!(matches!(legacy.outcome, Outcome::Unknown(gap) if gap.detail.contains("source-free")));
+}
+
+#[test]
+fn reject_reused_seeds_and_keep_each_unresolved_run() {
+    let mut loader = GameDataLoader::new_memory();
+    let mut config = input();
+    config.elation_damage = false;
+    for invalid in [&[][..], &[5, 71], &[5, 5]] {
+        assert!(verify_axis(&config, &mut loader, &[], &[71, 99], invalid).is_err());
+    }
+    let seeds = [11, 3301];
+    let rows = verify_axis(&config, &mut loader, &[], &[71, 99], &seeds).unwrap();
+    assert_eq!(rows.len(), seeds.len());
+    for (row, seed) in rows.iter().zip(seeds) {
+        let Outcome::Unknown(gap) = &row.outcome else {
+            panic!("{row:?}")
+        };
+        assert_eq!((row.seed, row.consumed, gap.seed), (seed, 0, seed));
+        assert!(gap.prefix.is_empty() && gap.attempted.is_none());
+        assert_eq!(gap.config, &config);
+        assert!(gap.detail.contains("elationDamage"));
+    }
+}
+
+fn observation(session: &Session<'_>) -> serde_json::Value {
+    let mut trace = session.trace();
+    // Compare the actual kernel result of paused vs uninterrupted runs, not control requests.
+    trace.controls = &[];
+    json!({"snapshot": session.snapshot(), "trace": trace})
+}
+
+fn cast(d: &Decision, kind: ActionKind) -> Step {
+    let command = d
+        .legal
+        .iter()
+        .find(|c| matches!(c, Command::Cast { kind: k, .. } if *k == kind))
+        .unwrap();
+    Step {
+        anchor: d.anchor.clone(),
+        command: command.clone(),
+    }
+}
+
+#[test]
+#[ignore = "requires the fixed 4.8.0 battle data and a large Rust test stack"]
+fn strict_axis_fork_batch_and_replay() {
+    let data = std::env::var_os("HSR_AXIS_DATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tbg-480"));
+    let idx = AbilityIndex::load_with_cache(&data, None).unwrap();
+    let mut loader = GameDataLoader::with_ability_index(data, idx.into());
+    let config = input();
+    let mut root = Session::new(&config, &mut loader, 71).unwrap();
+    let first = root.advance();
+    let before = observation(&root);
+    let mut automatic = Session::new(&config, &mut loader, 71).unwrap();
+    automatic.pause_bounces(true).unwrap();
+    automatic.pause_crits(true).unwrap();
+    automatic.pause_enemy_targets(true).unwrap();
+    automatic.pause_modifier_chances(true).unwrap();
+    automatic.pause_retargets(true).unwrap();
+    for i in 0..26 {
+        let Boundary::Chance(point) = automatic.advance() else {
+            panic!("expected an opening draw {i}")
+        };
+        assert_eq!(
+            point.id.kind,
+            if i < 20 {
+                RandomKind::Bounce
+            } else {
+                RandomKind::Crit
+            }
+        );
+        if i == 20 {
+            assert!(automatic.player_view().is_none());
+            assert_eq!(automatic.trace().pending_random.as_ref(), Some(&point));
+            let mut stale = point.id.clone();
+            stale.occurrence += 1;
+            assert_eq!(
+                automatic.resolve_random(&stale, None),
+                Err(Reject::WrongAnchor)
+            );
+            assert!(matches!(
+                automatic.resolve_random(&point.id, Some("0")),
+                Err(Reject::Illegal(_))
+            ));
+            for choice in ["true", "false"] {
+                let mut branch = automatic.fork();
+                assert_eq!(branch.resolve_random(&point.id, Some(choice)), Ok(None));
+                let trace = branch.trace();
+                let draw = &trace.random[i];
+                assert_eq!(draw.source, RandomSource::Forced);
+                assert_eq!(draw.candidates[draw.selected].value, choice);
+                assert_eq!(trace.random.len(), i + 1);
+            }
+            assert_eq!(automatic.advance(), Boundary::Chance(point.clone()));
+        }
+        if i == 23 {
+            let mut natural = automatic.fork();
+            natural.pause_crits(false).unwrap();
+            let change = natural.trace().controls.last().unwrap();
+            assert_eq!(change.pending.as_ref(), Some(&point.id));
+            assert_eq!(
+                (change.after_steps, change.random_cursor),
+                (0, point.cursor)
+            );
+            assert_eq!(
+                change.control,
+                Control::Pause {
+                    kind: RandomKind::Crit,
+                    enabled: false
+                }
+            );
+            assert_eq!(natural.resolve_random(&point.id, None), Ok(None));
+            assert_eq!(natural.advance(), first);
+            assert_eq!(observation(&natural), before);
+        }
+        assert_eq!(automatic.resolve_random(&point.id, None), Ok(None));
+    }
+    let expected = [
+        RandomKind::Bounce,
+        RandomKind::Crit,
+        RandomKind::EnemyTarget,
+        RandomKind::ModifierChance,
+        RandomKind::Retarget,
+    ];
+    let trace = automatic.trace();
+    assert_eq!(trace.controls.len(), expected.len());
+    for (change, kind) in trace.controls.iter().zip(expected) {
+        assert_eq!(
+            change.control,
+            Control::Pause {
+                kind,
+                enabled: true
+            }
+        );
+    }
+    assert!(root.trace().controls.is_empty());
+    assert_eq!(automatic.advance(), first);
+    assert!(automatic.prefix().is_empty() && automatic.trace().receipts.is_empty());
+    assert_eq!(observation(&automatic), before);
+    assert_eq!(root.advance(), first);
+    assert_eq!(observation(&root), before);
+    let Boundary::Decision(d) = first else {
+        panic!("{first:?}")
+    };
+    assert_eq!(d.anchor.window, Window::Insert);
+    assert_eq!(d.anchor.actor, "UID_1501");
+    let steps = [ActionKind::Basic, ActionKind::Skill].map(|kind| cast(&d, kind));
+    let mut foreign = steps[0].clone();
+    foreign.anchor.source = axis_sources::peak_verdict()
+        .into_iter()
+        .find(|step| step.anchor.source != d.anchor.source)
+        .unwrap()
+        .anchor
+        .source;
+    assert!(foreign.anchor.source.is_some());
+    assert_eq!(root.submit(&foreign), Err(Reject::WrongAnchor));
+    assert_eq!(observation(&root), before);
+    let mut legacy = steps[0].clone();
+    assert!(legacy.anchor.source.take().is_some());
+    assert_eq!(root.submit(&legacy), Err(Reject::WrongAnchor));
+    let (diagnosis, migrated) =
+        diagnose_legacy_axis(&config, &mut loader, std::slice::from_ref(&legacy), 71);
+    assert!(diagnosis.legacy_diagnostic);
+    assert_eq!(diagnosis.consumed, 1);
+    assert_eq!(migrated.unwrap().prefix(), &steps[..1]);
+    assert_eq!(
+        serde_json::to_value(&diagnosis).unwrap()["legacy_diagnostic"],
+        true
+    );
+    legacy.anchor.occurrence += 1;
+    assert!(matches!(
+        diagnose_legacy_axis(&config, &mut loader, &[legacy], 71)
+            .0
+            .outcome,
+        Outcome::WrongAnchor { .. }
+    ));
+    let mut wrong = steps[0].clone();
+    wrong.anchor.occurrence += 1;
+    let mut illegal = steps[0].clone();
+    illegal.command = Command::Cast {
+        actor: "not-an-actor".into(),
+        kind: ActionKind::Basic,
+        skill_key: "Skill01".into(),
+        targets: vec![],
+    };
+    assert_eq!(root.submit(&wrong), Err(Reject::WrongAnchor));
+    assert!(matches!(root.submit(&illegal), Err(Reject::Illegal(_))));
+    assert_eq!(observation(&root), before);
+    assert!(matches!(
+        replay_axis(&config, &mut loader, &[wrong], 71).0.outcome,
+        Outcome::WrongAnchor { .. }
+    ));
+    assert!(matches!(
+        replay_axis(&config, &mut loader, &[illegal], 71).0.outcome,
+        Outcome::Illegal { .. }
+    ));
+    assert!(matches!(
+        replay_axis(&config, &mut loader, &[], 71).0.outcome,
+        Outcome::Exhausted { .. }
+    ));
+
+    let mut batch = root.fork_batch(steps.len()).collect::<Vec<_>>();
+    let results = advance_batch(batch.iter_mut().zip(steps.iter().map(Some)));
+    assert_eq!(results.len(), steps.len());
+    assert_ne!(observation(&batch[0]), observation(&batch[1]));
+    for i in (0..steps.len()).rev() {
+        let mut serial = root.fork();
+        serial.submit(&steps[i]).unwrap();
+        assert_eq!(results[i], Ok(serial.advance()));
+        let (row, rebuilt) = replay_axis(&config, &mut loader, &steps[i..=i], 71);
+        assert_eq!(row.consumed, 1);
+        assert_eq!(observation(&batch[i]), observation(&serial));
+        let mut rebuilt = rebuilt.unwrap();
+        assert!(rebuilt.set_random_script(vec![0.4]).is_err());
+        assert!(rebuilt.pause_crits(true).is_err());
+        assert!(rebuilt.pause_bounces(true).is_err());
+        assert!(rebuilt.pause_random_configs(true).is_err());
+        assert!(rebuilt.pause_random_chances(true).is_err());
+        assert!(rebuilt.pause_enemy_targets(true).is_err());
+        assert!(rebuilt.pause_modifier_chances(true).is_err());
+        assert!(rebuilt.pause_retargets(true).is_err());
+        assert!(rebuilt
+            .round_robin_bounces(Some("UID_1506".into()))
+            .is_err());
+        assert!(rebuilt.trace().controls.is_empty());
+        assert_eq!(observation(&batch[i]), observation(&rebuilt));
+        serial.release();
+    }
+    assert_eq!(observation(&root), before);
+    let seeds = [11, 3301];
+    let reviews = verify_axis(&config, &mut loader, &steps[..1], &[71, 99], &seeds).unwrap();
+    for (row, seed) in reviews.into_iter().zip(seeds) {
+        assert_eq!(row, replay_axis(&config, &mut loader, &steps[..1], seed).0);
+    }
+
+    let mut missing_roll = root.fork();
+    missing_roll.pause_random_chances(true).unwrap();
+    missing_roll.set_random_script(Vec::new()).unwrap();
+    assert!(matches!(
+        missing_roll.submit(&steps[1]),
+        Err(Reject::Gap(_))
+    ));
+    let Boundary::Unknown(gap) = missing_roll.advance() else {
+        panic!("missing random script gap")
+    };
+    assert_eq!(gap.config, &config);
+    assert_eq!(gap.seed, 71);
+    assert_eq!(gap.attempted.as_ref(), Some(&steps[1]));
+    assert!(gap.prefix.is_empty() && gap.event.is_some());
+    assert!(gap.detail.contains("script exhausted"));
+    assert_eq!(gap.remaining_random_script, Some(0));
+    assert!(gap.controlled_draws.is_empty());
+    assert_eq!(gap.controls, missing_roll.trace().controls);
+    assert_eq!(gap.controls.len(), 2);
+    assert_eq!(
+        gap.controls[0].control,
+        Control::Pause {
+            kind: RandomKind::ByRandomChance,
+            enabled: true
+        }
+    );
+    let change = &gap.controls[1];
+    assert_eq!(change.control, Control::Script(vec![]));
+    assert_eq!(
+        (change.after_steps, change.random_cursor),
+        (0, root.snapshot().random_cursor)
+    );
+    assert_eq!(change.decision.as_ref(), Some(&d.anchor));
+    assert_eq!(change.tasks, root.sim.world.task_count);
+    assert!(gap
+        .data_sources
+        .contains_key("Avatar_Sparxie_00_Skill02_Phase02"));
+    assert_eq!(missing_roll.advance(), Boundary::Unknown(gap));
+    assert!(missing_roll.player_view().is_none());
+
+    check_input_receipts(root.fork());
+    chance_forks_preserve_pending_skill_and_match_natural_replay(root, &steps[1], &mut loader);
+    check_challenge_first_windows(&mut loader, config);
+    check_fixed_axis_terminal_precedence(&mut loader);
+}
+
+fn check_challenge_first_windows(loader: &mut GameDataLoader, mut config: BattleInput) {
+    config.stage_id = 30128121;
+    config.endgame = Endgame::MemoryOfChaos(ChallengeOptions {
+        group_id: 1038,
+        tierce: false,
+        selected_buff_id: None,
+    });
+    let (row, moc) = replay_axis(&config, loader, &[], 3301);
+    assert!(matches!(row.outcome, Outcome::Exhausted { .. }), "{row:?}");
+    let moc = moc.unwrap();
+    let snap = moc.snapshot();
+    assert!(matches!(
+        snap.mode_progress,
+        Ok(ModeProgress::MemoryOfChaos {
+            rounds_left: 30,
+            ..
+        })
+    ));
+    assert_eq!(snap.challenge_turn_limit, Some(30));
+    assert_eq!(snap.countdown_ticks, Some(0));
+    assert_eq!(snap.challenge_turns_elapsed, 0);
+
+    config.stage_id = 30128122;
+    let (row, missing) = replay_axis(&config, loader, &[], 3301);
+    let Outcome::Unknown(gap) = row.outcome else {
+        panic!("{row:?}")
+    };
+    assert!(missing.is_none());
+    assert!(gap.detail.contains("missing MoC history"), "{}", gap.detail);
+
+    config.stage_id = 420594;
+    config.endgame = Endgame::ApocalypticShadow(ChallengeOptions {
+        group_id: 3024,
+        tierce: false,
+        selected_buff_id: Some(3111083),
+    });
+    let (row, shadow) = replay_axis(&config, loader, &[], 3301);
+    assert!(matches!(row.outcome, Outcome::Exhausted { .. }), "{row:?}");
+    let shadow = shadow.unwrap();
+    let snap = shadow.snapshot();
+    assert!(matches!(
+        snap.mode_progress,
+        Ok(ModeProgress::ApocalypticShadow { .. })
+    ));
+    assert_eq!(snap.challenge_turn_limit, None);
+    assert_eq!(snap.countdown_ticks, None);
+}
+
+fn check_fixed_axis_terminal_precedence(loader: &mut GameDataLoader) {
+    // Supplied history only: the former no-technique node 1 route has an unresolved AI target.
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Fixture {
+        challenge_history: Vec<NodeScore>,
+        steps: Vec<Step>,
+    }
+    let fixture: Fixture = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/axis480-moc-5701-node2.json"
+    ))
+    .unwrap();
+    let mut config = input();
+    config.stage_id = 30128012;
+    config.avatars.truncate(2);
+    config.endgame = Endgame::MemoryOfChaos(ChallengeOptions {
+        group_id: 1038,
+        tierce: false,
+        selected_buff_id: None,
+    });
+    config.pre_battle = Some(PreBattle {
+        technique_order: vec![1, 0],
+        attacker_slot: 0,
+    });
+    config.challenge_history = fixture.challenge_history;
+    let mut axis = axis_sources::bind(
+        fixture.steps,
+        include_str!("../../../tests/fixtures/axis480-moc-5701-node2-sources.json"),
+    );
+    let (row, _) = replay_axis(&config, loader, &axis, 3301);
+    let Outcome::Victory(score) = row.outcome else {
+        panic!("{row:?}")
+    };
+    // An input-format case is not evidence that the upstream route can produce this score.
+    assert!(row
+        .history_gap
+        .as_deref()
+        .is_some_and(|e| e.contains("equipment occupancy unverified")));
+    assert_eq!(row.consumed, axis.len());
+    // An unreachable extra command cannot invalidate an earlier native win.
+    axis.push(axis[0].clone());
+    let (early, _) = replay_axis(&config, loader, &axis, 3301);
+    assert_eq!(early.outcome, Outcome::EarlyVictory(score));
+    assert_eq!(early.consumed, row.consumed);
+    config.max_turns = 1;
+    let (limited, _) = replay_axis(&config, loader, &axis, 3301);
+    assert_eq!(limited.outcome, Outcome::Truncated);
+    assert_eq!(limited.consumed, 1);
+}
+
+fn check_input_receipts(mut s: Session<'_>) {
+    let axis = axis_sources::peak_verdict();
+    for (i, step) in axis[..17].iter().enumerate() {
+        assert_eq!(&s.decision().unwrap().anchor, &step.anchor);
+        if i == 2 {
+            let wait = s
+                .fork()
+                .submit(&Step {
+                    anchor: step.anchor.clone(),
+                    command: Command::Wait,
+                })
+                .unwrap();
+            assert_eq!(wait.phase, ReceiptPhase::Wait);
+            assert!(wait.completed && wait.executed_targets.is_none());
+            assert_eq!(wait.dmg_log_start, wait.dmg_log_end);
+            assert_eq!(
+                (wait.bp_spent, wait.boost_spent, wait.energy_spent),
+                (0, 0, 0.0)
+            );
+        }
+        s.submit(step).unwrap();
+        assert!(matches!(s.advance(), Boundary::Decision(_)));
+    }
+    let trace = s.trace();
+    assert_eq!(trace.receipts.len(), 17);
+    let wolf = &trace.receipts[2];
+    assert_eq!((wolf.energy_spent, wolf.energy_after), (60.0, Some(41.0)));
+    assert_eq!(trace.receipts[3].energy_spent, 180.0);
+    // Four accepted input frames partition one parent action. Only the last closes it.
+    let turns: Vec<_> = trace.turns.iter().filter(|t| t.action_seq == 13).collect();
+    assert_eq!(turns.len(), 1);
+    let mut start = turns[0].dmg_log_start;
+    for (i, r) in trace.receipts[4..8].iter().enumerate() {
+        assert!(r.completed && r.action == 13);
+        assert_eq!(
+            r.phase,
+            if i < 3 {
+                ReceiptPhase::AwaitConfirm
+            } else {
+                ReceiptPhase::Resolved
+            }
+        );
+        assert_eq!(r.dmg_log_start, start);
+        assert!(r.dmg_log_end > start);
+        start = r.dmg_log_end;
+    }
+    assert_eq!(start, turns[0].dmg_log_end);
+
+    let mut direct = s.fork();
+    direct.submit(&axis[17]).unwrap();
+    let next = direct.advance();
+    s.pause_random_chances(true).unwrap();
+    s.pause_random_configs(true).unwrap();
+    let mut receipt = s.submit(&axis[17]).unwrap();
+    for phase in [
+        ReceiptPhase::BeforeSkill,
+        ReceiptPhase::InSkill,
+        ReceiptPhase::Resolved,
+    ] {
+        assert_eq!(s.trace().receipts.last(), Some(&receipt));
+        assert_eq!(receipt.phase, phase);
+        assert_eq!((receipt.bp_spent, receipt.boost_spent), (1, 0));
+        let started = phase != ReceiptPhase::BeforeSkill;
+        assert_eq!(receipt.ability.is_some(), started);
+        assert_eq!(receipt.executed_targets.is_some(), started);
+        assert_eq!(receipt.completed, phase == ReceiptPhase::Resolved);
+        if !receipt.completed {
+            let Boundary::Chance(point) = s.advance() else {
+                panic!("missing listener or prize draw")
+            };
+            receipt = s.resolve_random(&point.id, None).unwrap().unwrap();
+        }
+    }
+    assert_eq!(s.advance(), next);
+    assert_eq!(s.decision().unwrap().anchor, axis[18].anchor);
+    assert_eq!(observation(&s), observation(&direct));
+    let trace = s.trace();
+    assert_eq!(trace.prefix, &axis[..18]);
+    assert_eq!(trace.receipts.len(), 18);
+    assert_eq!(trace.receipts.last(), Some(&receipt));
+}
+
+fn chance_forks_preserve_pending_skill_and_match_natural_replay(
+    mut root: Session<'_>,
+    step: &Step,
+    loader: &mut GameDataLoader,
+) {
+    let streak = |s: &Session<'_>| s.entity_dynamic("UID_1501", -473346646);
+    assert_eq!(streak(&root), Some(4.0));
+    root.pause_random_configs(true).unwrap();
+    let pending = root.submit(step).unwrap();
+    assert!(!pending.completed);
+    assert_eq!(pending.phase, ReceiptPhase::InSkill);
+    assert_eq!((pending.bp_spent, pending.boost_spent), (0, 1));
+    assert_eq!(pending.bp_before, pending.bp_after);
+    let Boundary::Chance(point) = root.advance() else {
+        panic!("expected a live random point")
+    };
+    assert_eq!(point.candidates.len(), 2);
+    assert_eq!(point.candidates[0].probability, 3.0 / 28.0);
+    assert_eq!(point.candidates[1].probability, 25.0 / 28.0);
+    let paused = observation(&root);
+    assert_eq!(point.cursor, root.snapshot().random_cursor);
+    assert_eq!(root.advance(), Boundary::Chance(point.clone()));
+    let mut stale = point.id.clone();
+    stale.occurrence += 1;
+    assert_eq!(root.resolve_random(&stale, None), Err(Reject::WrongAnchor));
+    assert!(root
+        .resolve_random(&point.id, Some("not-a-candidate"))
+        .is_err());
+    assert_eq!(paused, observation(&root));
+    let play = |choice| {
+        let mut branch = root.fork();
+        let receipt = branch.resolve_random(&point.id, choice).unwrap().unwrap();
+        assert!(receipt.completed);
+        assert_eq!(receipt.phase, ReceiptPhase::Resolved);
+        assert_eq!((receipt.bp_spent, receipt.boost_spent), (0, 1));
+        assert_eq!(branch.trace().receipts, &[receipt]);
+        assert_eq!(branch.prefix(), std::slice::from_ref(step));
+        assert!(
+            matches!(branch.advance(), Boundary::Decision(d) if d.anchor.window == Window::Continuous)
+        );
+        branch
+    };
+    let mut scripted = root.fork();
+    scripted.set_random_script(vec![0.9, 0.1]).unwrap();
+    assert!(scripted
+        .force_random(point.id.clone(), point.candidates[0].value.clone())
+        .is_err());
+    scripted.resolve_random(&point.id, None).unwrap();
+    assert!(scripted.finish_random_controls().is_err());
+    assert_eq!(scripted.trace().remaining_random_script, Some(1));
+    assert_eq!(scripted.trace().controls.len(), 2);
+    assert_eq!(
+        scripted.trace().controls[1].pending.as_ref(),
+        Some(&point.id)
+    );
+    assert_eq!(root.trace().remaining_random_script, None);
+    let a = play(Some(&point.candidates[0].value));
+    let b = play(Some(&point.candidates[1].value));
+    assert_eq!(a.trace().random[point.cursor as usize].selected, 0);
+    assert_eq!(b.trace().random[point.cursor as usize].selected, 1);
+    assert_ne!(a.snapshot().bp, b.snapshot().bp);
+    assert_eq!(
+        (streak(&a), streak(&b), streak(&root)),
+        (Some(0.0), Some(5.0), Some(4.0))
+    );
+    assert_eq!(
+        observation(&b),
+        observation(&play(Some(&point.candidates[1].value)))
+    );
+    assert_eq!(
+        observation(&a),
+        observation(&play(Some(&point.candidates[0].value)))
+    );
+    let (_, rebuilt) = replay_axis(root.config, loader, std::slice::from_ref(step), 71);
+    let mut natural = play(None);
+    assert_eq!(observation(&natural), observation(&rebuilt.unwrap()));
+    let basic = cast(natural.decision().unwrap(), ActionKind::Basic);
+    let receipt = natural.submit(&basic).unwrap();
+    let Command::Cast { targets, .. } = &basic.command else {
+        unreachable!()
+    };
+    assert_eq!(receipt.executed_targets.as_ref(), Some(targets));
+    assert_eq!(targets.len(), 1);
+    let trace = natural.trace();
+    let hits = &trace.damage[receipt.dmg_log_start..receipt.dmg_log_end];
+    assert!(hits.iter().any(|hit| hit.target == targets[0]));
+    assert!(hits.iter().any(|hit| hit.target != targets[0]));
+    assert_eq!(paused, observation(&root));
+}

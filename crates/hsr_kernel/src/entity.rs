@@ -15,6 +15,7 @@ pub struct EntityId(pub u32);
 pub enum DeathState {
     Alive,
     PhaseLimbo,
+    RevivableLimbo,
     DeathrattleLimbo,
     DeferredInsertDeath,
     Dead,
@@ -139,6 +140,8 @@ pub struct Entity {
     pub follow_up_phase: Option<FollowUpPhase>,
     pub extra_immediate_action: bool,
     pub custom_reset_distance: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_revivable_limbo: bool,
     pub in_deathrattle_limbo: bool,
     pub elation_insert_limbo: bool,
     pub removed_from_battle: bool,
@@ -287,6 +290,7 @@ impl Entity {
             follow_up_phase: None,
             extra_immediate_action: false,
             custom_reset_distance: None,
+            in_revivable_limbo: false,
             in_deathrattle_limbo: false,
             elation_insert_limbo: false,
             removed_from_battle: false,
@@ -341,6 +345,8 @@ impl Entity {
             DeathState::PhaseLimbo
         } else if self.current_hp > 0.0 || self.is_infinite_hp {
             DeathState::Alive
+        } else if self.in_revivable_limbo {
+            DeathState::RevivableLimbo
         } else if self.in_deathrattle_limbo {
             DeathState::DeathrattleLimbo
         } else if !self.deferred_insert_death_killer.is_empty() {
@@ -352,6 +358,7 @@ impl Entity {
 
     #[inline]
     pub fn clear_limbo_flags(&mut self) {
+        self.in_revivable_limbo = false;
         self.in_deathrattle_limbo = false;
         self.elation_insert_limbo = false;
         self.die_immediately_after_deathrattle = false;
@@ -362,7 +369,7 @@ impl Entity {
     pub fn is_alive_or_limbo(&self) -> bool {
         matches!(
             self.death_state(),
-            DeathState::Alive | DeathState::PhaseLimbo | DeathState::DeathrattleLimbo
+            DeathState::Alive | DeathState::PhaseLimbo | DeathState::RevivableLimbo | DeathState::DeathrattleLimbo
         )
     }
 

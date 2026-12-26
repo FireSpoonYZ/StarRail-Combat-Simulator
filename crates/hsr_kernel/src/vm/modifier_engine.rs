@@ -10,7 +10,9 @@
 
 use crate::status::{ModifierOp, StatType, StatusCategory};
 use crate::vm::ir::{CompiledAbilityBundle, ModifierDef, StackingType, ValueBindSpec, ValueBindType};
+use crate::vm::world::Shared;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::sync::Arc;
 
 /// Maps official property name -> `(StatType, ModifierOp, is_convert)`.
 pub fn property_to_stat(prop_name: &str) -> Option<(StatType, ModifierOp, bool)> {
@@ -205,7 +207,7 @@ fn stat_cache_slot(
 struct OwnerStatCache {
     valid_mask: u16,
     slot_idx: [u8; STAT_CACHE_SLOTS],
-    tables: Vec<[(f64, f64); STAT_TYPE_COUNT]>,
+    tables: Shared<Vec<[(f64, f64); STAT_TYPE_COUNT]>>,
 }
 
 impl Default for OwnerStatCache {
@@ -213,7 +215,7 @@ impl Default for OwnerStatCache {
         Self {
             valid_mask: 0,
             slot_idx: [u8::MAX; STAT_CACHE_SLOTS],
-            tables: Vec::new(),
+            tables: Shared::default(),
         }
     }
 }
@@ -684,11 +686,11 @@ pub struct DispatchedCallbackRef {
     pub ability_name: String,
 }
 
-/// Compact sparse-set map keyed by dense monotonic `uid: u64` for zero-hash O(1) modifier lookups
-/// and cache-friendly contiguous iteration over live instances.
+/// Dense sparse-set handles keep lookup and swap removal O(1). A fork only detaches
+/// the modifier being written, not every instance and its nested maps.
 #[derive(Debug, Default, Clone)]
 pub struct ModifierMap {
-    dense: Vec<VmModifierInstance>,
+    dense: Vec<Arc<VmModifierInstance>>,
     uid_to_slot: Vec<u32>,
 }
 
@@ -699,7 +701,7 @@ impl ModifierMap {
         if idx == u32::MAX {
             None
         } else {
-            self.dense.get(idx as usize)
+            self.dense.get(idx as usize).map(Arc::as_ref)
         }
     }
 
@@ -709,7 +711,7 @@ impl ModifierMap {
         if idx == u32::MAX {
             None
         } else {
-            self.dense.get_mut(idx as usize)
+            self.dense.get_mut(idx as usize).map(Arc::make_mut)
         }
     }
 
@@ -731,18 +733,22 @@ impl ModifierMap {
     }
 
     #[inline]
-    pub fn values(&self) -> std::slice::Iter<'_, VmModifierInstance> {
-        self.dense.iter()
+    pub fn values(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = &VmModifierInstance> + ExactSizeIterator + Clone {
+        self.dense.iter().map(Arc::as_ref)
     }
 
     #[inline]
-    pub fn values_mut(&mut self) -> std::slice::IterMut<'_, VmModifierInstance> {
-        self.dense.iter_mut()
+    pub fn values_mut(
+        &mut self,
+    ) -> impl DoubleEndedIterator<Item = &mut VmModifierInstance> + ExactSizeIterator {
+        self.dense.iter_mut().map(Arc::make_mut)
     }
 
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = (&u64, &VmModifierInstance)> {
-        self.dense.iter().map(|m| (&m.uid, m))
+        self.values().map(|m| (&m.uid, m))
     }
 
     #[inline]
@@ -755,9 +761,11 @@ impl ModifierMap {
         if u >= self.uid_to_slot.len() {
             self.uid_to_slot.resize(u + 1, u32::MAX);
         }
+        let inst = Arc::new(inst);
         let existing = self.uid_to_slot[u];
         if existing != u32::MAX {
-            return Some(std::mem::replace(&mut self.dense[existing as usize], inst));
+            let old = std::mem::replace(&mut self.dense[existing as usize], inst);
+            return Some(Arc::unwrap_or_clone(old));
         }
         let slot = self.dense.len() as u32;
         self.dense.push(inst);
@@ -776,7 +784,7 @@ impl ModifierMap {
         if let Some(moved) = self.dense.get(slot as usize) {
             self.uid_to_slot[moved.uid as usize] = slot;
         }
-        Some(removed)
+        Some(Arc::unwrap_or_clone(removed))
     }
 
     pub fn clear(&mut self) {
@@ -785,18 +793,20 @@ impl ModifierMap {
     }
 }
 
+type ModifierBuckets = Shared<FxHashMap<String, Vec<u64>>>;
+
 #[derive(Debug, Default, Clone)]
 pub struct ModifierEngine {
     next_uid: u64,
     next_order: u64,
     pub by_uid: ModifierMap,
-    owner_to_id: FxHashMap<String, u16>,
-    by_owner: Vec<Vec<u64>>,
-    by_owner_name: FxHashMap<String, FxHashMap<String, Vec<u64>>>,
-    by_event_hot: [Vec<u64>; crate::vm::ir::HOT_EVENT_COUNT],
-    by_event_owner_hot: [FxHashMap<u16, Vec<u64>>; crate::vm::ir::HOT_EVENT_COUNT],
-    by_event: FxHashMap<String, Vec<u64>>,
-    by_event_owner: FxHashMap<String, FxHashMap<String, Vec<u64>>>,
+    owner_to_id: Shared<FxHashMap<String, u16>>,
+    by_owner: Shared<Vec<Vec<u64>>>,
+    by_owner_name: Shared<FxHashMap<String, ModifierBuckets>>,
+    by_event_hot: Shared<[Vec<u64>; crate::vm::ir::HOT_EVENT_COUNT]>,
+    by_event_owner_hot: Shared<[FxHashMap<u16, Vec<u64>>; crate::vm::ir::HOT_EVENT_COUNT]>,
+    by_event: ModifierBuckets,
+    by_event_owner: Shared<FxHashMap<String, ModifierBuckets>>,
     stat_cache_by_owner: Vec<OwnerStatCache>,
     pub stat_epoch: u64,
     pub entity_stat_epoch: u64,
@@ -810,16 +820,16 @@ pub struct ModifierEngine {
     pub one_more_per_turn_owners: FxHashSet<String>,
     pub active_hit_order_cutoff: Option<u64>,
     apc_watcher_uids: Vec<u64>,
-    apc_watcher_by_owner: FxHashMap<String, Vec<u64>>,
+    apc_watcher_by_owner: ModifierBuckets,
     dvc_watcher_uids: Vec<u64>,
-    dvc_watcher_by_key: FxHashMap<i32, Vec<u64>>,
+    dvc_watcher_by_key: Shared<FxHashMap<i32, Vec<u64>>>,
     epc_watcher_uids: Vec<u64>,
     owner_flag_bits: Vec<u32>,
-    owner_flag_counts: FxHashMap<String, FxHashMap<String, u32>>,
+    owner_flag_counts: Shared<FxHashMap<String, FxHashMap<String, u32>>>,
     owner_flags_dirty: FxHashSet<String>,
     pub team_block_count: usize,
     pub team_block_uids: Vec<u64>,
-    owner_prop_uids: Vec<Vec<u64>>,
+    owner_prop_uids: Shared<Vec<Vec<u64>>>,
     bind_value_deltas: Vec<ModifierBindValueDelta>,
 }
 
@@ -1009,7 +1019,8 @@ impl ModifierEngine {
             } else {
                 let mut by_own = FxHashMap::default();
                 by_own.insert(owner_id.to_string(), vec![uid]);
-                self.by_event_owner.insert(ev_name.to_string(), by_own);
+                self.by_event_owner
+                    .insert(ev_name.to_string(), Shared::new(by_own));
             }
         }
     }
@@ -2000,7 +2011,7 @@ impl ModifierEngine {
                 let mut by_name = FxHashMap::default();
                 by_name.insert(eff_mod_name.to_string(), vec![new_uid]);
                 self.by_owner_name
-                    .insert(params.owner_id.to_string(), by_name);
+                    .insert(params.owner_id.to_string(), Shared::new(by_name));
             }
             for ev_name in def.callbacks_by_event.keys() {
                 self.register_event_uid(ev_name, params.owner_id, owner_slot, new_uid);
@@ -2761,7 +2772,7 @@ impl ModifierEngine {
         let mut expired = Vec::new();
         for &uid in uids {
             let should_destroy = {
-                let Some(m) = self.by_uid.get_mut(&uid) else {
+                let Some(m) = self.by_uid.get(&uid) else {
                     continue;
                 };
                 if m.destroyed {
@@ -2783,7 +2794,7 @@ impl ModifierEngine {
                     continue;
                 }
                 let new_lt = lt - 1.0;
-                m.life_time = Some(new_lt);
+                self.by_uid.get_mut(&uid).unwrap().life_time = Some(new_lt);
                 new_lt <= 0.0
             };
             if should_destroy {
@@ -3480,6 +3491,53 @@ mod tests {
         )
         .unwrap();
         b
+    }
+
+    #[test]
+    fn fork_detaches_only_written_modifiers_and_keeps_caches_and_listeners_local() {
+        let bundle = sample_bundle();
+        let mut root = ModifierEngine::new();
+        let mut add = |mod_name| {
+            root.add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: "DPS",
+                    caster_id: "DPS",
+                    mod_name,
+                    ability_name: "Ab_Core",
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap()
+            .uid
+        };
+        let timed = add("M_Buff");
+        let permanent = add("M_Early");
+        let speed = |eng: &mut ModifierEngine| {
+            eng.get_stat_sums("DPS", StatType::Speed, false, None, false).0
+        };
+        assert_eq!(speed(&mut root), 0.0);
+        let mut fork = root.clone();
+        let shared = |eng: &ModifierEngine, uid| {
+            std::ptr::eq(root.get_modifier(uid).unwrap(), eng.get_modifier(uid).unwrap())
+        };
+        assert!(shared(&fork, timed));
+        fork.collect_expired_life_step("TurnEnd", "DPS", 1);
+        assert!(!shared(&fork, timed));
+        assert!(shared(&fork, permanent));
+        assert_eq!(fork.get_modifier(timed).unwrap().life_time, Some(1.0));
+        assert_eq!(root.get_modifier(timed).unwrap().life_time, Some(2.0));
+        fork.stack_property(timed, "SpeedDelta", 12.0, false, false);
+        assert_eq!(speed(&mut fork), 12.0);
+        assert_eq!(speed(&mut root), 0.0);
+        fork.destroy_all_for_entity(&bundle, "DPS");
+        assert_eq!(root.owner_modifier_uids_slice("DPS", None), &[timed, permanent]);
+        assert!(fork.owner_modifier_uids_slice("DPS", None).is_empty());
+        assert!(!fork.has_event_listeners("OnBeforeHitAll", Some("DPS")));
+        assert!(root.has_event_listeners("OnBeforeHitAll", Some("DPS")));
+        assert!(root.has_modifier("DPS", "M_Buff", None));
+        assert!(!fork.has_modifier("DPS", "M_Buff", None));
     }
 
     #[test]

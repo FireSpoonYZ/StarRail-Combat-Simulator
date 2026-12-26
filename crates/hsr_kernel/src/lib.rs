@@ -10,6 +10,7 @@
 //! - [`scheduler`]: 4-tier extra-action / follow-up / extra-turn scheduler with 3 stage fences
 
 pub mod audit;
+pub mod axis;
 pub mod builder;
 pub mod damage;
 pub mod diag;

@@ -278,7 +278,9 @@ fn test_phase3b_switch_case_schema_attack_grouping_and_summon_monster() {
             is_boss: false,
             weaknesses: vec!["Ice".to_string()],
             damage_res: FxHashMap::default(),
+            debuff_resist: FxHashMap::default(),
             effect_res: 0.1,
+            effect_hit_rate: 0.36,
             ability_list: Vec::new(),
             passive_start_abilities: Vec::new(),
             initial_dynamics: FxHashMap::default(),
@@ -423,6 +425,19 @@ fn test_phase3b_switch_case_schema_attack_grouping_and_summon_monster() {
     world.execute_ability("Ab_3b", ctx2, "OnStart").unwrap();
     assert_eq!(world.damage_log.len(), 6);
     assert!((world.damage_log[3].breakdown.base_dmg - 1250.0).abs() < 1e-6);
+
+    world.is_infinite_wave = true;
+    world.infinite_wave_max_count = 1;
+    world.infinite_wave_pool.push((world.summon_blueprints[&9001].clone(), 1));
+    let refill = serde_json::json!({
+        "$type": "RPG.GameCore.SummonMonster",
+        "SummonMonsterDataList": [{"LocationType": "FormationRecord"}]
+    });
+    world.execute_task(&refill, &mut sctx).unwrap();
+    let name = &world.named_targets_map["LastSummonMonsters"][0];
+    let replacement = world.get_entity(name).unwrap();
+    assert!(replacement.infinite_formation_slot.is_some());
+    assert_eq!((replacement.base_effect_hit_rate, replacement.base_effect_res), (0.36, 0.1));
 }
 
 #[test]
@@ -703,6 +718,7 @@ fn test_destroy_battle_character_clears_added_abilities_for_recreate() {
             max_sp: 0.0,
             element: String::new(),
             have_action_delay: true,
+            is_player_controlled: true,
             ability_list: vec!["Ab_BE_Check".to_string()],
             passive_start_abilities: Vec::new(),
             initial_dynamics: FxHashMap::default(),
@@ -728,6 +744,10 @@ fn test_destroy_battle_character_clears_added_abilities_for_recreate() {
     // First create: OnAdd attaches M_BE_Check.
     world.execute_task(&create_task, &mut ctx).unwrap();
     assert!(world.modifier_engine.has_modifier("BattleEvent_99901", "M_BE_Check", None));
+    assert!(world.get_entity("BattleEvent_99901").unwrap().is_player_controlled);
+    world.get_entity_mut("BattleEvent_99901").unwrap().is_player_controlled = false;
+    world.execute_task(&create_task, &mut ctx).unwrap();
+    assert!(world.get_entity("BattleEvent_99901").unwrap().is_player_controlled);
     world.named_targets_map.insert("BE_Unique".to_string(), vec!["BattleEvent_99901".to_string()]);
 
     // Destroy via DestroyBattleCharacter: must clear modifiers and added_abilities.
@@ -738,6 +758,7 @@ fn test_destroy_battle_character_clears_added_abilities_for_recreate() {
     // Re-create: OnAdd must run again and re-attach M_BE_Check.
     world.execute_task(&create_task, &mut ctx).unwrap();
     assert!(world.modifier_engine.has_modifier("BattleEvent_99901", "M_BE_Check", None));
+    assert!(world.get_entity("BattleEvent_99901").unwrap().is_player_controlled);
 }
 
 #[test]
@@ -775,7 +796,9 @@ fn summon_monster_inherits_phase_hp_and_toughness_for_set_monster_phase() {
             is_boss: true,
             weaknesses: vec!["Fire".to_string()],
             damage_res: FxHashMap::default(),
+            debuff_resist: [("STAT_CTRL".to_string(), 1.0)].into_iter().collect(),
             effect_res: 0.3,
+            effect_hit_rate: 0.4,
             ability_list: vec!["Ab_SummonPhase3".to_string()],
             passive_start_abilities: vec!["Ab_SummonPhase3".to_string()],
             initial_dynamics: FxHashMap::default(),
@@ -804,6 +827,9 @@ fn summon_monster_inherits_phase_hp_and_toughness_for_set_monster_phase() {
         .get_entity("BossAvatar_1")
         .expect("summoned boss avatar should exist");
     assert_eq!(summoned.monster_phase, 3);
+    assert_eq!(summoned.debuff_resist["STAT_CTRL"], 1.0);
+    assert_eq!(summoned.base_effect_res, 0.3);
+    assert_eq!(summoned.base_effect_hit_rate, 0.4);
     assert_eq!(summoned.max_phase, 3);
     assert!((summoned.base_max_hp - 16500.0).abs() < 1e-6);
     assert!((summoned.current_hp - 16500.0).abs() < 1e-6);
@@ -3075,9 +3101,13 @@ fn test_use_skill_one_more_records_child_skill_index() {
     });
     world.execute_task(&task, &mut ctx).unwrap();
 
+    let refresh = serde_json::json!({
+        "$type": "RPG.GameCore.UseSkillOneMore", "SkillType": "ControlSkill01", "RefreshActionType": true
+    });
+    world.execute_task(&refresh, &mut ctx).unwrap();
     assert_eq!(
-        world.pending_use_skill_one_more.get("Hero"),
-        Some(&vec![("ControlSkill03".to_string(), Some(1))])
+        world.pending_use_skill_one_more["Hero"],
+        [("ControlSkill03".to_string(), Some(1), false), ("ControlSkill01".to_string(), None, true)]
     );
     assert!(world.scheduler.continuous_action_hold());
 }
@@ -4270,7 +4300,7 @@ fn test_turn_insert_action_skill_index_preserves_dynamic_values_and_strings() {
     assert_eq!(world.scheduled_payloads.len(), 1);
     let payload = world.scheduled_payloads.values().next().unwrap();
     match payload {
-        ScheduledPayload::InsertAction { action } => {
+        ScheduledPayload::InsertAction { action, .. } => {
             assert_eq!(
                 action.override_ability,
                 Some(("Ab_Skill1".to_string(), "Elation".to_string()))

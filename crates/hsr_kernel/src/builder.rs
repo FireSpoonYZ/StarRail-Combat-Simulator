@@ -1011,6 +1011,8 @@ fn compile_battle_event_blueprint(
                 entry_ability: entry_ab.clone(),
                 skill_type: sk_type.clone(),
                 attack_type: atk_type.clone(),
+                use_type: sk_cfg.get("UseType").and_then(Value::as_str).unwrap_or_default().into(),
+                target_info: sk_cfg.get("TargetInfo").filter(|v| v.is_object()).cloned(),
                 always_auto_lock,
             },
         );
@@ -1190,11 +1192,20 @@ fn compile_battle_event_blueprint(
         .and_then(Value::as_f64)
         .or_else(|| be.override_properties.get("MaxSP").copied())
         .unwrap_or(0.0);
+    // A listener-only assist has neither a turn skill nor a clock. Its OnAdd installs the trigger.
+    let listener_only = be.event_sub_type == "AssistEvent"
+        && cfg_path.is_empty()
+        && be.effective_speed == 0.0
+        && ability_list.iter().any(|name| {
+            ability_index.get_ability(name).is_some_and(|ab| {
+                ab["OnAdd"].as_array().is_some_and(|tasks| !tasks.is_empty())
+            })
+        });
     let have_action_delay = cfg
         .get("HaveActionDelay")
         .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let base_speed = if be.effective_speed > 0.0 {
+        .unwrap_or(!listener_only);
+    let base_speed = if be.effective_speed > 0.0 || listener_only {
         be.effective_speed
     } else {
         140.0
@@ -1226,6 +1237,7 @@ fn compile_battle_event_blueprint(
             max_sp,
             element: elem,
             have_action_delay,
+            is_player_controlled: cfg["IsPlayerControlled"].as_bool().unwrap_or(false),
             ability_list,
             passive_start_abilities,
             initial_dynamics,
@@ -1276,7 +1288,9 @@ fn monster_to_blueprint(
         is_boss,
         weaknesses: m.weaknesses.clone(),
         damage_res: m.damage_res.clone(),
+        debuff_resist: m.debuff_resist.clone(),
         effect_res: m.status_resistance,
+        effect_hit_rate: m.status_probability,
         ability_list: m.ability_list.clone(),
         passive_start_abilities: passive_starts,
         initial_dynamics: init_dyns,
@@ -1637,6 +1651,38 @@ fn build_avatar_change_blueprint(
     }))
 }
 
+fn bind_equipment_modifiers(
+    sim: &mut TurnSimulator,
+    tables: &mut ExcelTables,
+    caster: &str,
+    ability: &Value,
+    equipment: Option<(i64, i64)>,
+    relic: Option<(i64, i64)>,
+) -> Result<(), String> {
+    let Some(modifiers) = ability.get("Modifiers").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    for (name, modifier) in modifiers {
+        if modifier.get("DynamicValues").is_none() {
+            continue;
+        }
+        let values = hsr_data::resolve_ability_dynamic_floats(
+            tables, modifier,
+            equipment.map(|(id, _)| id), equipment.map_or(1, |(_, rank)| rank),
+            relic.map(|(id, _)| id), relic.map_or(0, |(_, count)| count),
+        ).map_err(|e| format!("{caster}/{name}: {e}"))?;
+        if !values.is_empty() {
+            let ability = ability["Name"].as_str().ok_or("unnamed equipment ability")?;
+            sim.world.equipment_modifier_params.entry(name.clone()).or_default().push(
+                crate::vm::world::EquipmentModifierParams {
+                    caster: caster.into(), ability: ability.into(), values,
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
 fn register_member_equipment_and_passives(
     sim: &mut TurnSimulator,
     member: &CompiledMemberArtifacts,
@@ -1678,6 +1724,8 @@ fn register_member_equipment_and_passives(
             ctx.ability_target_ids = vec![name.clone()];
             ctx.modifier_owner_id = Some(name.clone());
             sim.world.execute_ability(ab_name, ctx, "OnStart")?;
+        } else if sim.world.native_challenge {
+            return Err(format!("{name}: missing passive ability {ab_name}"));
         }
     }
     Ok(())
@@ -1927,6 +1975,15 @@ pub fn build_battle_with_hook<F>(
 where
     F: FnOnce(&mut TurnSimulator),
 {
+    build_battle_inner(loader, spec, pre_enter_hook, None)
+}
+
+pub(crate) fn build_battle_inner<F: FnOnce(&mut TurnSimulator)>(
+    loader: &mut GameDataLoader,
+    spec: &BattleSetupSpec,
+    pre_enter_hook: Option<F>,
+    axis: Option<&crate::axis::PreparedBattle>,
+) -> Result<TurnSimulator, String> {
     loader.ensure_ability_index().map_err(|e| e.to_string())?;
     loader.tables.ensure_avatars().map_err(|e| e.to_string())?;
     loader.tables.ensure_avatar_skills().map_err(|e| e.to_string())?;
@@ -1952,7 +2009,16 @@ where
     sim.auto_ult = spec.auto_ult;
     sim.world.auto_ult = spec.auto_ult;
     sim.world.crit_mode = spec.crit_mode.unwrap_or(CritMode::Expected);
-    sim.world.sp = SkillPointManager::new(spec.initial_sp, 5, false);
+    sim.world.sp = SkillPointManager::new(spec.initial_sp, 5, axis.is_some());
+    if let Some(input) = axis {
+        sim.world.set_free_run_rng_seed(Some(input.seed));
+        sim.world.strict_unknown_tasks = true;
+        sim.world.native_challenge = true;
+        sim.world.record_break_damage = true;
+        // MoC starts with the floor's remaining budget; Peak sets its own limit on entry.
+        sim.world.challenge_turn_limit = input.moc_countdown.map(|(_, limit)| limit);
+        sim.manual_pause_on_insert = true;
+    }
 
     // Populate global modifier status & dispel metadata
     if let Some(st_map) = &loader.tables.status_type_by_mod {
@@ -2023,9 +2089,13 @@ where
     *sim.world.maze_buff_params = mb_params;
 
     // Compile stage
-    let stage: CompiledStageSpec = {
+    let compiled_stage;
+    let stage = if let Some(input) = axis {
+        &input.stage
+    } else {
         let ab_idx = loader.ability_index.as_ref().unwrap();
-        load_stage(&mut loader.tables, ab_idx, spec.stage_id).map_err(|e| e.to_string())?
+        compiled_stage = load_stage(&mut loader.tables, ab_idx, spec.stage_id).map_err(|e| e.to_string())?;
+        &compiled_stage
     };
     sim.world.stage_type = stage.stage_type.clone();
     sim.world.stage_id = stage.stage_id as i32;
@@ -2152,14 +2222,15 @@ where
                 None
             } else {
                 let ab_idx = loader.ability_index.as_ref().unwrap();
-                get_equipment_ability(
-                    &mut loader.tables,
-                    ab_idx,
-                    lc_id,
-                    member.light_cone_superimposition,
-                )
-                .map_err(|e| e.to_string())?
-                .map(|(ab_n, _ab_val, dyn_m)| (ab_n, dyn_m))
+                let rank = member.light_cone_superimposition;
+                if let Some((name, ability, values)) = get_equipment_ability(
+                    &mut loader.tables, ab_idx, lc_id, rank,
+                ).map_err(|e| e.to_string())? {
+                    bind_equipment_modifiers(&mut sim, &mut loader.tables, &entity_name, ability, Some((lc_id, rank)), None)?;
+                    Some((name, values))
+                } else {
+                    None
+                }
             }
         } else {
             None
@@ -2170,10 +2241,11 @@ where
         let mut relic_abilities = Vec::new();
         for (sid, pcs) in relic_pairs {
             let ab_idx = loader.ability_index.as_ref().unwrap();
-            if let Some((ab_n, _ab_val, dyn_m)) =
+            if let Some((ab_n, ability, dyn_m)) =
                 get_relic_ability(&mut loader.tables, ab_idx, sid, pcs)
                     .map_err(|e| e.to_string())?
             {
+                bind_equipment_modifiers(&mut sim, &mut loader.tables, &entity_name, ability, None, Some((sid, pcs)))?;
                 relic_abilities.push((ab_n, dyn_m));
             }
         }
@@ -2483,10 +2555,12 @@ where
     }
 
     // Also include AvatarGlobalBuffConfig abilities & AvatarChange target abilities
-    let global_buff_rows = loader
-        .tables
-        .try_read_excel_rows("AvatarGlobalBuffConfig.json")
-        .to_vec();
+    let global_buff_rows = if axis.is_some() {
+        loader.tables.read_excel_rows("AvatarGlobalBuffConfig.json")
+            .map_err(|e| format!("AvatarGlobalBuffConfig: {e}"))?
+    } else {
+        loader.tables.try_read_excel_rows("AvatarGlobalBuffConfig.json")
+    }.to_vec();
     for grow in &global_buff_rows {
         let mb_id = unwrap_excel_i64(grow.get("MazeBuffID"), 0);
         if mb_id > 0 {
@@ -2685,7 +2759,9 @@ where
         ent.policy = m.setup.policy.clone();
         ent.default_ally_target = m.setup.default_ally_target.clone();
 
-        if let Some(ref panel) = m.setup.pre_battle_panel {
+        if let Some(input) = axis {
+            input.loadouts[idx].apply(&mut ent)?;
+        } else if let Some(ref panel) = m.setup.pre_battle_panel {
             apply_pre_battle_panel(&mut ent, panel);
         }
 
@@ -2702,7 +2778,8 @@ where
         if let Some(ep) = explicit_ep {
             ent.energy = ep.clamp(0.0, ent.max_energy);
         } else if !ent.uses_special_sp {
-            ent.energy = 0.5 * ent.max_energy;
+            let ratio = axis.map_or(0.5, |input| input.avatars[idx].initial_energy_ratio);
+            ent.energy = ratio * ent.max_energy;
         } else {
             ent.energy = 0.0;
         }
@@ -2723,6 +2800,15 @@ where
         }
 
         sim.add_entity(ent, m.skill_set.clone());
+        if axis.is_some() {
+            for skill in m.char_spec.config["SkillList"].as_array().into_iter().flatten() {
+                if let (Some(key), Some(use_type)) = (skill["Name"].as_str(), skill["UseType"].as_str()) {
+                    if !key.is_empty() && !use_type.is_empty() {
+                        sim.set_skill_use_type(&m.entity_name, key, use_type);
+                    }
+                }
+            }
+        }
 
         // Dynamic values & rank activation
         for (&dh, &dv) in &m.char_spec.dynamic_floats {
@@ -3018,7 +3104,7 @@ where
                 .iter()
                 .find(|m| m.entity_name == *tl || m.setup.avatar_id.to_string() == *tl)
         })
-        .or_else(|| compiled_members.first());
+        .or_else(|| if axis.is_none() { compiled_members.first() } else { None });
     if let Some(leader) = leader_opt {
         let leader_elem = spec
             .entry_element
@@ -3035,7 +3121,7 @@ where
             &mut sim,
             &leader.entity_name,
             &leader_elem,
-            &stage,
+            stage,
             spec.entry_toughness,
         )?;
     }
@@ -3052,7 +3138,7 @@ where
             execute_maze_buff_ability(&mut sim, ab_n, params)?;
         }
     }
-    // AvatarGlobalBuffConfig (AppendAvatarToBattle=True), matching stage_director.py L129-170
+    // AppendAvatarToBattle controls stat lookup, not whether an in-team stage ability is active.
     let team_aids: FxHashSet<i64> = spec.team.iter().map(|t| t.avatar_id).collect();
     let extra_mb_set: FxHashSet<i64> = spec
         .extra_maze_buff_ids
@@ -3060,15 +3146,9 @@ where
         .copied()
         .filter(|&id| id > 0)
         .collect();
-    let mut wanted_global_mb_ids: Vec<i64> = Vec::new();
+    let mut wanted_global_mb_ids = Vec::new();
+    let mut after_born = Vec::new();
     for grow in &global_buff_rows {
-        if !grow
-            .get("AppendAvatarToBattle")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            continue;
-        }
         let aid = unwrap_excel_i64(grow.get("AvatarID"), 0);
         let mb_id = unwrap_excel_i64(grow.get("MazeBuffID"), 0);
         if aid <= 0 || mb_id <= 0 {
@@ -3076,7 +3156,8 @@ where
         }
         let in_team = team_aids.contains(&aid);
         let in_extra = extra_mb_set.contains(&mb_id);
-        if in_team || in_extra {
+        let append = grow.get("AppendAvatarToBattle").and_then(Value::as_bool).unwrap_or(false);
+        if append && (in_team || in_extra) {
             sim.world.appended_global_avatar_ids.insert(aid as u32);
             if let Ok(Some(av_stats)) = get_avatar_base_stats(&mut loader.tables, aid, 80, Some(6))
             {
@@ -3094,16 +3175,27 @@ where
                     .insert(aid as u32, props);
             }
         }
-        if in_team && !wanted_global_mb_ids.contains(&mb_id) {
+        if in_team && axis.is_some() {
+            let row = loader.tables.avatar_maze_buffs.as_ref().and_then(|m| m.get(&mb_id))
+                .ok_or_else(|| format!("AvatarMazeBuff: {mb_id}"))?;
+            let abilities = match row["InBattleBindingType"].as_str() {
+                Some("StageAbilityBeforeCharacterBorn") => &mut wanted_global_mb_ids,
+                Some("StageAbilityAfterCharacterBorn") => &mut after_born,
+                _ => return Err(format!("AvatarMazeBuff {mb_id}: unsupported InBattleBindingType")),
+            };
+            let name = row["InBattleBindingKey"].as_str().unwrap_or_default();
+            if !sim.world.bundle.abilities.contains_key(name) {
+                return Err(format!("AvatarMazeBuff {mb_id}: missing ability {name}"));
+            }
+            abilities.push(mb_id);
+        } else if in_team && append && !wanted_global_mb_ids.contains(&mb_id) {
             wanted_global_mb_ids.push(mb_id);
         }
     }
-    if !wanted_global_mb_ids.is_empty() {
-        if let Ok(abs) = resolve_maze_buff_abilities(&mut loader.tables, &wanted_global_mb_ids) {
-            for (ab_n, params) in &abs {
-                execute_maze_buff_ability(&mut sim, ab_n, params)?;
-            }
-        }
+    for (name, params) in resolve_maze_buff_abilities(&mut loader.tables, &wanted_global_mb_ids)
+        .map_err(|e| e.to_string())?
+    {
+        execute_maze_buff_ability(&mut sim, &name, &params)?;
     }
     for (ab_n, params) in &extra_maze_buffs {
         execute_maze_buff_ability(&mut sim, ab_n, params)?;
@@ -3116,6 +3208,12 @@ where
             sim.set_active_wave_ability(Some(wab.clone()));
         }
     }
+    let is_countdown = |be: &CompiledBattleEventSpec| {
+        be.battle_event_id > 0 && be.effective_speed > 0.0 && (
+            be.event_sub_type == "BattleVersusBarWarningEvent"
+            || axis.and_then(|input| input.moc_countdown).is_some_and(|(id, _)| id == be.battle_event_id)
+        )
+    };
     for be in &stage.battle_events {
         let sub_type = be.event_sub_type.as_str();
         if !matches!(be.team.as_str(), "" | "TeamNeutral")
@@ -3123,7 +3221,14 @@ where
         {
             continue;
         }
-        if sub_type == "BattleVersusBarWarningEvent" && be.effective_speed > 0.0 {
+        if axis.is_some() {
+            for name in &be.ability_list {
+                if !name.is_empty() && !sim.world.bundle.abilities.contains_key(name) {
+                    return Err(format!("BattleEvent {}: missing ability {name}", be.battle_event_id));
+                }
+            }
+        }
+        if is_countdown(be) {
             continue;
         }
         for ab_n in &be.ability_list {
@@ -3184,6 +3289,11 @@ where
         .map(|e| e.name.clone())
         .collect();
     dispatch_create_for_all(&mut sim)?;
+    for (name, params) in resolve_maze_buff_abilities(&mut loader.tables, &after_born)
+        .map_err(|e| e.to_string())?
+    {
+        execute_maze_buff_ability(&mut sim, &name, &params)?;
+    }
     sync_full_hps(&mut sim, &full_all_before_p3);
 
     // Phase 4: init_wave0_enemies_and_monster_be
@@ -3249,6 +3359,9 @@ where
             })
             .map(|m| m.entity_name.clone());
         let Some(ename) = matched_name else {
+            if axis.is_some() {
+                return Err(format!("unknown technique user: {user_key}"));
+            }
             continue;
         };
         let tech_ab = sim
@@ -3264,7 +3377,11 @@ where
             sim.world.execute_ability(&tech_ab, ctx, "OnStart")?;
             if !spec.defer_opening_drain {
                 sim.drain_scheduler()?;
+            } else if axis.is_some() && sim.world.scheduler.has_pending() {
+                return Err(format!("{tech_ab}: pending action before OnEnterBattle"));
             }
+        } else if axis.is_some() {
+            return Err(format!("{ename}: missing SkillMaze ability {tech_ab}"));
         }
     }
 
@@ -3280,6 +3397,9 @@ where
                     continue;
                 };
                 if !sim.world.bundle.abilities.contains_key(prep_ab) {
+                    if axis.is_some() {
+                        return Err(format!("missing LineupPrepareAbilityList: {prep_ab}"));
+                    }
                     continue;
                 }
                 let mut pctx = ExecutionContext::new(&m.entity_name, prep_ab);
@@ -3317,8 +3437,7 @@ where
         {
             continue;
         }
-        let use_countdown_entity =
-            sub_type == "BattleVersusBarWarningEvent" && be.battle_event_id > 0 && be.effective_speed > 0.0;
+        let use_countdown_entity = is_countdown(be);
         let host_id = if use_countdown_entity {
             let be_name = format!("BattleEvent_{}", be.battle_event_id);
             if sim.world.get_entity(&be_name).is_none() {

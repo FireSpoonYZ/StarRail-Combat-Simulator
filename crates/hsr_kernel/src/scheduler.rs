@@ -104,8 +104,50 @@ pub enum PopResult {
     Blocked,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum InsertListener {
+    /// Static index in this modifier's _CallbackList, not a runtime listener id.
+    Callback(usize),
+    DynamicValue { watch: usize, range: usize, event: RangeEvent },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum RangeEvent {
+    OnEnterRange,
+    OnChange,
+    OnExitRange,
+}
+
+/// Immutable VM location and live entity identities at TurnInsertAction enqueue time.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InsertSite {
+    pub wave: i32,
+    pub turn: i64,
+    pub caster: (String, Option<usize>),
+    pub recipient: (String, Option<usize>),
+    /// Global modifier sites are not owned by the skill that happened to apply them.
+    pub ability: Option<String>,
+    pub modifier: Option<String>,
+    pub owner: Option<(String, Option<usize>)>,
+    pub callback: Option<InsertListener>,
+    pub path: Vec<usize>,
+    pub tags: Vec<String>,
+    pub kind: ActionKind,
+    pub category: ActionScheduleCategory,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InsertSource {
+    pub site: InsertSite,
+    pub ordinal: u64,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ActionScheduler {
+    insert_counts: FxHashMap<InsertSite, u64>,
     pub staging_intents: Vec<ScheduledActionIntent>,
     pub immediate_queue: VecDeque<ScheduledActionIntent>,
     pub followup_queue: VecDeque<ScheduledActionIntent>,
@@ -358,6 +400,13 @@ impl ActionScheduler {
             removed += b - q.len();
         }
         removed
+    }
+
+    pub(crate) fn insert_source(&mut self, site: InsertSite) -> Box<InsertSource> {
+        // Count at enqueue, including inserts subsequently cancelled or invalidated.
+        let count = self.insert_counts.entry(site.clone()).or_default();
+        *count += 1;
+        Box::new(InsertSource { site, ordinal: *count })
     }
 
     pub fn enqueue(&mut self, world: &dyn SchedulerWorld, mut intent: ScheduledActionIntent) -> u64 {

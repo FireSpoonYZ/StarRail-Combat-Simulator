@@ -29,6 +29,28 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 
 impl BattleWorld {
+    pub(crate) fn set_level_challenge_turn_limit(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &ExecutionContext,
+    ) -> Result<(), String> {
+        if !self.native_challenge {
+            return Ok(());
+        }
+        let count = self.eval_dynamic_value(map.get("LimitCount"), ctx, f64::NAN);
+        if map.get("LimitType").and_then(Value::as_str) != Some("Lose")
+            || count.fract() != 0.0
+            || !(1.0..=u32::MAX as f64).contains(&count)
+        {
+            return Err(format!(
+                "{}: unsupported SetLevelChallengeTurnLimit {map:?}",
+                ctx.ability_name
+            ));
+        }
+        self.challenge_turn_limit = Some(count as u32);
+        Ok(())
+    }
+
     pub fn record_infinite_seen_name(&mut self, full_name: &str) {
         let (base, num) = if let Some((b, s)) = full_name.rsplit_once('_') {
             if let Ok(n) = s.parse::<usize>() {
@@ -319,6 +341,7 @@ impl BattleWorld {
                 ent.base_atk = bp.base_atk;
                 ent.base_def = bp.base_def;
                 ent.base_effect_res = bp.effect_res;
+                ent.base_effect_hit_rate = bp.effect_hit_rate;
                 ent.level = bp.level;
                 ent.max_toughness = bp.max_toughness;
                 ent.current_toughness = bp.max_toughness;
@@ -330,6 +353,7 @@ impl BattleWorld {
                     .clone()
                     .unwrap_or_else(|| bp.weaknesses.clone());
                 ent.damage_res = bp.damage_res.clone();
+                ent.debuff_resist = bp.debuff_resist.clone();
                 ent.monster_id = bp.monster_id;
                 ent.monster_template_id = bp.monster_template_id;
                 ent.summon_ids = bp.summon_ids.clone();
@@ -617,6 +641,7 @@ impl BattleWorld {
             ent.base_atk = bp.base_atk;
             ent.base_def = bp.base_def;
             ent.base_effect_res = bp.effect_res;
+            ent.base_effect_hit_rate = bp.effect_hit_rate;
             ent.level = bp.level;
             ent.max_toughness = bp.max_toughness;
             ent.current_toughness = bp.max_toughness;
@@ -628,6 +653,7 @@ impl BattleWorld {
                 .clone()
                 .unwrap_or_else(|| bp.weaknesses.clone());
             ent.damage_res = bp.damage_res.clone();
+            ent.debuff_resist = bp.debuff_resist.clone();
             ent.monster_id = bp.monster_id;
             ent.monster_template_id = bp.monster_template_id;
             ent.summon_ids = bp.summon_ids.clone();
@@ -925,6 +951,7 @@ impl BattleWorld {
             ent.max_energy = bp.max_sp;
             ent.element = bp.element.clone();
             ent.have_action_delay = bp.have_action_delay;
+            ent.is_player_controlled = bp.is_player_controlled;
             ent.distance_remaining = init_dist;
             ent.master_name = Some(specified_caster.clone());
             ent.is_battle_event = true;
@@ -946,6 +973,7 @@ impl BattleWorld {
             ent.max_energy = bp.max_sp;
             ent.element = bp.element.clone();
             ent.have_action_delay = bp.have_action_delay;
+            ent.is_player_controlled = bp.is_player_controlled;
             ent.distance_remaining = init_dist;
             ent.master_name = Some(specified_caster.clone());
             ent.is_battle_event = true;
@@ -1013,7 +1041,15 @@ impl BattleWorld {
             let mut sub = ExecutionContext::new(&be_name, ab_name);
             sub.ability_target_ids = vec![be_name.clone()];
             sub.modifier_owner_id = Some(be_name.clone());
-            self.execute_ability(ab_name, sub, "OnStart")?;
+            // Register a passive assist without firing the insert abilities that consume it.
+            let phase = if bp.event_sub_type == "AssistEvent" && !bp.have_action_delay
+                && !bp.passive_start_abilities.contains(ab_name)
+            {
+                "OnAdd"
+            } else {
+                "OnStart"
+            };
+            self.execute_ability(ab_name, sub, phase)?;
         }
         if let Some(Value::Array(on_create)) = map.get("OnBattleEventCreate") {
             if !on_create.is_empty() {
@@ -1664,9 +1700,14 @@ impl BattleWorld {
             }
             let mut ph_ctx = ExecutionContext::new(tid.clone(), "");
             ph_ctx.param_entity_id = Some(tid.clone());
+            // Deferred phase inserts run outside OnLimboWaitHeal; selectors still need
+            // to see the changing monster before AddModifier applies its AliveOnly gate.
+            let include_phase_limbo = self.include_phase_limbo;
+            self.include_phase_limbo |= was_limbo_before;
             let ph_res = self
                 .dispatch_event("OnMonsterPhaseChanged", Some(&tid), &mut ph_ctx)
                 .and_then(|_| self.dispatch_event("OnListenMonsterPhaseChanged", None, &mut ph_ctx));
+            self.include_phase_limbo = include_phase_limbo;
             if was_limbo_before {
                 if let Some(e) = self.get_entity_mut(&tid) {
                     e.current_hp = new_hp;
@@ -1935,4 +1976,54 @@ impl BattleWorld {
         Ok(())
     }
 
+}
+
+#[cfg(test)]
+mod challenge_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn challenge_clock_uses_native_tasks_and_survives_wave_change() {
+        let mut world = BattleWorld::new();
+        let mut ctx = ExecutionContext::new("BattleEvent_30504", "CountDown");
+        let limit = json!({"$type":"RPG.GameCore.SetLevelChallengeTurnLimit", "LimitType":"Lose",
+            "LimitCount":{"IsDynamic":true, "DynamicKey":"BattleEventTurnLeftParam"}});
+        let tick = json!({"$type":"RPG.GameCore.LevelChallengeTurnAcc"});
+        let zero = json!({"$type":"RPG.GameCore.ByCompareChallengeLeft", "CompareType":"LessEqual"});
+        let done = json!({"$type":"RPG.GameCore.ByBattleHasCertainResult"});
+        world.execute_task(&limit, &mut ctx).unwrap();
+        assert_eq!(world.challenge_turn_limit, None);
+        world.native_challenge = true;
+        assert!(world.execute_task(&limit, &mut ctx).is_err());
+        assert!(world.execute_task(&tick, &mut ctx).is_err());
+        assert!(eval_predicate(&world, Some(&zero), &ctx).is_err());
+        ctx.local_dynamics.insert(dotnet_hash("BattleEventTurnLeftParam"), 3.0);
+        world.execute_task(&limit, &mut ctx).unwrap();
+        world.execute_task(&tick, &mut ctx).unwrap();
+        world.current_wave += 1;
+        world.execute_task(&tick, &mut ctx).unwrap();
+        assert_eq!(world.challenge_turns_left().unwrap(), 1);
+        assert!(!eval_predicate(&world, Some(&done), &ctx).unwrap());
+        let mut fork = world.clone();
+        fork.execute_task(&tick, &mut ctx).unwrap();
+        assert!(eval_predicate(&fork, Some(&zero), &ctx).unwrap());
+        assert!(eval_predicate(&fork, Some(&done), &ctx).unwrap());
+        assert_eq!(world.challenge_turns_elapsed, 2);
+    }
+
+    #[test]
+    fn challenge_scoring_tasks_survive_pruning_and_cannot_silently_disappear() {
+        let mut world = BattleWorld::new();
+        let mut ctx = ExecutionContext::new("__LEVEL__", "score");
+        for name in ["SetBattleTargetProgress", "SetBattleScoringItem", "CreateBattleTarget"] {
+            let task = json!({"$type":format!("RPG.GameCore.{name}")});
+            let tasks = hsr_data::prune_task_list(std::slice::from_ref(&task));
+            assert_eq!(tasks, [task]);
+            world.native_challenge = false;
+            world.execute_tasks(&tasks, &mut ctx).unwrap();
+            world.native_challenge = true;
+            assert!(world.execute_tasks(&tasks, &mut ctx).unwrap_err().contains(name));
+        }
+    }
 }

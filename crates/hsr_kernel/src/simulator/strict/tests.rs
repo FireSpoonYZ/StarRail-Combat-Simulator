@@ -1,0 +1,1235 @@
+use super::*;
+use crate::entity::{Entity, EntityId};
+use crate::simulator::ActorSkillSet;
+use serde_json::json;
+
+#[allow(dead_code)]
+mod axis_sources {
+    use crate as hsr_kernel;
+    include!("../../../tests/fixtures/axis_sources.rs");
+}
+
+fn battle(seed: u64) -> TurnSimulator {
+    let mut sim = TurnSimulator::new();
+    sim.world.set_free_run_rng_seed(Some(seed));
+    for ability in ["attack", "boost", "burst"] {
+        sim.world
+            .bundle_mut()
+            .load_ability_json(ability, r#"{"OnStart":[]}"#)
+            .unwrap();
+    }
+    let mut skills = ActorSkillSet::ally("attack", "boost", "burst");
+    for (key, ty) in [
+        ("Skill01", "EnemySelect"),
+        ("Skill02", "Caster"),
+        ("Skill03", "AllEnemy"),
+    ] {
+        skills
+            .skill_target_infos
+            .insert(key.into(), json!({"TargetType":ty}));
+    }
+    let mut ally = Entity::new(EntityId(1), "hero", 150.0, 1000.0, false);
+    ally.energy = 100.0;
+    ally.max_energy = 100.0;
+    sim.add_entity(ally, skills);
+    for i in [2, 3] {
+        sim.add_entity(
+            Entity::new(EntityId(i), format!("target{i}"), 50.0, 1000.0, true),
+            ActorSkillSet::enemy(vec![]),
+        );
+    }
+    sim
+}
+
+fn next(sim: &mut TurnSimulator) -> Decision {
+    let Advance::Decision(d) = sim.advance_strict(5).unwrap() else {
+        panic!("expected decision")
+    };
+    d
+}
+
+#[test]
+fn menu_is_read_only_and_invalid_commands_are_atomic() {
+    let mut sim = battle(71);
+    sim.world.sp.current_sp = 0;
+    let open = next(&mut sim);
+    assert_eq!(open.anchor.window, Window::Opening);
+    sim.submit_strict(&open.anchor, &Command::Wait).unwrap();
+    let d = next(&mut sim);
+    assert_eq!(d.anchor.window, Window::Primary);
+    assert!(d
+        .unavailable
+        .iter()
+        .any(|u| u.kind == ActionKind::Skill && u.reason.contains("need 1 BP")));
+    let snapshot = format!("{sim:?}");
+    assert_eq!(sim.decision(), Some(&d));
+    assert_eq!(next(&mut sim), d);
+    assert_eq!(
+        sim.submit_strict(&open.anchor, &Command::Wait),
+        Err(Reject::WrongAnchor)
+    );
+    for cmd in [
+        Command::Wait,
+        Command::Confirm,
+        Command::Cast {
+            actor: "hero".into(),
+            kind: ActionKind::Skill,
+            skill_key: "Skill02".into(),
+            targets: vec!["hero".into()],
+        },
+        Command::Cast {
+            actor: "hero".into(),
+            kind: ActionKind::Basic,
+            skill_key: "Skill01".into(),
+            targets: vec!["unlisted".into()],
+        },
+    ] {
+        assert!(matches!(
+            sim.submit_strict(&d.anchor, &cmd),
+            Err(Reject::Illegal(_))
+        ));
+    }
+    assert_eq!(format!("{sim:?}"), snapshot);
+    assert_eq!(sim.world.random_cursor(), 0);
+}
+
+#[test]
+fn mixed_bp_payment_is_atomic_and_reported_once() {
+    let mut sim = battle(71);
+    sim.world.sp.current_sp = 1;
+    sim.world.sp.record_history = true;
+    sim.world.entity_boost_points.insert("hero".into(), 2.);
+    sim.skill_sets.get_mut("hero").unwrap().skill_sp_delta = -3;
+    let before = format!("{:?}", sim.world);
+    assert!(!sim.world.consume_sp_with_boost("hero", 4, "Skill"));
+    assert_eq!(
+        sim.world.pay_sp_with_boost("hero", 0, "Skill"),
+        Some((0, 0))
+    );
+    assert_eq!(format!("{:?}", sim.world), before);
+
+    let opening = next(&mut sim);
+    let wait = sim.submit_strict(&opening.anchor, &Command::Wait).unwrap();
+    assert_eq!(wait.phase, ReceiptPhase::Wait);
+    assert_eq!(
+        (wait.bp_spent, wait.boost_spent, wait.energy_spent),
+        (0, 0, 0.)
+    );
+    assert_eq!(wait.dmg_log_start, wait.dmg_log_end);
+    assert!(wait.completed && wait.ability.is_none() && wait.executed_targets.is_none());
+
+    let menu = next(&mut sim);
+    let skill = Command::Cast {
+        actor: "hero".into(),
+        kind: ActionKind::Skill,
+        skill_key: "Skill02".into(),
+        targets: vec!["hero".into()],
+    };
+    let receipt = sim.submit_strict(&menu.anchor, &skill).unwrap();
+    assert_eq!(receipt.phase, ReceiptPhase::Resolved);
+    assert_eq!((receipt.bp_spent, receipt.boost_spent), (1, 2));
+    assert_eq!(receipt.ability.as_deref(), Some("boost"));
+    assert_eq!(receipt.executed_targets.unwrap(), ["hero"]);
+    assert_eq!(sim.world.entity_boost_points["hero"], 0.);
+    assert_eq!(sim.world.sp.current_sp, 0);
+    assert_eq!(sim.world.sp.total_consumed, 1);
+    assert_eq!(sim.world.sp.history.len(), 1);
+    assert_eq!(
+        sim.submit_strict(&menu.anchor, &skill),
+        Err(Reject::WrongAnchor)
+    );
+    assert_eq!(sim.world.sp.history.len(), 1);
+}
+
+#[test]
+fn forks_preserve_order_and_distinct_same_av_windows() {
+    let mut sim = battle(71);
+    let open = next(&mut sim);
+    let burst = open
+        .legal
+        .iter()
+        .find(|c| {
+            matches!(
+                c,
+                Command::Cast {
+                    kind: ActionKind::Ultimate,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    let play = |mut branch: TurnSimulator, cmd: &Command| {
+        let first = branch.submit_strict(&open.anchor, cmd).unwrap();
+        let d = next(&mut branch);
+        let av = branch.world.current_av;
+        let hit = d.legal.iter().find(|c| matches!(c, Command::Cast {kind:ActionKind::Basic,targets,..} if targets == &["target3"])).unwrap();
+        let second = branch.submit_strict(&d.anchor, hit).unwrap();
+        let follow = next(&mut branch);
+        if cmd == &Command::Wait {
+            assert_eq!(branch.world.current_av, av);
+            assert_ne!(follow.anchor, d.anchor);
+            assert_eq!(follow.anchor.window, Window::AfterAction);
+        }
+        assert_eq!(branch.turn_log.last().unwrap().targets, ["target3"]);
+        (
+            first,
+            second,
+            follow,
+            branch.world.random_events(),
+            branch.world.current_av,
+        )
+    };
+    let a = play(sim.clone(), burst);
+    let b = play(sim.clone(), &Command::Wait);
+    assert_ne!(a, b);
+    assert_eq!(b, play(sim.clone(), &Command::Wait));
+    assert_eq!(a, play(sim.clone(), burst));
+    let mut replay = battle(71);
+    assert_eq!(next(&mut replay), open);
+    assert_eq!(a, play(replay, burst));
+    assert!(sim.turn_log.is_empty());
+}
+
+#[test]
+fn equal_coordinates_and_commands_cannot_cross_insert_sources() {
+    let mut root = battle(71);
+    root.auto_ult = false;
+    let insert = |tag: &str| {
+        json!({
+            "$type": "RPG.GameCore.TurnInsertAction", "SkillType": "ControlSkill01",
+            "CustomTags": [{"Value":tag}]
+        })
+    };
+    let enqueue = |sim: &mut TurnSimulator, ability: &str, tag: &str| {
+        let mut ctx = ExecutionContext::new("hero", ability);
+        sim.world.execute_tasks(&[insert(tag)], &mut ctx).unwrap();
+    };
+    let mut a = root.clone();
+    enqueue(&mut a, "source-a", "a");
+    let first = next(&mut a);
+    assert_eq!(first.anchor.window, Window::Insert);
+    let cmd = &first.legal[0];
+    let mut bare = first.anchor.clone();
+    bare.source = None;
+    assert_eq!(a.submit_strict(&bare, cmd), Err(Reject::WrongAnchor));
+    assert_eq!(a.decision(), Some(&first));
+    let roundtrip: Anchor =
+        serde_json::from_slice(&serde_json::to_vec(&first.anchor).unwrap()).unwrap();
+    let cross_check = |mut b: TurnSimulator| {
+        let other = next(&mut b);
+        let mut coordinates = other.anchor.clone();
+        coordinates.source = None;
+        assert_eq!(coordinates, bare);
+        assert_eq!(other.legal, first.legal);
+        assert_eq!(b.submit_strict(&roundtrip, cmd), Err(Reject::WrongAnchor));
+        assert_eq!(b.decision(), Some(&other));
+        assert!(b.submit_strict(&other.anchor, cmd).unwrap().completed);
+    };
+    for (ability, tag) in [("source-b", "b"), ("source-b", "a"), ("source-a", "b")] {
+        let mut b = root.clone();
+        enqueue(&mut b, ability, tag);
+        cross_check(b);
+    }
+    let mut second_task = root.clone();
+    second_task
+        .world
+        .execute_tasks(
+            &[json!({"$type":"RPG.GameCore.WaitSecond"}), insert("a")],
+            &mut ExecutionContext::new("hero", "source-a"),
+        )
+        .unwrap();
+    cross_check(second_task);
+    for cancelled in ["source-a", "other"] {
+        let mut b = root.clone();
+        enqueue(&mut b, cancelled, "a");
+        assert_eq!(b.world.scheduler.abort_pending_actions(None, "a"), 1);
+        enqueue(&mut b, "source-a", "a");
+        if cancelled == "source-a" {
+            cross_check(b);
+        } else {
+            // An unrelated cancelled enqueue changes the scheduler id, not this source.
+            assert_eq!(next(&mut b), first);
+        }
+    }
+    assert!(a.submit_strict(&roundtrip, cmd).unwrap().completed);
+}
+
+#[test]
+fn insert_source_uses_static_listener_even_after_its_modifier_is_removed() {
+    use crate::scheduler::InsertListener;
+    let mut root = battle(71);
+    let callbacks=["OnBeforeAction", "OnAfterAction"].map(|event|json!({
+        "Event":event,"CallbackConfig":[{"$type":"RPG.GameCore.TurnInsertAction", "SkillType":"ControlSkill01"}]
+    }));
+    root.world
+        .bundle_mut()
+        .load_global_modifier_value("watch", &json!({"_CallbackList":callbacks}));
+    let uid = root
+        .world
+        .grant_modifier_simple("hero", "hero", "watch")
+        .unwrap()
+        .unwrap();
+    let fire = |event: &str| {
+        let mut sim = root.clone();
+        let mut ctx = ExecutionContext::new("hero", "trigger");
+        sim.world
+            .dispatch_event(event, Some("hero"), &mut ctx)
+            .unwrap();
+        assert_eq!(ctx.listener_site, None);
+        sim.world.destroy_modifier_with_lifecycle(uid).unwrap();
+        let d = next(&mut sim);
+        let Some(SourceAnchor::Insert(source)) = &d.anchor.source else {
+            panic!("missing insert site")
+        };
+        assert_eq!(source.site.modifier.as_deref(), Some("watch"));
+        assert_eq!(source.site.ability, None);
+        assert_eq!(source.site.path, [0]);
+        (sim, d)
+    };
+    let (_, a) = fire("OnBeforeAction");
+    let (mut second, b) = fire("OnAfterAction");
+    assert_eq!(a.legal, b.legal);
+    assert!(
+        matches!(a.anchor.source.as_ref(),Some(SourceAnchor::Insert(s)) if s.site.callback==Some(InsertListener::Callback(0)))
+    );
+    assert!(
+        matches!(b.anchor.source.as_ref(),Some(SourceAnchor::Insert(s)) if s.site.callback==Some(InsertListener::Callback(1)))
+    );
+    assert_eq!(
+        second.submit_strict(&a.anchor, &a.legal[0]),
+        Err(Reject::WrongAnchor)
+    );
+}
+
+#[test]
+fn unknown_followup_active_predicate_is_not_an_abort_in_strict_mode() {
+    use crate::priority_table::{ActionScheduleCategory, FollowUpPhase};
+    use crate::vm::executor::ScheduledPayload;
+    let mut sim = battle(71);
+    sim.auto_ult = false;
+    sim.schedule_followup_ability(
+        "hero",
+        "attack",
+        vec!["target2".into()],
+        ActionScheduleCategory::FollowUp,
+        FollowUpPhase::Normal,
+        None,
+    );
+    let ScheduledPayload::Ability {
+        active_predicate, ..
+    } = sim.world.scheduled_payloads.values_mut().next().unwrap()
+    else {
+        unreachable!()
+    };
+    *active_predicate = Some(json!({"$type":"RPG.GameCore.UnknownPredicate"}));
+    let mut legacy = sim.clone();
+    legacy.drain_scheduler().unwrap();
+    assert!(legacy.turn_log.is_empty());
+    let gap = sim.advance_strict(5).unwrap_err();
+    for tag in ["hero", "attack", "ActivePredicate", "UnknownPredicate"] {
+        assert!(gap.contains(tag), "{gap}");
+    }
+    assert_eq!(sim.advance_strict(5), Err(gap));
+    assert!(sim.decision().is_none());
+}
+
+#[test]
+fn mode_stops_after_clock_change_before_turn_begin() {
+    let mut sim = battle(71);
+    sim.world.get_entity_mut("hero").unwrap().energy = 0.0;
+    assert!(sim
+        .advance_strict_until(5, |s| s.world.global_action_delay > 0.0)
+        .unwrap()
+        .is_none());
+    let av = sim.world.current_av;
+    assert_eq!(sim.world.current_turn_id, 0);
+    assert!(sim.world.current_turn_entity.is_none());
+    assert_eq!(next(&mut sim).anchor.turn, 1);
+    assert_eq!(sim.world.current_av, av);
+}
+
+fn check_opening_bounces(
+    exploration: &mut TurnSimulator,
+    direct: &TurnSimulator,
+    expected: &Decision,
+) {
+    exploration.world.pause_bounces(true).unwrap();
+    for shot in 0..20 {
+        let Advance::Chance(point) = exploration.advance_strict(140).unwrap() else {
+            panic!("expected a bounce")
+        };
+        assert_eq!(point.id.ability, "Avatar_Sparxie_00_Skill04_Phase02");
+        assert_eq!(point.id.kind, crate::vm::random::RandomKind::Bounce);
+        assert_eq!(point.id.occurrence, shot);
+        assert_eq!(point.cursor, exploration.world.random_cursor());
+        assert_eq!(point.candidates.len(), 3);
+        assert!(point.candidates.iter().all(|c| c.probability == 1. / 3.));
+        assert!(exploration.decision().is_none());
+        assert!(exploration.world.in_elation_time);
+        assert_eq!(exploration.world.scheduler.action_frame_depth, 1);
+        if shot == 7 {
+            let hits = exploration.world.damage_log.len();
+            let tasks = exploration.world.task_count;
+            for choice in &point.candidates {
+                let mut branch = exploration.clone();
+                assert_eq!(
+                    branch
+                        .resume_strict(&point.id, Some(&choice.value))
+                        .unwrap(),
+                    None
+                );
+                assert_eq!(branch.world.damage_log.len(), hits + 1);
+                assert_eq!(
+                    branch.world.damage_log.last().unwrap().target_id,
+                    choice.value
+                );
+                assert_eq!(branch.world.random_cursor(), point.cursor + 1);
+                assert!(
+                    matches!(branch.advance_strict(140).unwrap(),Advance::Chance(p) if p.id.occurrence == shot+1)
+                );
+                assert_eq!(branch.turn_log.len(), exploration.turn_log.len());
+            }
+            assert_eq!(exploration.world.task_count, tasks);
+            assert_eq!(exploration.world.damage_log.len(), hits);
+            assert_eq!(exploration.world.pending_random(), Some(point.clone()));
+        }
+        assert_eq!(exploration.resume_strict(&point.id, None).unwrap(), None);
+    }
+    check_natural_tail(exploration, direct, expected);
+    exploration.world.pause_bounces(false).unwrap();
+}
+
+fn check_natural_tail(
+    exploration: &mut TurnSimulator,
+    direct: &TurnSimulator,
+    expected: &Decision,
+) {
+    assert_eq!(next(exploration), *expected);
+    assert_eq!(exploration.world.task_count, direct.world.task_count);
+    assert_eq!(
+        exploration.world.random_events(),
+        direct.world.random_events()
+    );
+    assert_eq!(
+        serde_json::to_value(&exploration.turn_log).unwrap(),
+        serde_json::to_value(&direct.turn_log).unwrap()
+    );
+    let hits = |sim: &TurnSimulator| {
+        sim.world
+            .damage_log
+            .iter()
+            .map(|r| (r.target_id.clone(), r.breakdown.final_damage))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(hits(exploration), hits(direct));
+    assert_eq!(exploration.world.scheduler.action_frame_depth, 0);
+    assert_eq!(
+        exploration.world.in_elation_time,
+        direct.world.in_elation_time
+    );
+}
+
+fn check_opening_crits(mut paused: TurnSimulator, direct: &TurnSimulator, expected: &Decision) {
+    paused.world.pause_crits(true).unwrap();
+    let mut draws = 0;
+    loop {
+        let Advance::Chance(point) = paused.advance_strict(140).unwrap() else {
+            break;
+        };
+        assert_eq!(point.id.kind, crate::vm::random::RandomKind::Crit);
+        assert_eq!(point.cursor, paused.world.random_cursor());
+        assert_eq!(point.id.actor, "UID_1511");
+        if draws < 3 {
+            assert_eq!(point.id.ability, "Avatar_Nihilux_10_Skill04_Phase02");
+            assert!(!paused.world.in_after_attack);
+        } else {
+            assert_eq!(point.id.ability, "Avatar_Pearl_00_Skill04_Phase02");
+            assert!(paused.world.in_after_attack);
+        }
+        if draws == 0 || draws == 3 {
+            let hits = paused.world.damage_log.len();
+            let logs = paused.turn_log.len();
+            let tasks = paused.world.task_count;
+            println!("opening crit {point:?} hits={hits} logs={logs} tasks={tasks}");
+            assert!(paused.world.in_elation_time);
+            assert_eq!(paused.world.scheduler.action_frame_depth, 1);
+            assert!(matches!(
+                paused.resume_strict(&point.id, Some("0")),
+                Err(Reject::Illegal(_))
+            ));
+            for choice in ["true", "false"] {
+                let mut branch = paused.clone();
+                assert_eq!(branch.resume_strict(&point.id, Some(choice)).unwrap(), None);
+                assert_eq!(branch.world.random_cursor(), point.cursor + 1);
+                assert_eq!(branch.world.damage_log.len(), hits + 1);
+                assert_eq!(branch.turn_log.len(), logs);
+                let hit = branch.world.damage_log.last().unwrap();
+                assert_eq!(Some(&hit.target_id), point.id.target.as_ref());
+                assert_eq!(hit.breakdown.is_crit, choice == "true");
+                assert!(
+                    matches!(branch.advance_strict(140).unwrap(),Advance::Chance(p) if p.id.target != point.id.target)
+                );
+            }
+            assert_eq!(paused.world.pending_random(), Some(point.clone()));
+            assert_eq!(paused.world.damage_log.len(), hits);
+            assert_eq!(paused.world.task_count, tasks);
+        }
+        if draws == 2 {
+            let mut natural = paused.clone();
+            natural.world.pause_crits(false).unwrap();
+            assert_eq!(natural.world.pending_random(), Some(point.clone()));
+            assert_eq!(natural.resume_strict(&point.id, None).unwrap(), None);
+            check_natural_tail(&mut natural, direct, expected);
+        }
+        assert_eq!(paused.resume_strict(&point.id, None).unwrap(), None);
+        draws += 1;
+    }
+    assert_eq!(draws, 6);
+    assert!(!paused.world.in_after_attack);
+    check_natural_tail(&mut paused, direct, expected);
+}
+
+fn axis480_data() -> (crate::axis::BattleInput, hsr_data::GameDataLoader) {
+    let root = std::path::PathBuf::from(std::env::var_os("HSR_AXIS_DATA").unwrap());
+    let index = hsr_data::AbilityIndex::load_with_cache(&root, None).unwrap();
+    let loader = hsr_data::GameDataLoader::with_ability_index(root, index.into());
+    let input = serde_json::from_str(include_str!(
+        "../../../examples/axis480-peak-12-extreme-max.json"
+    ))
+    .unwrap();
+    (input, loader)
+}
+
+#[test]
+#[ignore = "requires fixed 4.8.0 battle data; set HSR_AXIS_DATA"]
+fn axis480_first_decision() {
+    let (input, mut loader) = axis480_data();
+    for seed in [71, 99] {
+        let mut sim = input.build(&mut loader, seed).unwrap();
+        let mut exploration = sim.clone();
+        sim.world.require_natural_rng().unwrap();
+        let advance = sim.advance_strict(input.max_turns);
+        println!("seed={seed} prefix=[] av={} tasks={} BP={} cursor={} first={:?} events={} boundary={advance:?}", sim.world.current_av,sim.world.task_count,sim.world.sp.current_sp,sim.world.random_cursor(),sim.world.random_events().first(),sim.turn_log.len());
+        let Advance::Decision(menu) = advance.unwrap() else {
+            panic!("no decision")
+        };
+        assert_eq!(menu.anchor.window, Window::Insert);
+        assert_eq!(menu.anchor.actor, "UID_1501");
+        assert_eq!(sim.decision(), Some(&menu));
+        let cast = |kind| {
+            menu.legal.iter().find(|c| matches!(c, Command::Cast { kind:k, targets,..} if *k == kind && targets == &["Monster_503501202"])).unwrap()
+        };
+        let run = |cmd: &Command| {
+            let mut branch = sim.clone();
+            let receipt = branch.submit_strict(&menu.anchor, cmd).unwrap();
+            assert_eq!(&receipt.command, cmd);
+            let Advance::Decision(d) = branch.advance_strict(input.max_turns).unwrap() else {
+                panic!("expected a second decision")
+            };
+            (
+                receipt,
+                d,
+                branch.world.current_av,
+                branch.world.random_events(),
+            )
+        };
+        let basic = run(cast(ActionKind::Basic));
+        let skill = run(cast(ActionKind::Skill));
+        println!(
+            "seed={seed} basic={:?} next={:?}; skill={:?} next={:?} draws={:?}",
+            basic.0,
+            basic.1.anchor,
+            skill.0,
+            skill.1,
+            skill.3.last()
+        );
+        assert_eq!(skill.1.anchor.window, Window::Continuous);
+        let Some(SourceAnchor::Insert(parent)) = &menu.anchor.source else {
+            panic!("missing opening insert")
+        };
+        assert_eq!(
+            skill.1.anchor.source,
+            Some(SourceAnchor::Continuous {
+                insert: Some(parent.clone()),
+                step: 1
+            })
+        );
+        assert_eq!(skill.1.legal.len(), 2);
+        assert!(skill.1.legal.iter().all(
+            |c| matches!(c, Command::Cast { targets,.. } if targets == &["Monster_503501202"])
+        ));
+        assert_eq!(skill.2, sim.world.current_av);
+        assert_eq!(skill, run(cast(ActionKind::Skill)));
+        assert_eq!(basic, run(cast(ActionKind::Basic)));
+        assert_eq!(sim.decision(), Some(&menu));
+
+        check_opening_crits(exploration.clone(), &sim, &menu);
+        check_opening_bounces(&mut exploration, &sim, &menu);
+        exploration.world.pause_random_configs(true).unwrap();
+        let pending = exploration
+            .submit_strict(&menu.anchor, cast(ActionKind::Skill))
+            .unwrap();
+        assert!(!pending.completed);
+        let Advance::Chance(point) = exploration.advance_strict(input.max_turns).unwrap() else {
+            panic!("expected a live draw")
+        };
+        assert_eq!(point.id.ability, "Avatar_Sparxie_00_Skill02_Phase02");
+        assert_eq!(point.candidates[0].probability, 3. / 28.);
+        assert_eq!(point.cursor, sim.world.random_cursor());
+        assert_eq!(exploration.world.random_events(), sim.world.random_events());
+        assert_eq!(exploration.turn_log.len(), sim.turn_log.len());
+        assert_eq!(exploration.world.scheduler.action_frame_depth, 1);
+        assert!(exploration.world.in_insert_action);
+        assert!(exploration.decision().is_none());
+        let count = exploration.world.task_count;
+        let taunt = |s: &TurnSimulator| {
+            s.world
+                .modifier_engine
+                .get_owner_modifier_uids("UID_1501", Some("MAvatar_Sparxie_00_Skill02_Taunt"))
+        };
+        let ids = taunt(&exploration);
+        assert_eq!(ids.len(), 1);
+        assert!(matches!(
+            exploration.resume_strict(&point.id, Some("not a branch")),
+            Err(Reject::Illegal(_))
+        ));
+        assert_eq!(exploration.world.pending_random(), Some(point.clone()));
+        assert_eq!(exploration.world.task_count, count);
+        let resume = |choice: Option<&str>| {
+            let mut branch = exploration.clone();
+            let receipt = branch.resume_strict(&point.id, choice).unwrap().unwrap();
+            assert!(receipt.completed);
+            let d = next(&mut branch);
+            assert_eq!(taunt(&branch), ids);
+            let wrong_target = Command::Cast {
+                actor: "UID_1501".into(),
+                kind: ActionKind::Basic,
+                skill_key: "Skill11".into(),
+                targets: vec!["Monster_503202201_1".into()],
+            };
+            assert!(matches!(
+                branch.submit_strict(&d.anchor, &wrong_target),
+                Err(Reject::Illegal(_))
+            ));
+            assert_eq!(branch.decision(), Some(&d));
+            assert_eq!(branch.world.scheduler.action_frame_depth, 0);
+            assert_eq!(branch.world.random_cursor(), point.cursor + 1);
+            assert_eq!(branch.turn_log.len(), sim.turn_log.len() + 1);
+            let pool = [1534702343, -361545546, -84723498]
+                .map(|key| branch.world.entity_dynamics.get_str("UID_1501", key));
+            (
+                (
+                    receipt,
+                    d,
+                    branch.world.current_av,
+                    branch.world.random_events(),
+                ),
+                pool,
+                branch.world.task_count,
+            )
+        };
+        let grand = resume(Some("0"));
+        let minor = resume(Some("1"));
+        assert_eq!(grand.1, [Some(2.), Some(25.), Some(1.)]);
+        assert_eq!(minor.1, [Some(3.), Some(24.), Some(1.)]);
+        assert_eq!(minor, resume(Some("1")));
+        assert_eq!(grand, resume(Some("0")));
+        assert_eq!(resume(None).0, skill);
+        assert_eq!(exploration.world.task_count, count);
+        assert_eq!(exploration.world.random_cursor(), point.cursor);
+        println!(
+            "seed={seed} pending={point:?} tasks={count} resumed grand/minor pool={:?}/{:?}",
+            grand.1, minor.1
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires fixed 4.8.0 battle data; set HSR_AXIS_DATA"]
+fn silverwolf_480_one_more_waits_for_each_button_and_keeps_one_insert_tail() {
+    use crate::vm::random::RandomKind;
+    let (input, mut loader) = axis480_data();
+    let steps = &axis_sources::peak_verdict()[..8];
+    let mut direct = input.build(&mut loader, 71).unwrap();
+    for step in &steps[..4] {
+        assert_eq!(next(&mut direct).anchor, step.anchor);
+        direct.submit_strict(&step.anchor, &step.command).unwrap();
+    }
+    let mut paused = direct.clone();
+    paused.world.pause_bounces(true).unwrap();
+    paused.world.pause_random_configs(true).unwrap();
+    let log_len = paused.turn_log.len();
+    let actor = "UID_1506";
+    let read = |s: &TurnSimulator, key| {
+        s.world
+            .entity_dynamics
+            .get_str(actor, crate::expr::dotnet_hash(key))
+            .unwrap()
+    };
+    let Some(SourceAnchor::Insert(parent)) = &steps[4].anchor.source else {
+        panic!("missing Pearl insert")
+    };
+    for (i, step) in steps[4..].iter().enumerate() {
+        let d = next(&mut paused);
+        assert_eq!(d, next(&mut direct));
+        assert_eq!(d.anchor, step.anchor);
+        assert_eq!(paused.turn_log.len(), log_len);
+        let tag = &paused.paused_insert_action.as_ref().unwrap().custom_tags;
+        assert_eq!(tag, &["Pearl_Skill03_ExtraTurn"]);
+        println!(
+            "{} {:?} cursor={} insert={tag:?} mapped={:?}",
+            d.anchor.occurrence,
+            d.anchor.window,
+            paused.world.random_cursor(),
+            d.confirmation
+        );
+        if i > 0 {
+            assert_eq!(d.legal, [Command::Confirm]);
+            assert_eq!(d.anchor.window, Window::Confirm);
+            assert_eq!(
+                d.anchor.source,
+                Some(SourceAnchor::Confirm {
+                    insert: Some(parent.clone()),
+                    step: 0,
+                    press: i
+                })
+            );
+            let cursor = paused.world.random_cursor();
+            for invalid in [&Command::Wait, d.confirmation.as_ref().unwrap()] {
+                assert!(matches!(
+                    paused.submit_strict(&d.anchor, invalid),
+                    Err(Reject::Illegal(_))
+                ));
+            }
+            assert_eq!(paused.decision(), Some(&d));
+            assert_eq!(paused.world.random_cursor(), cursor);
+            assert!(paused.world.scheduler.continuous_action_hold());
+            assert!(paused.world.in_insert_action);
+            assert_eq!(paused.world.pending_use_skill_one_more[actor].len(), 1);
+            assert_eq!(
+                read(&paused, "Skill11_Shoot_LeftCount"),
+                [66., 32., 0.][i - 1]
+            );
+            assert_eq!(read(&paused, "Skill11_Item_LeftCount"), (3 - i) as f64);
+        }
+        let expected = direct.submit_strict(&step.anchor, &step.command).unwrap();
+        if let Some(Command::Cast { skill_key, .. }) = &d.confirmation {
+            assert_eq!(
+                expected.ability.as_ref(),
+                direct.skill_sets[actor]
+                    .skill_abilities_by_key
+                    .get(skill_key)
+            );
+        }
+        assert_eq!(expected.confirmation, d.confirmation);
+        assert_eq!(expected.action, 13);
+        let mut receipt = paused.submit_strict(&step.anchor, &step.command).unwrap();
+        let mut draws = 0;
+        while !receipt.completed {
+            let Advance::Chance(point) = paused.advance_strict(input.max_turns).unwrap() else {
+                panic!("a draw must precede the button")
+            };
+            assert_eq!(paused.turn_log.len(), log_len);
+            assert_eq!(paused.world.scheduler.action_frame_depth, 1);
+            assert!(paused.decision().is_none());
+            if i == 0 && point.id.kind == RandomKind::RandomConfig {
+                println!("first item {point:?}");
+                assert_eq!(draws, 34);
+                for (choice, key) in [("2", "Skill14"), ("1", "Skill13"), ("0", "Skill12")] {
+                    let mut branch = paused.clone();
+                    let done = branch
+                        .resume_strict(&point.id, Some(choice))
+                        .unwrap()
+                        .unwrap();
+                    assert!(done.completed);
+                    let menu = next(&mut branch);
+                    assert_eq!(menu.anchor, steps[5].anchor);
+                    assert!(
+                        matches!(&menu.confirmation, Some(Command::Cast{skill_key,..}) if skill_key==key)
+                    );
+                    let confirm = branch
+                        .submit_strict(&menu.anchor, &Command::Confirm)
+                        .unwrap();
+                    assert_eq!(confirm.confirmation, menu.confirmation);
+                    assert!(!confirm.completed);
+                    assert_eq!(branch.turn_log.len(), log_len);
+                    assert_eq!(branch.world.random_cursor(), point.cursor + 1);
+                    assert_eq!(paused.world.pending_random(), Some(point.clone()));
+                }
+            }
+            receipt = paused.resume_strict(&point.id, None).unwrap().unwrap();
+            draws += 1;
+        }
+        assert_eq!(draws, [35, 35, 33, 0][i]);
+        assert_eq!(receipt, expected);
+        assert_eq!(paused.world.task_count, direct.world.task_count);
+        assert_eq!(paused.world.random_events(), direct.world.random_events());
+    }
+    assert_eq!(paused.turn_log.len(), log_len + 1);
+    assert_eq!(
+        paused.turn_log.last().unwrap().ability_name,
+        "Avatar_SilverWolf999_00_Skill11_Entry"
+    );
+    assert!(!paused.world.scheduler.continuous_action_hold());
+    assert!(!paused.world.in_insert_action);
+    assert!(paused.paused_insert_action.is_none());
+    assert!(paused.world.pending_use_skill_one_more[actor].is_empty());
+    let after = next(&mut paused);
+    assert_eq!(after, next(&mut direct));
+    assert_eq!(after.anchor.window, Window::Insert);
+    let Some(SourceAnchor::Insert(rank)) = &after.anchor.source else {
+        panic!("missing Rank02 insert")
+    };
+    assert_eq!(rank.site.ability, None);
+    assert_eq!(
+        rank.site.callback,
+        Some(crate::scheduler::InsertListener::DynamicValue {
+            watch: 0,
+            range: 0,
+            event: crate::scheduler::RangeEvent::OnChange,
+        })
+    );
+    assert_eq!(rank.site.path, [2, 0, 0]);
+    assert_eq!(
+        paused.paused_insert_action.as_ref().unwrap().custom_tags,
+        ["SilverWolf999_Rank02"]
+    );
+    assert_eq!(
+        serde_json::to_value(&paused.turn_log).unwrap(),
+        serde_json::to_value(&direct.turn_log).unwrap()
+    );
+}
+
+#[test]
+#[ignore = "requires fixed 4.8.0 battle data; set HSR_AXIS_DATA"]
+fn nihilux_480_interleaved_ultimate_keeps_the_enemy_cursor_and_pays_once() {
+    use crate::vm::random::RandomKind;
+    let (input, mut loader) = axis480_data();
+    let steps = axis_sources::peak_timeout();
+    let mut direct = input.build(&mut loader, 71).unwrap();
+    for step in &steps[..11] {
+        assert_eq!(next(&mut direct).anchor, step.anchor);
+        direct.submit_strict(&step.anchor, &step.command).unwrap();
+    }
+    let step = &steps[11];
+    assert_eq!(next(&mut direct).anchor, step.anchor);
+    let mut paused = direct.clone();
+    let expected = direct.submit_strict(&step.anchor, &step.command).unwrap();
+    let pre = paused.turn_log.len();
+    paused.world.pause_bounces(true).unwrap();
+    paused.world.pause_crits(true).unwrap();
+    let mut receipt = paused.submit_strict(&step.anchor, &step.command).unwrap();
+    let mut bounces = 0;
+    while !receipt.completed {
+        let Advance::Chance(point) = paused.advance_strict(input.max_turns).unwrap() else {
+            panic!("expected a draw before the next enemy action")
+        };
+        assert_eq!(point.id.actor, "UID_1511");
+        assert_eq!(point.id.ability, "Avatar_Nihilux_10_Skill03_Phase02");
+        assert_eq!(point.id.kind, RandomKind::Bounce);
+        assert_eq!(receipt.phase, ReceiptPhase::InSkill);
+        assert_eq!(receipt.energy_spent, 8.);
+        assert_eq!(receipt.energy_before, Some(8.));
+        assert_eq!(receipt.energy_after, Some(0.));
+        assert_eq!(receipt.dmg_log_end, paused.world.damage_log.len());
+        assert_eq!(pre, paused.turn_log.len());
+        assert_eq!(paused.world.scheduler.action_frame_depth, 1);
+        assert_eq!(
+            paused.world.current_turn_entity.as_deref(),
+            Some(step.anchor.actor.as_str())
+        );
+        assert!(paused.enemy_sub_action_pending(&step.anchor.actor));
+        assert_eq!(receipt.action, step.anchor.action + 1);
+        if bounces == 0 {
+            println!(
+                "interleaved ultimate {point:?} energy={:?}",
+                receipt.energy_after
+            );
+            let mut branch = paused.clone();
+            branch
+                .resume_strict(&point.id, Some(&point.candidates[1].value))
+                .unwrap();
+            assert_eq!(branch.world.random_cursor(), point.cursor + 1);
+            assert_eq!(paused.world.pending_random(), Some(point.clone()));
+            assert_eq!(paused.world.random_cursor(), point.cursor);
+        }
+        bounces += 1;
+        receipt = paused.resume_strict(&point.id, None).unwrap().unwrap();
+    }
+    assert_eq!(receipt, expected);
+    assert_eq!(paused.turn_log.len(), pre + 1);
+    assert_eq!(bounces, 5);
+    paused.world.pause_bounces(false).unwrap();
+    paused.world.pause_crits(false).unwrap();
+    let menu = next(&mut direct);
+    assert_eq!(menu.anchor, steps[12].anchor);
+    check_natural_tail(&mut paused, &direct, &menu);
+}
+
+#[test]
+#[ignore = "requires fixed 4.8.0 battle data; set HSR_AXIS_DATA"]
+fn sparxie_480_paid_control_resumes_wolf_listener_before_prize() {
+    use crate::vm::random::RandomKind;
+    let (input, mut loader) = axis480_data();
+    let steps = axis_sources::peak_verdict();
+    let mut direct = input.build(&mut loader, 71).unwrap();
+    for step in &steps[..17] {
+        assert_eq!(next(&mut direct).anchor, step.anchor);
+        direct.submit_strict(&step.anchor, &step.command).unwrap();
+    }
+    let step = &steps[17];
+    assert_eq!(next(&mut direct).anchor, step.anchor);
+    let mut paused = direct.clone();
+    let expected = direct.submit_strict(&step.anchor, &step.command).unwrap();
+    let skills = paused.world.continuous_skill_uses;
+    let log_len = paused.turn_log.len();
+    let spent = paused.world.sp.total_consumed;
+    let cursor = paused.world.random_cursor();
+    paused.world.pause_random_chances(true).unwrap();
+    paused.world.pause_random_configs(true).unwrap();
+    let receipt = paused.submit_strict(&step.anchor, &step.command).unwrap();
+    assert!(!receipt.completed);
+    assert_eq!(receipt.phase, ReceiptPhase::BeforeSkill);
+    assert!(receipt.ability.is_none() && receipt.executed_targets.is_none());
+    assert_eq!((receipt.bp_spent, receipt.boost_spent), (1, 0));
+    assert_eq!((receipt.bp_before, receipt.bp_after), (8, 7));
+    let Some(point) = paused.world.pending_random() else {
+        panic!("missing BP listener chance")
+    };
+    println!("BP {receipt:?} point={point:?}");
+    assert_eq!(point.id.kind, RandomKind::ByRandomChance);
+    assert_eq!(point.cursor, cursor);
+    assert_eq!(point.id.actor, "UID_1506");
+    assert_eq!(point.id.target.as_deref(), Some("UID_1501"));
+    assert_eq!(point.candidates[0].probability, 0.2);
+    assert_eq!(paused.world.scheduler.action_frame_depth, 0);
+    assert_eq!(paused.turn_log.len(), log_len);
+    let paid = paused.world.sp.history.clone();
+    let tasks = paused.world.task_count;
+    let boxes = |s: &TurnSimulator| {
+        s.world
+            .scheduler
+            .count_pending_actions("UID_1506", "Avatar_SilverWolf999_00_Item_Insert")
+    };
+    let old_boxes = boxes(&paused);
+    assert!(matches!(
+        paused.resume_strict(&point.id, Some("0")),
+        Err(Reject::Illegal(_))
+    ));
+    assert_eq!(paused.world.pending_random(), Some(point.clone()));
+    assert_eq!(paused.world.sp.history, paid);
+    assert_eq!(paused.world.task_count, tasks);
+    for choice in [Some("true"), Some("false"), None] {
+        let mut branch = paused.clone();
+        let mid = branch.resume_strict(&point.id, choice).unwrap().unwrap();
+        assert!(!mid.completed);
+        assert_eq!(mid.phase, ReceiptPhase::InSkill);
+        assert_eq!(mid.ability, expected.ability);
+        assert_eq!(mid.executed_targets, expected.executed_targets);
+        assert_eq!((mid.bp_spent, mid.boost_spent), (1, 0));
+        assert_eq!(branch.world.sp.history, paid);
+        assert_eq!(branch.world.scheduler.action_frame_depth, 1);
+        assert_eq!(branch.turn_log.len(), log_len);
+        let prize = branch.world.pending_random().unwrap();
+        assert_eq!(prize.id.kind, RandomKind::RandomConfig);
+        assert_eq!(prize.id.ability, "Avatar_Sparxie_00_Skill21_Phase02");
+        assert_eq!(prize.cursor, cursor + 1);
+        let done = branch.resume_strict(&prize.id, None).unwrap().unwrap();
+        assert!(done.completed);
+        assert_eq!(done.phase, ReceiptPhase::Resolved);
+        assert_eq!((done.bp_spent, done.boost_spent), (1, 0));
+        assert_eq!(branch.world.continuous_skill_uses, skills + 1);
+        assert_eq!(branch.world.sp.total_consumed, spent + 1);
+        assert_eq!(branch.turn_log.len(), log_len + 1);
+        assert_eq!(done.action, receipt.action);
+        if let Some(value) = choice {
+            let won = value == "true";
+            assert_eq!(boxes(&branch), old_boxes + usize::from(won));
+            assert_eq!(
+                branch
+                    .world
+                    .entity_dynamics
+                    .get_str("UID_1506", crate::expr::dotnet_hash("TriggerItemChance")),
+                Some(if won { 0.2 * 0.2 } else { 0.2 })
+            );
+        } else {
+            assert_eq!(done, expected);
+            let menu = next(&mut direct);
+            check_natural_tail(&mut branch, &direct, &menu);
+        }
+        assert_eq!(paused.world.task_count, tasks);
+        assert_eq!(paused.world.sp.history, paid);
+        assert_eq!(paused.world.pending_random(), Some(point.clone()));
+    }
+}
+
+#[test]
+#[ignore = "requires fixed 4.8.0 battle data; set HSR_AXIS_DATA"]
+fn gluttony_480_pauses_after_grabbing_before_hiding_without_restarting_the_enemy() {
+    let (input, mut loader) = axis480_data();
+    let steps = axis_sources::peak_verdict();
+    let mut paused = input.build(&mut loader, 71).unwrap();
+    for step in &steps[..34] {
+        assert_eq!(next(&mut paused).anchor, step.anchor);
+        assert!(
+            paused
+                .submit_strict(&step.anchor, &step.command)
+                .unwrap()
+                .completed
+        );
+    }
+    let mut direct = paused.clone();
+    let Advance::Decision(menu) = direct.advance_strict(input.max_turns).unwrap() else {
+        panic!("expected a cup selection")
+    };
+    assert_eq!(menu.anchor, steps[34].anchor);
+    paused.world.pause_random_configs(true).unwrap();
+    let Advance::Chance(point) = paused.advance_strict(input.max_turns).unwrap() else {
+        panic!("expected a roll before hiding")
+    };
+    assert_eq!(
+        (point.id.turn, paused.action_seq, point.cursor),
+        (5, 37, 385)
+    );
+    assert_eq!(point.id.ability, "Monster_W5_Gluttony_00_Skill03_Phase02");
+    assert_eq!(point.id.path, [0, 0, 11]);
+    assert_eq!(point.candidates.len(), 2);
+    assert_eq!(paused.world.scheduler.action_frame_depth, 1);
+    assert!(!paused.turn_primary_action_done);
+    assert_eq!(paused.turn_log.last().unwrap().action_seq, 36);
+    let selection = paused.world.target_selections();
+    assert_eq!(selection.len(), 1);
+    assert_eq!(
+        selection[0].candidates[selection[0].selected].entity,
+        "UID_1506"
+    );
+    let cups = ["Monster_503202301_1", "Monster_503203301_1"];
+    let hidden = |sim: &TurnSimulator| {
+        cups.map(|cup| {
+            sim.world.modifier_engine.has_modifier(
+                cup,
+                "MMonster_W5_Gluttony_00_Part1_Game_Cup",
+                None,
+            )
+        })
+    };
+    assert_eq!(hidden(&paused), [false, false]);
+    let tasks = paused.world.task_count;
+    assert!(matches!(
+        paused.resume_strict(&point.id, Some("unknown")),
+        Err(Reject::Illegal(_))
+    ));
+    for (i, candidate) in point.candidates.iter().enumerate().rev() {
+        let mut branch = paused.clone();
+        assert_eq!(candidate.probability, 0.5);
+        assert_eq!(
+            branch.resume_strict(&point.id, Some(&candidate.value)),
+            Ok(None)
+        );
+        assert_eq!(hidden(&branch), [i == 0, i == 1]);
+        assert!(branch.turn_primary_action_done);
+        assert_eq!(branch.world.target_selections(), selection);
+        assert_eq!(branch.world.random_cursor(), point.cursor + 1);
+        assert_eq!(branch.world.scheduler.action_frame_depth, 0);
+        assert_eq!(branch.turn_log.len(), paused.turn_log.len() + 1);
+        let last = branch.turn_log.last().unwrap();
+        assert_eq!(last.action_seq, 37);
+        assert_eq!(last.ability_name, "Monster_W5_Gluttony_00_Skill03_Phase01");
+        branch.world.pause_random_configs(false).unwrap();
+        let Advance::Decision(cup) = branch.advance_strict(input.max_turns).unwrap() else {
+            panic!("missing cup window")
+        };
+        assert_eq!(cup.anchor, menu.anchor);
+    }
+    assert_eq!(paused.world.pending_random(), Some(point.clone()));
+    assert_eq!(paused.world.task_count, tasks);
+    assert_eq!(hidden(&paused), [false, false]);
+    assert_eq!(paused.resume_strict(&point.id, None), Ok(None));
+    paused.world.pause_random_configs(false).unwrap();
+    assert_eq!(
+        paused.advance_strict(input.max_turns).unwrap(),
+        Advance::Decision(menu.clone())
+    );
+    check_natural_tail(&mut paused, &direct, &menu);
+    println!(
+        "Enemy {point:?} both forks consumed a single roll; next {:?}",
+        menu.anchor
+    );
+}
+
+#[test]
+#[ignore = "requires fixed 4.8.0 battle data; set HSR_AXIS_DATA"]
+fn xuanlu_480_outrage_is_not_a_manual_turn_or_a_guessed_target() {
+    use crate::axis::{
+        session::{Boundary, Session},
+        ChallengeOptions, Endgame,
+    };
+    let (mut input, mut loader) = axis480_data();
+    input.stage_id = 420601;
+    input.pre_battle = None;
+    input.avatars.drain(..3);
+    input.endgame = Endgame::ApocalypticShadow(ChallengeOptions {
+        group_id: 3024,
+        tierce: false,
+        selected_buff_id: Some(3111092),
+    });
+    let mut natural = Session::new(&input, &mut loader, 3301).unwrap();
+    let mut paused = natural.fork();
+    paused.pause_modifier_chances(true).unwrap();
+    let Boundary::Chance(hit) = paused.advance() else {
+        panic!("expected Outrage check")
+    };
+    assert_eq!((hit.cursor, hit.id.path.as_slice()), (0, &[0, 2][..]));
+    assert_eq!(hit.id.ability, "Monster_W2_Xuanlu_01_Skill01_Phase02_RL");
+    let mut resisted = paused.fork();
+    for (branch, choice) in [(&mut paused, None), (&mut resisted, Some("false"))] {
+        assert_eq!(branch.resolve_random(&hit.id, choice), Ok(None));
+        let Boundary::Chance(poison) = branch.advance() else {
+            panic!("expected a separate DoT check")
+        };
+        assert_eq!((poison.cursor, poison.id.path.as_slice()), (1, &[0, 3][..]));
+        assert_eq!(branch.resolve_random(&poison.id, None), Ok(None));
+    }
+    let Boundary::Unknown(gap) = paused.advance() else {
+        panic!("expected forced attack Gap")
+    };
+    let Boundary::Unknown(direct) = natural.advance() else {
+        panic!("expected the same Gap without stops")
+    };
+    assert_eq!(gap.event, direct.event);
+    assert_eq!(gap.unresolved_target, direct.unresolved_target);
+    assert_eq!(paused.trace().random, natural.trace().random);
+    assert!(paused.prefix().is_empty() && paused.decision().is_none());
+    assert!(gap.pending_random.is_none());
+    let state = gap.unresolved_target.unwrap();
+    assert_eq!((state.id.turn, state.cursor), (3, 2));
+    assert_eq!(state.id.actor, "UID_1503");
+    assert_eq!(state.selector, "STAT_Crazy");
+    assert_eq!(
+        state.config["sources"],
+        json!([{"modifier":"MCommon_CTRL_Crazy","caster":hit.id.actor,"ability":hit.id.ability}])
+    );
+    assert!(state.skill.is_empty());
+    assert_eq!(
+        state.config["bindings"][0]["target_info"]["TargetType"],
+        "EnemySelect"
+    );
+    assert_eq!(
+        state.config["bindings"][1]["target_info"]["TargetType"],
+        "AllTeamMember"
+    );
+    assert_eq!(state.candidates.len(), 5);
+    assert!(state.candidates.iter().all(|c| c.probability.is_none()));
+    let Boundary::Decision(d) = resisted.advance() else {
+        panic!("resistance must allow player control")
+    };
+    assert_eq!((d.anchor.turn, d.anchor.window), (3, Window::Primary));
+    let view = resisted.player_view().unwrap();
+    let targets = view.target_options("UID_1503", ActionKind::Basic, "Skill01");
+    assert_eq!(targets.len(), 5);
+    assert!(state
+        .candidates
+        .iter()
+        .all(|c| targets.contains(&std::slice::from_ref(&c.entity))));
+}
+
+#[test]
+#[ignore = "requires fixed 4.8.0 battle data; set HSR_AXIS_DATA"]
+fn mecha_480_taunt_only_restricts_the_hit_players_enemy_selection() {
+    use crate::axis::{
+        session::{Boundary, Session},
+        ChallengeOptions, Endgame,
+    };
+    let (mut input, mut loader) = axis480_data();
+    input.stage_id = 30128011;
+    input.pre_battle = None;
+    input.avatars.drain(..2);
+    input.endgame = Endgame::MemoryOfChaos(ChallengeOptions {
+        group_id: 1038,
+        tierce: false,
+        selected_buff_id: None,
+    });
+    let steps = axis_sources::moc_upper();
+    let mut parent = Session::new(&input, &mut loader, 3301).unwrap();
+    for step in &steps[..35] {
+        assert!(matches!(parent.advance(),Boundary::Decision(d) if d.anchor==step.anchor));
+        parent.submit(step).unwrap();
+    }
+    let mut direct = parent.fork();
+    parent.pause_modifier_chances(true).unwrap();
+    let Boundary::Chance(first) = parent.advance() else {
+        panic!("expected Taunt check")
+    };
+    assert_eq!(first.cursor, 26);
+    assert_eq!(first.id.target.as_deref(), Some("UID_1511"));
+    for hit1 in [true, false] {
+        let mut mid = parent.fork();
+        let choose = |hit| if hit { Some("true") } else { Some("false") };
+        assert_eq!(mid.resolve_random(&first.id, choose(hit1)), Ok(None));
+        let Boundary::Chance(second) = mid.advance() else {
+            panic!("expected the second Taunt check")
+        };
+        assert_eq!(second.cursor, 27);
+        assert_eq!(second.id.target.as_deref(), Some("UID_1503"));
+        for hit2 in [true, false] {
+            let mut s = mid.fork();
+            assert_eq!(s.resolve_random(&second.id, choose(hit2)), Ok(None));
+            for (i, p) in steps.iter().enumerate().take(42).skip(35) {
+                let Boundary::Decision(d) = s.advance() else {
+                    panic!("expected step {}", i + 1)
+                };
+                assert_eq!(d.anchor, p.anchor);
+                let view = s.player_view().unwrap();
+                assert_eq!(
+                    view.target_options("UID_1511", ActionKind::Ultimate, "Skill03")[0],
+                    ["Monster_1013010", "Monster_2023020"]
+                );
+                assert_eq!(
+                    view.target_options("UID_1503", ActionKind::Ultimate, "Skill03")[0],
+                    ["UID_1511"]
+                );
+                if d.anchor.window == Window::Primary {
+                    let actor = &d.anchor.actor;
+                    let hit = if actor == "UID_1511" { hit1 } else { hit2 };
+                    let basics = view.target_options(actor, ActionKind::Basic, "Skill01");
+                    assert_eq!(basics.len(), if hit { 1 } else { 2 });
+                    assert_eq!(basics[0], ["Monster_1013010"]);
+                    if actor == "UID_1511" {
+                        assert_eq!(
+                            view.target_options(actor, ActionKind::Skill, "Skill02")[0],
+                            ["UID_1503"]
+                        );
+                    } else {
+                        assert_eq!(
+                            view.target_options(actor, ActionKind::Skill, "Skill02")[0],
+                            ["UID_1511", "UID_1503"]
+                        );
+                    }
+                    let mut alt = p.clone();
+                    let Command::Cast { targets, .. } = &mut alt.command else {
+                        unreachable!()
+                    };
+                    targets[0] = "Monster_2023020".into();
+                    let mut test = s.fork();
+                    if hit {
+                        assert!(matches!(test.submit(&alt), Err(Reject::Illegal(_))));
+                        assert_eq!(test.decision(), Some(&d));
+                    } else {
+                        assert_eq!(test.submit(&alt).unwrap().command, alt.command);
+                    }
+                } else {
+                    assert!(d.legal.contains(&Command::Wait));
+                }
+                s.submit(p).unwrap();
+            }
+        }
+        assert_eq!(mid.advance(), Boundary::Chance(second));
+    }
+    assert_eq!(parent.resolve_random(&first.id, None), Ok(None));
+    let Boundary::Chance(second) = parent.advance() else {
+        unreachable!()
+    };
+    assert_eq!(parent.resolve_random(&second.id, None), Ok(None));
+    assert_eq!(parent.advance(), direct.advance());
+    assert_eq!(parent.trace().random, direct.trace().random);
+}

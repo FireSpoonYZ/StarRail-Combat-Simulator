@@ -1,10 +1,10 @@
-//! Official ConfigAbility presentation pruning (1-to-1 with `simulator/vm/loader.py`).
+//! Official ConfigAbility presentation pruning. Preserve native challenge scoring tasks.
 
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
-/// Pure presentation / VFX / camera / UI / audio / meta-scoring task `$type`s.
+/// Pure presentation / VFX / camera / UI / audio task `$type`s.
 pub const PRUNABLE_PRESENTATION_TYPES: &[&str] = &[
     "ACNFHAKPMIK",
     "AGPCKNGHOAH",
@@ -110,7 +110,6 @@ pub const PRUNABLE_PRESENTATION_TYPES: &[&str] = &[
     "RPG.GameCore.ClearTargetTimeSlow",
     "RPG.GameCore.CreateAttachPoint",
     "RPG.GameCore.CreateBattleEventQTEUI",
-    "RPG.GameCore.CreateBattleTarget",
     "RPG.GameCore.DebugLog",
     "RPG.GameCore.DecoupleParentTransform",
     "RPG.GameCore.DisableCharacterVO",
@@ -208,9 +207,7 @@ pub const PRUNABLE_PRESENTATION_TYPES: &[&str] = &[
     "RPG.GameCore.SetBattleAchievement",
     "RPG.GameCore.SetBattleBGMState",
     "RPG.GameCore.SetBattleItemProgressInfo",
-    "RPG.GameCore.SetBattleScoringItem",
     "RPG.GameCore.SetBattleTargetDialogOffset",
-    "RPG.GameCore.SetBattleTargetProgress",
     "RPG.GameCore.SetBattleUIPanelState",
     "RPG.GameCore.SetBattleUIPauseEnvironmentInfo",
     "RPG.GameCore.SetBossPluralityHP",

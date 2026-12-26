@@ -28,7 +28,56 @@ use crate::vm::target_alias::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 
+// BattleTarget_DeathCount: TeamLight, excluding battle events, servants and change targets.
+pub(crate) fn is_challenge_avatar(entity: &Entity) -> bool {
+    !entity.is_enemy
+        && !entity.is_battle_event
+        && !entity.is_countdown
+        && !entity.is_stage_controller
+        && !entity.is_memosprite
+        && !entity.is_avatar_change_target
+        && entity.avatar_id != 0
+}
+
 impl BattleWorld {
+    // Monster deathrattles can also use AvatarReviveSelf as a priority, not a rescue.
+    pub(crate) fn is_avatar_revive(&self, actor: &str, priority: Option<&str>) -> bool {
+        matches!(priority, Some("AvatarReviveSelf" | "AvatarReviveOthers"))
+            && self.get_entity(actor).is_some_and(is_challenge_avatar)
+    }
+
+    // A limbo caster can still save another target before the caster's own death is settled.
+    fn has_pending_avatar_revive(&self, tid: &str) -> bool {
+        self.scheduler.all_pending_intents().any(|intent| {
+            self.is_avatar_revive(&intent.actor_id, intent.priority_key.as_deref())
+                && ((intent.allow_limbo && intent.actor_id == tid)
+                    || matches!(self.scheduled_payloads.get(&intent.payload_id),
+                        Some(crate::vm::world::ScheduledPayload::Ability { target_ids, .. })
+                            if target_ids.iter().any(|id| id == tid)))
+        })
+    }
+
+    pub(crate) fn finish_avatar_revives(&mut self) -> Result<(), String> {
+        let failed: Vec<_> = self.entities.iter()
+            .filter(|e| e.in_revivable_limbo && e.deferred_listen_die
+                && !self.has_pending_avatar_revive(&e.name))
+            .map(|e| e.name.clone())
+            .collect();
+        for tid in failed {
+            let Some(e) = self.get_entity_mut(&tid).filter(|e| e.in_revivable_limbo) else {
+                continue;
+            };
+            e.in_revivable_limbo = false;
+            let mut ctx = ExecutionContext::new(&tid, "");
+            ctx.param_entity_id = Some(e.deferred_listen_die_killer.clone());
+            self.dispatch_event("OnBeforeDying", Some(&tid), &mut ctx)?;
+            self.ready_queue.retain(|name| name != &tid);
+            self.natural_due_names.remove(&tid);
+            self.finalize_limbo_entity(&tid)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn trigger_or_defer_limbo(&mut self, owner_id: &str, killer_id: &str) -> Result<(), String> {
         if self.attack_scope_depth > 0 || self.in_after_attack || self.merged_attack_scope_active {
             if !self
@@ -76,24 +125,55 @@ impl BattleWorld {
     pub(crate) fn drain_dying_entities(&mut self, finalized_dead: &mut Vec<String>) -> Result<(), String> {
         while !self.pending_dying_entities.is_empty() {
             let batch = std::mem::take(&mut self.pending_dying_entities);
+            // Resolve the entire hit before checking an insert's owner mask (simultaneous KOs).
+            for (tid, _) in &batch {
+                if self.modifier_engine.has_event_listeners("OnLimboWaitHeal", Some(tid)) {
+                    if let Some(e) = self.get_entity_mut(tid).filter(|e| {
+                        is_challenge_avatar(e) && !e.listen_die_dispatched
+                            && e.death_state() == crate::entity::DeathState::Dead
+                    }) {
+                        e.in_revivable_limbo = true;
+                    }
+                }
+            }
             let mut die_events: Vec<(String, String)> = Vec::new();
             for (dead_tid, killer_id) in batch {
                 let is_dead = self
                     .get_entity(&dead_tid)
-                    .is_some_and(|e| e.current_hp <= 0.0 && !e.is_infinite_hp);
+                    .is_some_and(|e| e.current_hp <= 0.0 && !e.is_infinite_hp
+                        && !(e.in_revivable_limbo && e.deferred_listen_die));
                 if !is_dead {
                     continue;
                 }
                 if self.defer_insert_death_if_needed(&dead_tid, &killer_id) {
                     continue;
                 }
+                let waiting = self.get_entity(&dead_tid).is_some_and(|e| e.in_revivable_limbo);
                 let mut obd_ctx = ExecutionContext::new(&dead_tid, "");
                 obd_ctx.param_entity_id = Some(killer_id.clone());
-                self.dispatch_event("OnBeforeDying", Some(&dead_tid), &mut obd_ctx)?;
+                if !waiting {
+                    self.dispatch_event("OnBeforeDying", Some(&dead_tid), &mut obd_ctx)?;
+                }
                 self.dispatch_event("OnBeingLimbo", Some(&dead_tid), &mut obd_ctx)?;
                 let mut limbo_listen_ctx = ExecutionContext::new(&dead_tid, "");
                 limbo_listen_ctx.param_entity_id = Some(dead_tid.clone());
                 self.dispatch_event("OnListenCharacterLimbo", None, &mut limbo_listen_ctx)?;
+                if waiting {
+                    self.dispatch_event("OnLimboWaitHeal", Some(&dead_tid), &mut obd_ctx)?;
+                    let pending = self.has_pending_avatar_revive(&dead_tid);
+                    let Some(e) = self.get_entity_mut(&dead_tid).filter(|e| e.in_revivable_limbo) else {
+                        continue;
+                    };
+                    if pending {
+                        e.deferred_listen_die = true;
+                        e.deferred_listen_die_killer = killer_id;
+                        self.dispatch_event("OnBeingEnterLimboRevivable", Some(&dead_tid), &mut obd_ctx)?;
+                        self.dispatch_event("OnListenEnterLimboRevivable", None, &mut limbo_listen_ctx)?;
+                        continue;
+                    }
+                    e.in_revivable_limbo = false;
+                    self.dispatch_event("OnBeforeDying", Some(&dead_tid), &mut obd_ctx)?;
+                }
                 let is_limbo = self
                     .get_entity(&dead_tid)
                     .is_some_and(|e| e.in_deathrattle_limbo);
@@ -137,7 +217,9 @@ impl BattleWorld {
                 if let Some((is_enemy, is_memosprite, still_limbo)) = dead_info {
                     self.ready_queue.retain(|n| n != &dead_tid);
                     self.natural_due_names.remove(&dead_tid);
-                    if is_enemy || is_memosprite {
+                    if is_enemy || is_memosprite || (self.native_challenge && self.get_entity(&dead_tid)
+                        .is_some_and(|e| is_challenge_avatar(e) && !e.vm_limbo_pending && !e.vm_phase_change_pending))
+                    {
                         if still_limbo {
                             if let Some(e) = self.get_entity_mut(&dead_tid) {
                                 e.deferred_listen_die = true;

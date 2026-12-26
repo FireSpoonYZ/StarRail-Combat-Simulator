@@ -533,6 +533,20 @@ pub fn resolve_avatar_dynamic_floats_with_ex_ranks(
                         .unwrap_or(0.0)
                 }
             }
+            // 4.8.0 sections.bin[14622]+2933: MinorPrizeGetNum starts at Skill02[4], not the pool size.
+            "None" if avatar_id == 1501 && h == -473346646 => {
+                let value = entry.get("Value").or_else(|| entry.get("FixedValue")).or_else(|| {
+                    trigger_to_skill.get("Skill02")?.get("ParamList")?.get(4)
+                });
+                let initial = unwrap_excel_f64(value, f64::NAN);
+                if !initial.is_finite() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData,
+                        "Sparxie_Skill02_MinorPrizeGetNum: missing initial value and Skill02[4]"));
+                }
+                initial
+            }
+            // 4.8.0 sections.bin[14615] offsets 19418317/38/59: Item1/2/3Chance have Q32 value 1.
+            "None" if avatar_id == 1506 && matches!(h, -419053556 | -419154903 | -419121078) => 1.0,
             "None" => avatar_none_default(h).unwrap_or(0.0),
             _ => 0.0,
         };
@@ -661,45 +675,28 @@ pub fn resolve_ability_dynamic_floats(
             .and_then(Value::as_i64)
             .unwrap_or(0) as usize;
 
-        let val = if rtype == "SkillEquip" {
-            if let Some(eid) = equip_id {
-                let sk_id = equips
-                    .get(&eid)
-                    .map(|eq| unwrap_excel_i64(eq.get("SkillID"), eid))
-                    .unwrap_or(eid);
-                eq_skills
-                    .get(&(sk_id, superimposition))
-                    .and_then(|row| row.get("ParamList"))
-                    .and_then(Value::as_array)
-                    .and_then(|plist| plist.get(idx))
-                    .map(|p| unwrap_excel_f64(Some(p), 0.0))
-                    .unwrap_or(0.0)
-            } else {
-                0.0
+        let params = match rtype {
+            "SkillEquip" => equip_id.and_then(|id| {
+                let skill_id = equips.get(&id).map(|row| unwrap_excel_i64(row.get("SkillID"), id))?;
+                eq_skills.get(&(skill_id, superimposition))?.get("ParamList")
+            }),
+            "SkillRelic" => {
+                let (sid, count) = if let Some((set, count)) = tkey.split_once('_') {
+                    (set.parse().ok(), count.parse().ok())
+                } else {
+                    (relic_set_id, Some(relic_pieces))
+                };
+                sid.zip(count).and_then(|key| relic_skills.get(&key)?.get("AbilityParamList"))
             }
-        } else if rtype == "SkillRelic" {
-            let (sid_opt, req_num) = if let Some((p0, p1)) = tkey.split_once('_') {
-                (
-                    p0.parse::<i64>().ok().or(relic_set_id),
-                    p1.parse::<i64>().unwrap_or(relic_pieces),
-                )
-            } else {
-                (relic_set_id, relic_pieces)
-            };
-            if let Some(sid) = sid_opt {
-                relic_skills
-                    .get(&(sid, req_num))
-                    .and_then(|row| row.get("AbilityParamList"))
-                    .and_then(Value::as_array)
-                    .and_then(|plist| plist.get(idx))
-                    .map(|p| unwrap_excel_f64(Some(p), 0.0))
-                    .unwrap_or(0.0)
-            } else {
-                0.0
-            }
-        } else {
-            0.0
+            // Mutable counters and supplied task arguments are not equipment parameters.
+            _ => continue,
         };
+        let val = unwrap_excel_f64(params.and_then(|list| list.get(idx)), f64::NAN);
+        if !val.is_finite() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
+                "{rtype} hash={h} index={idx} missing for cone {equip_id:?} S{superimposition}, relic {relic_set_id:?}/{relic_pieces}, key={tkey}"
+            )));
+        }
         out.insert(h, val);
     }
 

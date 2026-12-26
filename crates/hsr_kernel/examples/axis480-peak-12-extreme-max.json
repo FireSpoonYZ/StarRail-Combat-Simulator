@@ -1,0 +1,218 @@
+{
+  "avatars": [
+    {
+      "id": 1506,
+      "level": 80,
+      "rank": 2,
+      "lightConeId": 23057,
+      "lightConeLevel": 80,
+      "lightConeRank": 1,
+      "initialEnergyRatio": 0.5,
+      "relics": [
+        {
+          "id": 61291,
+          "level": 15,
+          "mainAffixId": 1,
+          "subs": [{ "affixId": 7, "count": 2, "steps": 2 }, { "affixId": 8, "count": 3, "steps": 3 }, { "affixId": 9, "count": 2, "steps": 2 }, { "affixId": 5, "count": 1, "steps": 1 }]
+        },
+        {
+          "id": 61292,
+          "level": 15,
+          "mainAffixId": 1,
+          "subs": [{ "affixId": 7, "count": 2, "steps": 2 }, { "affixId": 8, "count": 3, "steps": 3 }, { "affixId": 9, "count": 2, "steps": 2 }, { "affixId": 4, "count": 1, "steps": 1 }]
+        },
+        {
+          "id": 61293,
+          "level": 15,
+          "mainAffixId": 4,
+          "subs": [{ "affixId": 7, "count": 3, "steps": 3 }, { "affixId": 9, "count": 3, "steps": 3 }, { "affixId": 4, "count": 1, "steps": 1 }, { "affixId": 6, "count": 1, "steps": 1 }]
+        },
+        {
+          "id": 61294,
+          "level": 15,
+          "mainAffixId": 4,
+          "subs": [{ "affixId": 8, "count": 3, "steps": 3 }, { "affixId": 9, "count": 3, "steps": 3 }, { "affixId": 4, "count": 1, "steps": 1 }, { "affixId": 6, "count": 1, "steps": 1 }]
+        },
+        {
+          "id": 63255,
+          "level": 15,
+          "mainAffixId": 1,
+          "subs": [{ "affixId": 7, "count": 2, "steps": 2 }, { "affixId": 8, "count": 3, "steps": 3 }, { "affixId": 9, "count": 2, "steps": 2 }, { "affixId": 6, "count": 1, "steps": 1 }]
+        },
+        {
+          "id": 63256,
+          "level": 15,
+          "mainAffixId": 3,
+          "subs": [{ "affixId": 7, "count": 2, "steps": 2 }, { "affixId": 8, "count": 3, "steps": 3 }, { "affixId": 9, "count": 2, "steps": 2 }, { "affixId": 6, "count": 1, "steps": 1 }]
+        }
+      ],
+      "applyTraceStatBonuses": true
+    },
+    {
+      "id": 1501,
+      "level": 80,
+      "rank": 2,
+      "lightConeId": 23053,
+      "lightConeLevel": 80,
+      "lightConeRank": 1,
+      "initialEnergyRatio": 0.5,
+      "relics": [
+        {
+          "id": 61301,
+          "level": 15,
+          "mainAffixId": 1,
+          "subs": [{ "affixId": 7, "count": 3, "steps": 3 }, { "affixId": 8, "count": 3, "steps": 3 }, { "affixId": 5, "count": 1, "steps": 1 }, { "affixId": 9, "count": 1, "steps": 1 }]
+        },
+        {
+          "id": 61302,
+          "level": 15,
+          "mainAffixId": 1,
+          "subs": [{ "affixId": 7, "count": 3, "steps": 3 }, { "affixId": 8, "count": 2, "steps": 2 }, { "affixId": 5, "count": 2, "steps": 2 }, { "affixId": 9, "count": 1, "steps": 1 }]
+        },
+        {
+          "id": 61303,
+          "level": 15,
+          "mainAffixId": 4,
+          "subs": [{ "affixId": 7, "count": 3, "steps": 3 }, { "affixId": 5, "count": 2, "steps": 2 }, { "affixId": 9, "count": 2, "steps": 2 }, { "affixId": 4, "count": 1, "steps": 1 }]
+        },
+        {
+          "id": 61304,
+          "level": 15,
+          "mainAffixId": 4,
+          "subs": [{ "affixId": 8, "count": 3, "steps": 3 }, { "affixId": 5, "count": 2, "steps": 2 }, { "affixId": 9, "count": 2, "steps": 2 }, { "affixId": 4, "count": 1, "steps": 1 }]
+        },
+        {
+          "id": 63295,
+          "level": 15,
+          "mainAffixId": 2,
+          "subs": [{ "affixId": 7, "count": 3, "steps": 3 }, { "affixId": 8, "count": 3, "steps": 3 }, { "affixId": 9, "count": 1, "steps": 1 }, { "affixId": 4, "count": 1, "steps": 1 }]
+        },
+        {
+          "id": 63296,
+          "level": 15,
+          "mainAffixId": 2,
+          "subs": [{ "affixId": 7, "count": 3, "steps": 3 }, { "affixId": 8, "count": 2, "steps": 2 }, { "affixId": 5, "count": 2, "steps": 2 }, { "affixId": 9, "count": 1, "steps": 1 }]
+        }
+      ],
+      "applyTraceStatBonuses": true
+    },
+    {
+      "id": 1511,
+      "level": 80,
+      "rank": 2,
+      "lightConeId": 23065,
+      "lightConeLevel": 80,
+      "lightConeRank": 1,
+      "initialEnergyRatio": 0.5,
+      "relics": [
+        {
+          "id": 61331,
+          "level": 15,
+          "mainAffixId": 1,
+          "subs": [{ "affixId": 7, "count": 3, "steps": 3 }, { "affixId": 8, "count": 2, "steps": 2 }, { "affixId": 9, "count": 2, "steps": 2 }, { "affixId": 6, "count": 1, "steps": 1 }]
+        },
+        {
+          "id": 61332,
+          "level": 15,
+          "mainAffixId": 1,
+          "subs": [{ "affixId": 7, "count": 3, "steps": 3 }, { "affixId": 8, "count": 2, "steps": 2 }, { "affixId": 9, "count": 2, "steps": 2 }, { "affixId": 4, "count": 1, "steps": 1 }]
+        },
+        {
+          "id": 61333,
+          "level": 15,
+          "mainAffixId": 4,
+          "subs": [{ "affixId": 7, "count": 3, "steps": 3 }, { "affixId": 9, "count": 3, "steps": 3 }, { "affixId": 4, "count": 1, "steps": 1 }, { "affixId": 6, "count": 1, "steps": 1 }]
+        },
+        {
+          "id": 61334,
+          "level": 15,
+          "mainAffixId": 4,
+          "subs": [{ "affixId": 8, "count": 3, "steps": 3 }, { "affixId": 9, "count": 3, "steps": 3 }, { "affixId": 4, "count": 1, "steps": 1 }, { "affixId": 6, "count": 1, "steps": 1 }]
+        },
+        {
+          "id": 63295,
+          "level": 15,
+          "mainAffixId": 1,
+          "subs": [{ "affixId": 7, "count": 3, "steps": 3 }, { "affixId": 8, "count": 2, "steps": 2 }, { "affixId": 9, "count": 2, "steps": 2 }, { "affixId": 6, "count": 1, "steps": 1 }]
+        },
+        {
+          "id": 63296,
+          "level": 15,
+          "mainAffixId": 3,
+          "subs": [{ "affixId": 7, "count": 3, "steps": 3 }, { "affixId": 8, "count": 2, "steps": 2 }, { "affixId": 9, "count": 2, "steps": 2 }, { "affixId": 6, "count": 1, "steps": 1 }]
+        }
+      ],
+      "applyTraceStatBonuses": true
+    },
+    {
+      "id": 1503,
+      "level": 80,
+      "rank": 2,
+      "lightConeId": 23055,
+      "lightConeLevel": 80,
+      "lightConeRank": 1,
+      "initialEnergyRatio": 0.5,
+      "relics": [
+        {
+          "id": 61141,
+          "level": 15,
+          "mainAffixId": 1,
+          "subs": [{ "affixId": 7, "count": 4, "steps": 4 }, { "affixId": 6, "count": 2, "steps": 2 }, { "affixId": 3, "count": 1, "steps": 1 }, { "affixId": 11, "count": 1, "steps": 1 }]
+        },
+        {
+          "id": 61142,
+          "level": 15,
+          "mainAffixId": 1,
+          "subs": [{ "affixId": 7, "count": 3, "steps": 3 }, { "affixId": 6, "count": 3, "steps": 3 }, { "affixId": 4, "count": 1, "steps": 1 }, { "affixId": 11, "count": 1, "steps": 1 }]
+        },
+        {
+          "id": 61143,
+          "level": 15,
+          "mainAffixId": 6,
+          "subs": [{ "affixId": 7, "count": 4, "steps": 4 }, { "affixId": 6, "count": 2, "steps": 2 }, { "affixId": 3, "count": 1, "steps": 1 }, { "affixId": 4, "count": 1, "steps": 1 }]
+        },
+        {
+          "id": 61144,
+          "level": 15,
+          "mainAffixId": 4,
+          "subs": [{ "affixId": 6, "count": 3, "steps": 3 }, { "affixId": 4, "count": 2, "steps": 2 }, { "affixId": 3, "count": 2, "steps": 2 }, { "affixId": 11, "count": 1, "steps": 1 }]
+        },
+        {
+          "id": 63085,
+          "level": 15,
+          "mainAffixId": 3,
+          "subs": [{ "affixId": 7, "count": 3, "steps": 3 }, { "affixId": 3, "count": 2, "steps": 2 }, { "affixId": 4, "count": 2, "steps": 2 }, { "affixId": 11, "count": 1, "steps": 1 }]
+        },
+        {
+          "id": 63086,
+          "level": 15,
+          "mainAffixId": 2,
+          "subs": [{ "affixId": 7, "count": 4, "steps": 4 }, { "affixId": 6, "count": 2, "steps": 2 }, { "affixId": 4, "count": 1, "steps": 1 }, { "affixId": 11, "count": 1, "steps": 1 }]
+        }
+      ],
+      "applyTraceStatBonuses": true
+    }
+  ],
+  "stageId": 30512022,
+  "endgame": {
+    "mode": "ANOMALY_ARBITRATION",
+    "tier": "extreme",
+    "cycleLimit": 3,
+    "rageWindowCycles": 0,
+    "resetCycleGaugeOnWaveSwitch": false,
+    "tagBuffIds": [
+      3033094,
+      3033052,
+      3033072
+    ],
+    "selectedBuffId": 3033096
+  },
+  "training": "maxAvailable",
+  "preBattle": {
+    "techniqueOrder": [1, 2, 3, 0],
+    "attackerSlot": 0
+  },
+  "initialBP": 3,
+  "maxTurns": 140,
+  "elationDamage": true
+}

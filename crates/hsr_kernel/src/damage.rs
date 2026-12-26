@@ -1,6 +1,5 @@
 //! Pure 8-multiplier Honkai: Star Rail damage pipeline.
 //!
-//! 1-to-1 numeric parity with `simulator/damage.py::DamageCalculator::calculate`:
 //! 1. Base DMG (`base_stat * skill_multiplier + flat_damage`)
 //! 2. Crit (`1.0`, `1.0 + crit_dmg`, or expected `1.0 + clamp01(crit_rate) * crit_dmg`)
 //! 3. DMG Boost (standard `1 + dmg_boost`, or Elation `(1 + elation) * (1 + 5P/(P+240)) * (1 + elation_extra)`)
@@ -33,8 +32,7 @@ pub struct DamageInput {
     pub target_level: i32,
     pub target_is_enemy: bool,
     pub attacker_is_enemy: bool,
-    /// Used when `target_is_enemy == false` (actual character defense).
-    /// When `target_is_enemy == true`, `target_level * 10 + 200` is used.
+    /// Target DEF before shred. Only unconfigured targets fall back to the level curve.
     pub target_def_override: Option<f64>,
     pub target_base_res: f64,
     pub target_is_broken: bool,
@@ -190,6 +188,18 @@ pub fn avatar_break_base_damage(level: i32) -> f64 {
     }
 }
 
+pub(crate) fn defense_multiplier(
+    attacker_level: i32,
+    target_level: i32,
+    target_def: Option<f64>,
+    def_shred: f64,
+) -> f64 {
+    let target_def = target_def.unwrap_or_else(|| (target_level * 10 + 200) as f64);
+    let effective_def = target_def * (1.0 - def_shred.min(1.0)).max(0.0);
+    let attacker_factor = (attacker_level * 10 + 200) as f64;
+    attacker_factor / (attacker_factor + effective_def)
+}
+
 pub fn calculate_damage(inp: &DamageInput) -> DamageBreakdown {
     let base_dmg = inp.base_stat * inp.skill_multiplier + inp.flat_damage;
 
@@ -252,15 +262,12 @@ pub fn calculate_damage(inp: &DamageInput) -> DamageBreakdown {
 
     // 4. DEF multiplier
     let def_shred = inp.target_def_shred + inp.attacker_def_ignore;
-    let target_def_base = if !inp.target_is_enemy {
-        inp.target_def_override
-            .unwrap_or_else(|| (inp.target_level * 10 + 200) as f64)
-    } else {
-        (inp.target_level * 10 + 200) as f64
-    };
-    let effective_def = target_def_base * (1.0 - def_shred.min(1.0)).max(0.0);
-    let attacker_factor = (inp.attacker_level * 10 + 200) as f64;
-    let def_mult = attacker_factor / (attacker_factor + effective_def);
+    let def_mult = defense_multiplier(
+        inp.attacker_level,
+        inp.target_level,
+        inp.target_def_override,
+        def_shred,
+    );
 
     // 5. RES multiplier
     let eff_res = inp.target_base_res - inp.res_pen;

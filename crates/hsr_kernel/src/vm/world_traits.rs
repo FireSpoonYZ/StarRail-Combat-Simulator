@@ -225,6 +225,16 @@ impl TargetWorld for BattleWorld {
         self.read_property(entity_id, prop_name)
     }
 
+    fn shuffle_targets(&self, ctx: &ExecutionContext, pool: &mut Vec<String>) -> bool {
+        if self.free_run_rng_seed.is_none() {
+            return false;
+        }
+        if self.sample_targets(ctx, crate::vm::random::RandomKind::TargetShuffle, pool, usize::MAX).is_err() {
+            // TargetWorld cannot return errors; the world retains the first random gap.
+            pool.clear();
+        }
+        true
+    }
     fn pick_enemy_retarget(&self, caster_id: &str, candidates: &[String]) -> Option<String> {
         self.pick_enemy_retarget_oracle(caster_id, candidates)
     }
@@ -369,6 +379,23 @@ impl PredicateWorld for BattleWorld {
         self.pending_wave_count > 0
     }
 
+    fn challenge_turns_left(&self) -> Result<u32, String> {
+        if !self.native_challenge {
+            return Ok(99); // Keep the legacy free-run predicate outside native challenges.
+        }
+        self.challenge_turn_limit
+            .map(|limit| limit.saturating_sub(self.challenge_turns_elapsed))
+            .ok_or_else(|| "ByCompareChallengeLeft before SetLevelChallengeTurnLimit".into())
+    }
+
+    fn battle_has_certain_result(&self) -> bool {
+        self.native_challenge
+            && (self.challenge_turn_limit.is_some_and(|limit| self.challenge_turns_elapsed >= limit)
+                || self.triggered_custom_strings.iter().any(|key| {
+                    matches!(key.as_str(), "Stage_WriteLocalWin" | "Stage_WriteLocalLose")
+                }))
+    }
+
     fn in_elation_time(&self) -> bool {
         self.in_elation_time
     }
@@ -432,6 +459,13 @@ impl PredicateWorld for BattleWorld {
     }
     fn stage_id(&self) -> i32 {
         self.stage_id
+    }
+
+    fn sample_random_chance(&self, ctx: &ExecutionContext, spec: Option<&Value>) -> Result<Option<bool>, String> {
+        if self.free_run_rng_seed.is_none() {
+            return Ok(None);
+        }
+        self.pick_random_chance(ctx, spec, false)
     }
 
     fn eval_random_chance(&self, ctx: &ExecutionContext, chance: f64) -> Option<bool> {
@@ -729,7 +763,7 @@ impl PredicateWorld for BattleWorld {
         self.scheduler
             .all_pending_intents()
             .filter_map(|it| {
-                if let Some(crate::vm::executor::ScheduledPayload::InsertAction { action }) =
+                if let Some(crate::vm::executor::ScheduledPayload::InsertAction { action, .. }) =
                     self.scheduled_payloads.get(&it.payload_id)
                 {
                     let kind_str = match action.action_kind {
@@ -787,7 +821,7 @@ impl PredicateWorld for BattleWorld {
         };
         if selection == "Pending" {
             return self.scheduler.all_pending_intents().any(|it| {
-                if let Some(crate::vm::executor::ScheduledPayload::InsertAction { action }) =
+                if let Some(crate::vm::executor::ScheduledPayload::InsertAction { action, .. }) =
                     self.scheduled_payloads.get(&it.payload_id)
                 {
                     matches_filters(&action.name, &action.custom_tags, true)

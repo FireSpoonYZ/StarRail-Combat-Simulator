@@ -11,6 +11,9 @@
 //! - Multi-wave encounter transition (`WaveSpec`) with AV reset on wave clear
 //! - Full `Clone` support for zero-allocation-overhead FreeRun beam search & parallel rollouts
 
+pub mod strict;
+use strict::scheduled::{ElationInsert, InsertTail};
+
 use crate::entity::Entity;
 use crate::expr::dotnet_hash;
 use crate::priority_table::{ActionKind, ActionScheduleCategory, FollowUpPhase};
@@ -92,7 +95,7 @@ impl ActorSkillSet {
 /// Definition of a subsequent enemy wave for multi-wave encounters (MoC / AS / PF).
 
 /// Compact per-action record logged by `TurnSimulator`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct TurnEventRecord {
     pub turn_id: i64,
     pub action_seq: u64,
@@ -106,6 +109,23 @@ pub struct TurnEventRecord {
     pub damage_dealt: f64,
     pub targets: Vec<String>,
     pub action_tags: Vec<String>,
+    pub dmg_log_start: usize,
+    pub dmg_log_end: usize,
+}
+
+/// AutoUseUltraSkill is a passive trigger, not a new action or a player command.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct AutoUltraRecord {
+    pub wave: i32,
+    pub turn_id: i64,
+    pub after_action: u64,
+    pub av: f64,
+    pub actor: String,
+    pub skill_key: String,
+    pub ability: String,
+    pub targets: Vec<String>,
+    pub energy_before: f64,
+    pub energy_after: Option<f64>,
     pub dmg_log_start: usize,
     pub dmg_log_end: usize,
 }
@@ -171,6 +191,7 @@ pub struct TurnSimulator {
     pub(crate) pending_ult_actors: FxHashSet<String>,
 
     pub turn_log: Vec<TurnEventRecord>,
+    pub auto_ultra_log: Vec<AutoUltraRecord>,
     /// Optional V2 GT enemy target plan: `(av, enemy_name, sub_targets_per_sub_action)`.
     pub enemy_target_plan: Vec<(f64, String, Vec<Vec<String>>)>,
     pub enemy_target_plan_used: FxHashSet<usize>,
@@ -194,6 +215,7 @@ pub struct TurnSimulator {
     pub paused_insert_in_hold: bool,
     paused_insert_prev_in_insert: bool,
     pub pending_replay_assist_skill_id: Option<i32>,
+    pub(crate) strict: strict::StrictState,
 }
 
 impl Default for TurnSimulator {
@@ -222,6 +244,7 @@ impl TurnSimulator {
             active_wave_ability: None,
             pending_ult_actors: FxHashSet::default(),
             turn_log: Vec::new(),
+            auto_ultra_log: Vec::new(),
             enemy_target_plan: Vec::new(),
             enemy_target_plan_used: FxHashSet::default(),
             battle_event_action_plan: Vec::new(),
@@ -237,6 +260,7 @@ impl TurnSimulator {
             paused_insert_in_hold: false,
             paused_insert_prev_in_insert: false,
             pending_replay_assist_skill_id: None,
+            strict: strict::StrictState::default(),
         }
     }
 
@@ -627,8 +651,12 @@ impl TurnSimulator {
     }
 
     pub fn advance_clock(&mut self, delta_av: f64) {
+        let _ = self.advance_clock_checked(delta_av);
+    }
+
+    fn advance_clock_checked(&mut self, delta_av: f64) -> Result<(), String> {
         if delta_av <= 0.0 || !delta_av.is_finite() {
-            return;
+            return Ok(());
         }
         let speeds: Vec<(String, f64)> = self
             .world
@@ -656,9 +684,7 @@ impl TurnSimulator {
         let mut gd_ctx = ExecutionContext::new("", "");
         gd_ctx.change_value = delay_add;
         gd_ctx.change_value2 = self.world.global_action_delay;
-        let _ = self
-            .world
-            .dispatch_event("OnListenGlobalActionDelayChanged", None, &mut gd_ctx);
+        self.world.dispatch_event("OnListenGlobalActionDelayChanged", None, &mut gd_ctx)
     }
 
     pub fn peek_landing_av(&mut self) -> f64 {
@@ -788,6 +814,11 @@ impl TurnSimulator {
                 }
             }
             if min_av > 0.0 && min_av.is_finite() {
+                if self.strict.active {
+                    self.advance_clock_checked(min_av)?;
+                    // The mode may have ended on the delay change, before TurnBegin.
+                    return Ok(None);
+                }
                 self.advance_clock(min_av);
             }
             self.scan_due_turns(&alive);
@@ -842,8 +873,12 @@ impl TurnSimulator {
         tb_ctx.param_entity_id = Some(actor_name.clone());
         self.world
             .dispatch_event("OnListenTurnBegin", None, &mut tb_ctx)?;
+        let countdown = self.world.get_entity(&actor_name).is_some_and(|e| e.is_countdown);
         self.world
             .dispatch_event("OnPhase1", Some(&actor_name), &mut tb_ctx)?;
+        if countdown {
+            self.record_countdown_tick(&actor_name);
+        }
 
         // Enemy toughness recovery on turn begin (after OnPhase1 DoT tick)
         let should_recover = self
@@ -880,19 +915,34 @@ impl TurnSimulator {
             .dispatch_event("OnTurnBegin", Some(&actor_name), &mut tb_ctx)?;
         self.world.in_turn_phase1_end = false;
 
+        if self.strict.active {
+            self.strict.begin_turn(tb_ctx, is_enemy_actor);
+            return Ok(self.world.current_turn_entity.clone());
+        }
         if !is_enemy_actor {
             self.drain_scheduler()?;
         }
-        self.world
-            .tick_life_step_with_lifecycle("ModifierPhase1End", &actor_name)?;
-        self.world
-            .dispatch_event("OnActionPhaseBegin", Some(&actor_name), &mut tb_ctx)?;
+        self.begin_action_phase(&actor_name, &mut tb_ctx)?;
         if !is_enemy_actor {
             self.drain_scheduler()?;
         }
+        self.allow_turn_action(&actor_name, &mut tb_ctx)?;
+        if !is_enemy_actor {
+            self.drain_scheduler()?;
+        }
+        self.world.sync_views();
+        Ok(self.world.current_turn_entity.clone())
+    }
+
+    fn begin_action_phase(&mut self, actor_name: &str, tb_ctx: &mut ExecutionContext) -> Result<(), String> {
+        self.world.tick_life_step_with_lifecycle("ModifierPhase1End", actor_name)?;
+        self.world.dispatch_event("OnActionPhaseBegin", Some(actor_name), tb_ctx)
+    }
+
+    fn allow_turn_action(&mut self, actor_name: &str, tb_ctx: &mut ExecutionContext) -> Result<(), String> {
         let can_allow = self
             .world
-            .get_entity(&actor_name)
+            .get_entity(actor_name)
             .is_some_and(|e| {
                 (e.current_hp > 0.0 || e.is_infinite_hp)
                     && !e.is_action_bar_frozen()
@@ -901,20 +951,12 @@ impl TurnSimulator {
             && !self
                 .world
                 .modifier_engine
-                .has_behavior_flag(&actor_name, "DisableAction", None);
+                .has_behavior_flag(actor_name, "DisableAction", None);
         if can_allow {
-            self.world
-                .dispatch_event("OnAllowAction", Some(&actor_name), &mut tb_ctx)?;
-            self.world
-                .dispatch_event("OnListenAllowAction", None, &mut tb_ctx)?;
+            self.world.dispatch_event("OnAllowAction", Some(actor_name), tb_ctx)?;
+            self.world.dispatch_event("OnListenAllowAction", None, tb_ctx)?;
         }
-        // Match Python `with self.scheduler.action_frame():` exit drain at end of advance_to_next_turn
-        if !is_enemy_actor {
-            self.drain_scheduler()?;
-        }
-
-        self.world.sync_views();
-        Ok(self.world.current_turn_entity.clone())
+        Ok(())
     }
 
     pub(crate) fn default_targets_for(&self, actor_name: &str, actor_is_enemy: bool) -> Vec<String> {
@@ -1697,6 +1739,9 @@ impl TurnSimulator {
         actor_name: &str,
         priority_key: Option<&str>,
     ) -> Result<(), String> {
+        if self.world.is_avatar_revive(actor_name, priority_key) {
+            return self.world.finish_avatar_revives();
+        }
         if matches!(
             priority_key,
             Some("MonsterDeathRattleTogether")
@@ -1961,6 +2006,11 @@ impl TurnSimulator {
                                     .map(|(k, _)| k.clone())
                             })
                     })
+                    .or_else(|| {
+                        self.world.battle_event_skills.get(&action.actor_id)?.iter()
+                            .find(|(_, meta)| meta.entry_ability == *entry_ab)
+                            .map(|(key, _)| key.clone())
+                    })
                     .unwrap_or_default();
                 self.execute_skill_frame_with_ctx(
                     &action.actor_id,
@@ -1972,6 +2022,7 @@ impl TurnSimulator {
                     false,
                     (!action.dynamic_values.is_empty()).then(|| action.dynamic_values.clone()),
                     (!action.custom_strings.is_empty()).then(|| action.custom_strings.clone()),
+                    false,
                 )?;
                 executed += 1;
             } else if self.execute_insert_single_action(
@@ -2213,44 +2264,71 @@ impl TurnSimulator {
                 self.paused_insert_in_hold = false;
                 return Err(err);
             }
-            let still_alive = self
-                .world
-                .get_entity(&action.actor_id)
-                .is_some_and(|e| e.current_hp > 0.0 || e.is_infinite_hp);
-            if self.world.scheduler.continuous_action_hold() && still_alive {
+            if self.strict.control_paused() {
                 self.paused_insert_action = Some(action);
-                self.paused_insert_in_hold = true;
                 return Ok(true);
             }
-            while self.world.scheduler.continuous_action_hold() {
-                self.world.scheduler.release_continuous_action_hold();
-            }
-            if self.world.merged_attack_scope_active {
-                self.world.merged_attack_scope_active = false;
-                self.world.settle_attack_boundary()?;
-            }
-            self.world.in_insert_action = self.paused_insert_prev_in_insert;
-            self.paused_insert_in_hold = false;
-            if action.emit_insert_events {
-                let mut ev_ctx = ExecutionContext::new(action.actor_id.clone(), String::new());
-                ev_ctx.param_entity_id = Some(action.actor_id.clone());
-                ev_ctx.param_strings = action.custom_tags;
-                self.world
-                    .dispatch_event("OnInsertActionFinish", Some(&action.actor_id), &mut ev_ctx)?;
-                self.world
-                    .dispatch_event("OnListenInsertActionFinish", None, &mut ev_ctx)?;
-            }
-            self.drain_scheduler()?;
-            return Ok(true);
+            return self.finish_manual_insert(action);
         }
         self.execute_insert_action_body(action, is_enemy, Some((kind, target_ids)))?;
         self.drain_scheduler()?;
         Ok(true)
     }
 
+    pub(crate) fn finish_manual_insert(
+        &mut self, action: crate::vm::world::PendingInsertAction,
+    ) -> Result<bool, String> {
+        let still_alive = self
+            .world
+            .get_entity(&action.actor_id)
+            .is_some_and(|e| e.current_hp > 0.0 || e.is_infinite_hp);
+        if self.world.scheduler.continuous_action_hold() && still_alive {
+            self.paused_insert_action = Some(action);
+            self.paused_insert_in_hold = true;
+            return Ok(true);
+        }
+        while self.world.scheduler.continuous_action_hold() {
+            self.world.scheduler.release_continuous_action_hold();
+        }
+        if self.world.merged_attack_scope_active {
+            self.world.merged_attack_scope_active = false;
+            self.world.settle_attack_boundary()?;
+        }
+        self.world.in_insert_action = self.paused_insert_prev_in_insert;
+        self.paused_insert_in_hold = false;
+        self.strict.insert_source = None;
+        if action.emit_insert_events {
+            let mut ev_ctx = ExecutionContext::new(action.actor_id.clone(), String::new());
+            ev_ctx.param_entity_id = Some(action.actor_id.clone());
+            ev_ctx.param_strings = action.custom_tags;
+            self.world
+                .dispatch_event("OnInsertActionFinish", Some(&action.actor_id), &mut ev_ctx)?;
+            self.world
+                .dispatch_event("OnListenInsertActionFinish", None, &mut ev_ctx)?;
+        }
+        if !self.strict.active {
+            self.drain_scheduler()?;
+        }
+        Ok(true)
+    }
+
+    fn scheduled_active(
+        &self, actor: &str, name: &str, pred: &Value, ctx: &ExecutionContext,
+    ) -> Result<bool, String> {
+        let active = eval_predicate(&self.world, Some(pred), ctx);
+        if self.strict.active {
+            active.map_err(|err| format!("{actor}/{name} ActivePredicate: {err}"))
+        } else {
+            Ok(active.unwrap_or(false))
+        }
+    }
+
     pub fn drain_scheduler(&mut self) -> Result<usize, String> {
         let mut executed = 0usize;
         for _ in 0..MAX_SCHEDULED_ACTIONS_PER_DRAIN {
+            if self.strict.draining && executed > 0 {
+                return Ok(executed);
+            }
             let sw = self.build_scheduler_world();
             self.world.scheduler.commit_staging_wave(&sw);
             if self.paused_insert_action.is_some() {
@@ -2277,7 +2355,7 @@ impl TurnSimulator {
                 .scheduler
                 .peek_next_immediate_payload_id()
                 .and_then(|pid| self.world.scheduled_payloads.get(&pid))
-                .is_some_and(|p| matches!(p, ScheduledPayload::InsertAction { action } if action.can_insert_ultra_skill));
+                .is_some_and(|p| matches!(p, ScheduledPayload::InsertAction { action, .. } if action.can_insert_ultra_skill));
             if next_allows_ult {
                 if self.replay_plan.is_some() {
                     self.replay_on_drain_boundary();
@@ -2326,6 +2404,16 @@ impl TurnSimulator {
                             active_predicate,
                             pred_ctx,
                         } => {
+                            if self.world.is_avatar_revive(&actor_name, intent.priority_key.as_deref())
+                                && (!self.world.get_entity(&actor_name).is_some_and(|e| {
+                                    e.current_hp > 0.0 || e.is_infinite_hp || (intent.allow_limbo && e.in_revivable_limbo)
+                                }) || !target_ids.iter().any(|id| {
+                                    self.world.get_entity(id).is_some_and(|e| e.in_revivable_limbo)
+                                }))
+                            {
+                                self.world.finish_avatar_revives()?;
+                                continue;
+                            }
                             let actor_alive = actor_name == "__LEVEL__"
                                 || self.world.get_entity(&actor_name).is_none_or(|e| {
                                     e.current_hp > 0.0 || e.is_infinite_hp || e.in_deathrattle_limbo
@@ -2385,7 +2473,7 @@ impl TurnSimulator {
                                     c.param_entity_id = Some(actor_name.clone());
                                     c
                                 });
-                                if !eval_predicate(&self.world, Some(pred), &pctx).unwrap_or(false) {
+                                if !self.scheduled_active(&actor_name, &ability_name, pred, &pctx)? {
                                     let mut ab_ctx = pctx;
                                     ab_ctx.caster_id = actor_name.clone();
                                     ab_ctx.ability_name = ability_name.clone();
@@ -2490,14 +2578,7 @@ impl TurnSimulator {
                             } else {
                                 None
                             };
-                            let prev_sp_base = self.world.active_skill_sp_base;
-                            let prev_sp_ratio_granted = self.world.skill_sp_ratio_granted;
-                            let prev_sp_explicit = self.world.skill_sp_explicit_modify_granted;
-                            if let Some(sb) = sp_base_opt {
-                                self.world.active_skill_sp_base = Some(sb);
-                                self.world.skill_sp_ratio_granted = false;
-                                self.world.skill_sp_explicit_modify_granted = false;
-                            }
+                            let energy = self.begin_skill_energy(sp_base_opt);
                             let mut ctx =
                                 ExecutionContext::new(actor_name.clone(), ability_name.clone());
                             ctx.skill_target_ids = eff_target_ids.clone();
@@ -2513,124 +2594,20 @@ impl TurnSimulator {
                                 "CallBackBefore_OnListenInsertAbilityStart",
                                 &ins_pre_ctx,
                             )?;
-                            let ab_res = self.world.execute_ability(&ability_name, ctx, "OnStart");
-                            let mut sp_granted = false;
-                            if sp_base_opt.is_some() {
-                                sp_granted = self.world.skill_sp_ratio_granted;
-                                self.world.active_skill_sp_base = prev_sp_base;
-                                self.world.skill_sp_ratio_granted = prev_sp_ratio_granted;
-                                self.world.skill_sp_explicit_modify_granted = prev_sp_explicit;
-                            }
-                            ab_res?;
-                            if let Some(sb) = sp_base_opt {
-                                if sb > 0.0 && !sp_granted && actor_name != "__LEVEL__" {
-                                    let ep_tid = self
-                                        .world
-                                        .get_entity(&actor_name)
-                                        .and_then(|e| {
-                                            if e.is_memosprite {
-                                                e.master_name.clone()
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                        .unwrap_or_else(|| actor_name.clone());
-                                    let can_gain = self
-                                        .world
-                                        .get_entity(&ep_tid)
-                                        .is_some_and(|e| !e.uses_special_sp);
-                                    if can_gain {
-                                        let err = self.world.calculate_entity_stat(
-                                            &ep_tid,
-                                            StatType::Err,
-                                            false,
-                                            None,
-                                        );
-                                        let gain = sb * err;
-                                        let mut actual_gain = 0.0;
-                                        if let Some(e) = self.world.get_entity_mut(&ep_tid) {
-                                            let prev = e.energy;
-                                            e.energy = (e.energy + gain).clamp(0.0, e.max_energy);
-                                            actual_gain = e.energy - prev;
-                                        }
-                                        self.world.notify_clamped_property_change(
-                                            &ep_tid,
-                                            "CurrentSP",
-                                            gain,
-                                        )?;
-                                        if self
-                                            .world
-                                            .modifier_engine
-                                            .has_event_listeners("OnSPChange", Some(&ep_tid))
-                                        {
-                                            let mut sp_ctx = ExecutionContext::new(
-                                                actor_name.clone(),
-                                                String::new(),
-                                            );
-                                            sp_ctx.param_entity_id = Some(ep_tid.clone());
-                                            sp_ctx.change_value = actual_gain;
-                                            sp_ctx.change_value2 = gain;
-                                            sp_ctx.change_raw_delta = gain;
-                                            sp_ctx.change_clamped_add =
-                                                (gain - actual_gain).max(0.0);
-                                            self.world.dispatch_event(
-                                                "OnSPChange",
-                                                Some(&ep_tid),
-                                                &mut sp_ctx,
-                                            )?;
-                                        }
-                                    }
-                                }
-                            }
-                            self.sync_newly_summoned_enemies();
-                            self.sync_newly_summoned_servants();
-                            let mut fin_ctx = ExecutionContext::new(actor_name.clone(), ability_name.clone());
-                            fin_ctx.param_entity_id = Some(actor_name.clone());
-                            if !ability_name.is_empty() {
-                                fin_ctx.param_strings.push(ability_name.clone());
-                            }
-                            self.world.dispatch_event("OnInsertAbilityFinish", Some(&actor_name), &mut fin_ctx)?;
-                            self.world.dispatch_event("OnListenInsertAbilityFinish", None, &mut fin_ctx)?;
-                            self.world.dispatch_event("OnListenInsertActionFinish", None, &mut fin_ctx)?;
-                            let mut settle_ctx = ExecutionContext::new(actor_name.clone(), ability_name.clone());
-                            settle_ctx.param_entity_id = Some(actor_name.clone());
-                            settle_ctx.param_flags.push("CallBack_SettleSkillOrInsertAbility".to_string());
-                            self.world.dispatch_event("CheckParamFlagCallBack", None, &mut settle_ctx)?;
-                            self.complete_deathrattle_action(&actor_name, intent.priority_key.as_deref())?;
-                            if self.world.score_only {
-                                self.record_turn_score(&actor_name, &skill_type, None);
+                            let result = if self.strict.draining {
+                                self.world.execute_resumable_ability(&ability_name, ctx, "OnStart")
                             } else {
-                                let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
-                                    .iter()
-                                    .map(|r| r.breakdown.final_damage)
-                                    .sum();
-                                let mut logged_targets: Vec<String> = Vec::new();
-                                for r in &self.world.damage_log[dmg_before..] {
-                                    if !logged_targets.contains(&r.target_id) {
-                                        logged_targets.push(r.target_id.clone());
-                                    }
-                                }
-                                self.turn_log.push(TurnEventRecord {
-                                    turn_id: self.world.current_turn_id,
-                                    action_seq: self.action_seq,
-                                    wave: self.world.current_wave,
-                                    av: self.world.current_av,
-                                    cycle: self.current_cycle(),
-                                    actor_name,
-                                    action_kind: skill_type,
-                                    ability_name,
-                                    sp_after: self.world.sp.current_sp,
-                                    damage_dealt: dmg_dealt,
-                                    targets: logged_targets,
-                                    action_tags: if self.world.track_action_tags {
-                                        std::mem::take(&mut self.world.action_template_tags)
-                                    } else {
-                                        Vec::new()
-                                    },
-                                    dmg_log_start: dmg_before,
-                                    dmg_log_end: self.world.damage_log.len(),
-                                });
+                                self.world.execute_ability(&ability_name, ctx, "OnStart").map(|_| None)
+                            };
+                            let tail = InsertTail {
+                                actor_name, ability_name, skill_type, energy, dmg_before,
+                                priority_key: intent.priority_key,
+                            };
+                            if let Ok(Some(ability)) = result {
+                                self.suspend_insert(ability, tail);
+                                return Ok(executed);
                             }
+                            self.finish_insert_ability(tail, result.map(|_| ()))?;
                             executed += 1;
                         }
                         ScheduledPayload::ElationUnit { unit } => {
@@ -2687,66 +2664,16 @@ impl TurnSimulator {
                                     if self.world.track_action_tags {
                                         self.world.action_template_tags.clear();
                                     }
-                                    let prev_sp_base = self.world.active_skill_sp_base;
-                                    if unit.sp_base > 0.0 {
-                                        self.world.active_skill_sp_base = Some(unit.sp_base);
-                                        self.world.skill_sp_ratio_granted = false;
-                                        self.world.skill_sp_explicit_modify_granted = false;
-                                    }
-                                    let res = self.execute_skill_frame(
-                                        &unit.tid,
-                                        &unit.entry_ab,
-                                        &unit.sk_name,
-                                        eff_tgts,
-                                        "Elation",
-                                        &unit.attack_type,
-                                        false,
-                                    );
-                                    if unit.sp_base > 0.0 {
-                                        self.world.active_skill_sp_base = prev_sp_base;
-                                    }
-                                    res?;
-                                    if self.world.score_only {
-                                        self.record_turn_score(&unit.tid, "Elation", None);
-                                    } else {
-                                        let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
-                                            .iter()
-                                            .map(|r| r.breakdown.final_damage)
-                                            .sum();
-                                        let mut logged_targets: Vec<String> = Vec::new();
-                                        for r in &self.world.damage_log[dmg_before..] {
-                                            if !logged_targets.contains(&r.target_id) {
-                                                logged_targets.push(r.target_id.clone());
-                                            }
-                                        }
-                                        self.turn_log.push(TurnEventRecord {
-                                            turn_id: self.world.current_turn_id,
-                                            action_seq: self.action_seq,
-                                            wave: self.world.current_wave,
-                                            av: self.world.current_av,
-                                            cycle: self.current_cycle(),
-                                            actor_name: unit.tid,
-                                            action_kind: "Elation".to_string(),
-                                            ability_name: unit.entry_ab,
-                                            sp_after: self.world.sp.current_sp,
-                                            damage_dealt: dmg_dealt,
-                                            targets: logged_targets,
-                                            action_tags: if self.world.track_action_tags {
-                                                std::mem::take(&mut self.world.action_template_tags)
-                                            } else {
-                                                Vec::new()
-                                            },
-                                            dmg_log_start: dmg_before,
-                                            dmg_log_end: self.world.damage_log.len(),
-                                        });
+                                    self.run_elation_unit(unit, eff_tgts, dmg_before, None)?;
+                                    if self.strict.skill.is_some() {
+                                        return Ok(executed);
                                     }
                                     executed += 1;
+                                } else {
+                                    self.finish_elation_slot()?;
                                 }
-                            }
-                            self.world.elation_time_remaining =
-                                self.world.elation_time_remaining.saturating_sub(1);
-                            if self.world.elation_time_remaining == 0 {
-                                self.world.trigger_elation_wait_end()?;
+                            } else {
+                                self.finish_elation_slot()?;
                             }
                         }
                         ScheduledPayload::InsertElationUnit { item } => {
@@ -2846,82 +2773,10 @@ impl TurnSimulator {
                                 prev_dyns.push((*kh, prev));
                                 self.world.set_entity_dynamic_and_notify(&unit.tid, *kh, *dv)?;
                             }
-                            let prev_sp_base = self.world.active_skill_sp_base;
-                            if unit.sp_base > 0.0 {
-                                self.world.active_skill_sp_base = Some(unit.sp_base);
-                                self.world.skill_sp_ratio_granted = false;
-                                self.world.skill_sp_explicit_modify_granted = false;
-                            }
-                            let res = self.execute_skill_frame(
-                                &unit.tid,
-                                &unit.entry_ab,
-                                &unit.sk_name,
-                                eff_tgts,
-                                "Elation",
-                                &unit.attack_type,
-                                false,
-                            );
-                            if unit.sp_base > 0.0 {
-                                self.world.active_skill_sp_base = prev_sp_base;
-                            }
-                            self.world.elation_time_override_points = prev_ov;
-                            for (kh, prev_opt) in prev_dyns {
-                                if let Some(pv) = prev_opt {
-                                    self.world.entity_dynamics.insert_str(&unit.tid, kh, pv);
-                                } else {
-                                    self.world.entity_dynamics.remove_str(&unit.tid, kh);
-                                }
-                            }
-                            res?;
-
-                            let mut fin_ctx = ExecutionContext::new(unit.tid.clone(), unit.entry_ab.clone());
-                            fin_ctx.param_entity_id = Some(unit.tid.clone());
-                            fin_ctx.param_strings = item.param_strings;
-                            if !unit.entry_ab.is_empty() && !fin_ctx.param_strings.contains(&unit.entry_ab) {
-                                fin_ctx.param_strings.push(unit.entry_ab.clone());
-                            }
-                            self.world.dispatch_event("OnInsertAbilityFinish", Some(&unit.tid), &mut fin_ctx)?;
-                            self.world.dispatch_event("OnInsertActionFinish", Some(&unit.tid), &mut fin_ctx)?;
-                            self.world.dispatch_event("OnListenInsertAbilityFinish", None, &mut fin_ctx)?;
-                            self.world.dispatch_event("OnListenInsertActionFinish", None, &mut fin_ctx)?;
-                            let mut settle_ctx = ExecutionContext::new(unit.tid.clone(), unit.entry_ab.clone());
-                            settle_ctx.param_entity_id = Some(unit.tid.clone());
-                            settle_ctx.param_flags.push("CallBack_SettleSkillOrInsertAbility".to_string());
-                            self.world.dispatch_event("CheckParamFlagCallBack", None, &mut settle_ctx)?;
-
-                            if self.world.score_only {
-                                self.record_turn_score(&unit.tid, "Elation", None);
-                            } else {
-                                let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
-                                    .iter()
-                                    .map(|r| r.breakdown.final_damage)
-                                    .sum();
-                                let mut logged_targets: Vec<String> = Vec::new();
-                                for r in &self.world.damage_log[dmg_before..] {
-                                    if !logged_targets.contains(&r.target_id) {
-                                        logged_targets.push(r.target_id.clone());
-                                    }
-                                }
-                                self.turn_log.push(TurnEventRecord {
-                                    turn_id: self.world.current_turn_id,
-                                    action_seq: self.action_seq,
-                                    wave: self.world.current_wave,
-                                    av: self.world.current_av,
-                                    cycle: self.current_cycle(),
-                                    actor_name: unit.tid,
-                                    action_kind: "Elation".to_string(),
-                                    ability_name: unit.entry_ab,
-                                    sp_after: self.world.sp.current_sp,
-                                    damage_dealt: dmg_dealt,
-                                    targets: logged_targets,
-                                    action_tags: if self.world.track_action_tags {
-                                        std::mem::take(&mut self.world.action_template_tags)
-                                    } else {
-                                        Vec::new()
-                                    },
-                                    dmg_log_start: dmg_before,
-                                    dmg_log_end: self.world.damage_log.len(),
-                                });
+                            let insert = ElationInsert { prev_ov, prev_dyns, param_strings: item.param_strings };
+                            self.run_elation_unit(unit, eff_tgts, dmg_before, Some(insert))?;
+                            if self.strict.skill.is_some() {
+                                return Ok(executed);
                             }
                             executed += 1;
                         }
@@ -2954,7 +2809,7 @@ impl TurnSimulator {
                                 }
                             }
                         }
-                        ScheduledPayload::InsertAction { action } => {
+                        ScheduledPayload::InsertAction { action, source } => {
                             let run_abort = |world: &mut BattleWorld, on_abort: &Option<Value>, pred_ctx: &ExecutionContext, actor_id: &str| -> Result<(), String> {
                                 if let Some(Value::Array(arr)) = on_abort {
                                     let mut actx = pred_ctx.clone();
@@ -2977,9 +2832,7 @@ impl TurnSimulator {
                                 continue;
                             }
                             if let Some(ref pred) = action.active_predicate {
-                                if !eval_predicate(&self.world, Some(pred), &action.pred_ctx)
-                                    .unwrap_or(false)
-                                {
+                                if !self.scheduled_active(&action.actor_id, &action.name, pred, &action.pred_ctx)? {
                                     run_abort(&mut self.world, &action.on_insert_abort, &action.pred_ctx, &action.actor_id)?;
                                     continue;
                                 }
@@ -3017,7 +2870,13 @@ impl TurnSimulator {
                                 .world
                                 .get_entity(&action.actor_id)
                                 .is_some_and(|e| e.is_memosprite);
+                            let automatic = if self.strict.active {
+                                self.automatic_insert(&action)?
+                            } else {
+                                None
+                            };
                             if self.manual_pause_on_insert
+                                && automatic.is_none()
                                 && self.replay_plan.is_none()
                                 && !is_enemy
                                 && !is_memosprite_actor
@@ -3030,10 +2889,11 @@ impl TurnSimulator {
                                 self.world.dispatch_event("OnBeforeInsertActionPrepare", Some(&action.actor_id), &mut ev_ctx)?;
                                 self.world.dispatch_event("OnInsertActionStart", Some(&action.actor_id), &mut ev_ctx)?;
                                 self.world.dispatch_event("OnListenInsertActionStart", None, &mut ev_ctx)?;
+                                self.strict.insert_source = Some((source, 0));
                                 self.paused_insert_action = Some(action);
                                 return Ok(executed);
                             }
-                            executed += self.execute_insert_action_body(action, is_enemy, None)?;
+                            executed += self.execute_insert_action_body(action, is_enemy, automatic)?;
                         }
                     }
                     if self.replay_plan.is_some() {

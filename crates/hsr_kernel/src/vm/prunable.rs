@@ -1,11 +1,7 @@
 //! Official ConfigAbility non-mechanical / prunable task whitelist (M2-C).
 //!
-//! Synchronized 1-to-1 with Python's canonical `simulator/vm/loader.py`
-//! (`PRUNABLE_PRESENTATION_TYPES`) and `simulator/vm/node_classification.py`
-//! (`UNRESOLVED_OBFUSCATED_TASK_TYPES`).
-//!
-//! - `PRUNABLE_PRESENTATION_TYPES`: Pure VFX / camera / UI / audio / debug / meta-scoring
-//!   nodes with zero combat numerical side effects.
+//! - `PRUNABLE_PRESENTATION_TYPES`: Pure VFX / camera / UI / audio / debug nodes.
+//!   Challenge clocks, targets and scoring are mechanical, not presentation.
 //! - `UNRESOLVED_OBFUSCATED_TASK_TYPES`: Obfuscated `$type` nodes audited in Milestone 1C
 //!   whose semantics are non-mechanical or unresolved no-ops.
 //!
@@ -120,7 +116,6 @@ pub const PRUNABLE_PRESENTATION_TYPES: &[&str] = &[
     "RPG.GameCore.ClearTargetTimeSlow",
     "RPG.GameCore.CreateAttachPoint",
     "RPG.GameCore.CreateBattleEventQTEUI",
-    "RPG.GameCore.CreateBattleTarget",
     "RPG.GameCore.DebugLog",
     "RPG.GameCore.DecoupleParentTransform",
     "RPG.GameCore.DisableCharacterVO",
@@ -219,9 +214,7 @@ pub const PRUNABLE_PRESENTATION_TYPES: &[&str] = &[
     "RPG.GameCore.SetBattleAchievement",
     "RPG.GameCore.SetBattleBGMState",
     "RPG.GameCore.SetBattleItemProgressInfo",
-    "RPG.GameCore.SetBattleScoringItem",
     "RPG.GameCore.SetBattleTargetDialogOffset",
-    "RPG.GameCore.SetBattleTargetProgress",
     "RPG.GameCore.SetBattleUIPanelState",
     "RPG.GameCore.SetBattleUIPauseEnvironmentInfo",
     "RPG.GameCore.SetBossPluralityHP",
@@ -275,7 +268,6 @@ pub const PRUNABLE_PRESENTATION_TYPES: &[&str] = &[
     "RPG.GameCore.SetIronTombInfinityHPUI",
     "RPG.GameCore.SetIronTombProgress",
     "RPG.GameCore.SetLayerWeight",
-    "RPG.GameCore.SetLevelChallengeTurnLimit",
     "RPG.GameCore.SetLocalOffsetAsMoveTarget",
     "RPG.GameCore.SetModifierEffectVisible",
     "RPG.GameCore.SetModifierOverrideNameForStatus",

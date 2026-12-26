@@ -19,6 +19,8 @@ pub struct ExecutionContext {
     pub ability_name: String,
     pub modifier_owner_id: Option<String>,
     pub modifier_uid: Option<u64>,
+    /// Static listener and parent task depth; inherited by suspended tasks.
+    pub listener_site: Option<(crate::scheduler::InsertListener, usize)>,
     pub ability_target_ids: Vec<String>,
     pub skill_target_ids: Vec<String>,
     pub attack_target_ids: Vec<String>,
@@ -125,6 +127,7 @@ pub struct TargetEntityView {
     pub protected_weaknesses: Vec<String>,
     pub master_name: Option<String>,
     pub summoner_name: Option<String>,
+    pub in_revivable_limbo: bool,
     pub in_deathrattle_limbo: bool,
     pub in_servant_init: bool,
     pub vm_limbo_pending: bool,
@@ -152,6 +155,21 @@ impl TargetEntityView {
             || self.is_infinite_hp
             || self.in_deathrattle_limbo
             || self.in_servant_init
+    }
+
+    // 4.8 AliveStateMask: Bit_LimboRevivable (4) is neither deathrattle (8) nor a death (32).
+    pub(crate) fn matches_revivable_mask(&self, mask: &str) -> Option<bool> {
+        if self.in_revivable_limbo {
+            return Some(matches!(mask,
+                "Mask_AliveOrLimbo" | "Mask_AliveOrRevivable" | "Mask_LimboOnly" | "Mask_LimboOrDead"
+                | "Bit_LimboRevivable" | "Mask_NotDestroyed" | "Anyone" | "Revivable" | "Limbo"
+                | "Alive|Limbo" | "Alive,Limbo" | "Alive, Limbo"));
+        }
+        match mask {
+            "Bit_LimboRevivable" => Some(false),
+            "Mask_AliveOrRevivable" => Some(self.is_alive() && !self.in_deathrattle_limbo),
+            _ => None,
+        }
     }
 
     #[inline]
@@ -202,6 +220,9 @@ pub trait TargetWorld {
     }
     fn elation_time_units(&self) -> &[String] {
         &[]
+    }
+    fn shuffle_targets(&self, _ctx: &ExecutionContext, _pool: &mut Vec<String>) -> bool {
+        false
     }
     fn pick_enemy_retarget(&self, _caster_id: &str, _candidates: &[String]) -> Option<String> {
         None
@@ -341,6 +362,9 @@ impl<'a> TargetWorld for LimboOverrideWorld<'a> {
     fn elation_time_units(&self) -> &[String] {
         self.0.elation_time_units()
     }
+    fn shuffle_targets(&self, ctx: &ExecutionContext, pool: &mut Vec<String>) -> bool {
+        self.0.shuffle_targets(ctx, pool)
+    }
     fn pick_enemy_retarget(&self, caster_id: &str, candidates: &[String]) -> Option<String> {
         self.0.pick_enemy_retarget(caster_id, candidates)
     }
@@ -460,7 +484,7 @@ fn alive_avatars(world: &dyn TargetWorld, ctx: &ExecutionContext, include_unsele
             !e.is_enemy
                 && !e.is_memosprite
                 && !e.is_battle_event_entity()
-                && e.is_alive()
+                && (e.is_alive() || (world.include_limbo() && e.in_revivable_limbo))
                 && (include_unselectable || (!e.is_unselectable_for(vie) && !e.is_proxy))
         })
         .map(|e| e.name.clone())
@@ -479,7 +503,7 @@ fn alive_allies(
         .iter()
         .filter(|e| {
             !e.is_enemy
-                && e.is_alive()
+                && (e.is_alive() || (world.include_limbo() && e.in_revivable_limbo))
                 && (include_countdown || !e.is_battle_event_entity())
                 && (include_unselectable || (!e.is_unselectable_for(vie) && !e.is_proxy))
         })
@@ -723,6 +747,8 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
     };
     let base = parts[0];
     let has_limbo_suffix = parts[1..].contains(&"GetAliveOrLimbo");
+    let with_limbo = LimboOverrideWorld(world);
+    let light = if has_limbo_suffix { &with_limbo as &dyn TargetWorld } else { world };
     let vie = viewer_is_enemy(world, ctx);
 
     let mut cur: Vec<String> = match base {
@@ -964,8 +990,8 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
                 .collect()
         }
         "CurrentAimAtTarget" => ctx.ability_target_ids.first().cloned().into_iter().collect(),
-        "AllLightTeam" | "AllLightMember" => alive_allies(world, ctx, false, false),
-        "AllLightTeamIgnoreServant" => alive_avatars(world, ctx, false),
+        "AllLightTeam" | "AllLightMember" => alive_allies(light, ctx, false, false),
+        "AllLightTeamIgnoreServant" => alive_avatars(light, ctx, false),
         "AllDarkTeamDyingCharacter" => {
             let mut pairs: Vec<(usize, &TargetEntityView)> = world
                 .entities()
@@ -1014,7 +1040,7 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
             .collect(),
         "LightTeamEntity" => vec!["__LIGHT_TEAM__".to_string()],
         "BattleAllEntity" => {
-            let mut all = alive_allies(world, ctx, true, true);
+            let mut all = alive_allies(light, ctx, true, true);
             all.extend(alive_enemies_ext(world, ctx, true, true, false, has_limbo_suffix));
             dedup_preserve(all)
         }
@@ -1059,7 +1085,7 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
             if caster_is_enemy(world, ctx) {
                 alive_enemies(world, ctx, false, false, false)
             } else {
-                alive_allies(world, ctx, false, false)
+                alive_allies(light, ctx, false, false)
             }
         }
         "AllTeammate" | "AllTeammateOnlyAddSPOnceForServant" => {
@@ -1115,7 +1141,7 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
         "AllLightTeamWithAllLightTeamUnselectable"
         | "AllLightTeamWithAllUnselectableLightTeam"
         | "AllTeamMemberWithUnselectable"
-        | "TeamFormation" => alive_allies(world, ctx, true, false),
+        | "TeamFormation" => alive_allies(light, ctx, true, false),
         "AllDarkTeam" => alive_enemies_ext(world, ctx, false, false, false, has_limbo_suffix),
         "AllEnemy" | "TauntOrRandomEnemy" => {
             if caster_is_enemy(world, ctx) {
@@ -1352,6 +1378,7 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
                         e.current_hp > 0.0
                             || e.is_infinite_hp
                             || e.vm_limbo_pending
+                            || e.in_revivable_limbo
                             || e.in_deathrattle_limbo
                     })
                 });
@@ -1775,6 +1802,9 @@ pub fn resolve_target_type(
                                 return false;
                             }
                         }
+                        if let Some(matches) = e.matches_revivable_mask(alive_mask) {
+                            return matches && !e.is_unselectable_for(vie);
+                        }
                         if dying {
                             e.current_hp <= 0.0 && (e.in_deathrattle_limbo || e.vm_limbo_pending)
                         } else {
@@ -2012,15 +2042,15 @@ pub fn resolve_target_type(
                             }
                             "RPG.GameCore.TargetFilterAliveState" => {
                                 let mask = sm.get("Mask").and_then(Value::as_str).unwrap_or("Mask_AliveOnly");
-                                if mask.contains("Dead") || mask.contains("Died") {
-                                    cur.retain(|tid| world.get_entity(tid).is_some_and(|e| e.current_hp <= 0.0));
-                                } else {
-                                    cur.retain(|tid| {
-                                        world.get_entity(tid).is_some_and(|e| {
+                                cur.retain(|tid| world.get_entity(tid).is_some_and(|e| {
+                                    e.matches_revivable_mask(mask).unwrap_or_else(|| {
+                                        if mask.contains("Dead") || mask.contains("Died") {
+                                            e.current_hp <= 0.0
+                                        } else {
                                             !e.vm_limbo_pending && (e.current_hp > 0.0 || e.is_infinite_hp)
-                                        })
-                                    });
-                                }
+                                        }
+                                    })
+                                }));
                             }
                             "RPG.GameCore.TargetFetchActualOwner" => {
                                 cur = dedup_preserve(
@@ -2028,7 +2058,7 @@ pub fn resolve_target_type(
                                 );
                             }
                             "RPG.GameCore.TargetShuffle" => {
-                                if !ctx.suppress_damage_retarget_oracle {
+                                if !world.shuffle_targets(ctx, &mut cur) && !ctx.suppress_damage_retarget_oracle {
                                     let dark_cands: Vec<String> = cur
                                         .iter()
                                         .filter(|cid| {

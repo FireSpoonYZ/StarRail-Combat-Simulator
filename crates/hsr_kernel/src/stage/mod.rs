@@ -2,4 +2,5 @@
 
 pub mod director;
 pub mod enemy_ai;
+pub mod modes;
 pub mod runner;

@@ -203,6 +203,7 @@ pub const SUPPORTED_TASK_SHORTS: &[&str] = &[
     "SetEntityActionState",
     "SetEntityRelationGroup",
     "SetHP",
+    "SetLevelChallengeTurnLimit",
     "SetModifierDynamicValue",
     "SetModifierValue",
     "SetMonsterPhase",

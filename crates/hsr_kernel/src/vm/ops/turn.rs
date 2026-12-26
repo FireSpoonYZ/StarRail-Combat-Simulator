@@ -4,7 +4,7 @@ use crate::entity::{Entity, EntityId};
 use crate::expr::{dotnet_hash, eval_compiled_expr};
 use crate::priority_table::{ActionKind, ActionScheduleCategory, DamageType, FollowUpPhase};
 use crate::scheduler::{
-    ActionScheduler, ScheduledActionIntent, SchedulerEntityInfo, SchedulerWorld,
+    ActionScheduler, InsertListener, InsertSite, ScheduledActionIntent, SchedulerEntityInfo, SchedulerWorld,
 };
 use crate::sp::SkillPointManager;
 use crate::status::{StatType, StatusCategory, StatusManager, StatusTagMask};
@@ -12,8 +12,8 @@ use crate::vm::executor::{
     resolve_custom_str, AvatarChangeBlueprint, BattleEventBlueprint, BattleEventSkillMeta,
     BattleWorld, CommonSkillDef, DamageEventRecord, ElationSkillSpec, PendingAfterAttack,
     PendingElationEchoAdd, PendingElationStart, PendingElationUnit, PendingInsertAbility,
-    PendingInsertAction, PendingInsertElationUnit, ScheduledPayload, ServantBlueprint,
-    SkillPropertyOverride, SummonMonsterBlueprint,
+    PendingInsertAction, PendingInsertElationUnit, RunResult, ScheduledPayload, ServantBlueprint,
+    SkillPropertyOverride, SummonMonsterBlueprint, TemplateScope,
 };
 use crate::vm::ir::{
     parse_hash_from_value, parse_postfix_expr, CompiledAbilityBundle, DynamicFloatSpec,
@@ -94,13 +94,20 @@ impl BattleWorld {
         let mut resolved_calls: Vec<(String, String, Vec<String>, f64)> = Vec::new();
         for entry in entries {
             let ab_name = str_val(entry.get("AbilityName"));
-            if ab_name.is_empty() || ab_name.ends_with("_Camera") || ab_name.contains("_Camera_") {
+            if ab_name.is_empty() {
+                self.missing_reference("ConfigAbility", &ab_name, ctx)?;
+                continue;
+            }
+            if ab_name.ends_with("_Camera") || ab_name.contains("_Camera_") {
                 continue;
             }
             self.sync_views_fast();
             let targets = resolve_target_type(self, entry.get("TargetType"), ctx);
             if targets.is_empty() {
                 continue;
+            }
+            if self.strict_unknown_tasks && !self.bundle.abilities.contains_key(&ab_name) {
+                return self.missing_reference("ConfigAbility", &ab_name, ctx);
             }
             let inherent = if entry.get("AbilityInherentTargetType").is_some() {
                 resolve_target_type(self, entry.get("AbilityInherentTargetType"), ctx)
@@ -355,11 +362,12 @@ impl BattleWorld {
         sub
     }
 
-    pub(crate) fn exec_include_template(
+    pub(in crate::vm) fn exec_include_template(
         &mut self,
         map: &serde_json::Map<String, Value>,
         ctx: &mut ExecutionContext,
-    ) -> Result<(), String> {
+        can_suspend: bool,
+    ) -> RunResult {
         let owned_tpl;
         let tpl_name = match map.get("Name").or_else(|| map.get("TemplateName")) {
             Some(Value::String(s)) => s.as_str(),
@@ -368,9 +376,6 @@ impl BattleWorld {
                 owned_tpl.as_str()
             }
         };
-        if tpl_name.is_empty() {
-            return Ok(());
-        }
         let mod_name_opt = ctx
             .modifier_uid
             .and_then(|u| self.modifier_engine.get_modifier(u))
@@ -379,26 +384,12 @@ impl BattleWorld {
             .bundle
             .find_compiled_template(tpl_name, &ctx.ability_name, mod_name_opt)
         else {
-            return Ok(());
+            return self.missing_reference("TaskListTemplate", tpl_name, ctx).map_err(Into::into);
         };
         if self.track_action_tags && !self.action_template_tags.iter().any(|s| s == tpl_name) {
             self.action_template_tags.push(tpl_name.to_string());
         }
-        let saved_td = ctx.template_dynamics.clone();
-        let mut shadowed_ld: Vec<(i32, Option<f64>)> = Vec::new();
-        let saved_cs = if ctx.custom_strings.is_empty() {
-            None
-        } else {
-            Some(ctx.custom_strings.clone())
-        };
-        let saved_tps = ctx.template_param_sequences.clone();
-        let saved_p1 = ctx.param_entity_id.clone();
-        let saved_tpt = if ctx.template_param_targets.is_empty() {
-            None
-        } else {
-            Some(ctx.template_param_targets.clone())
-        };
-        let saved_tpts = ctx.template_param_target_spec.clone();
+        let mut scope = TemplateScope::save(ctx);
 
         let is_super_break = tpl_name.contains("SuperBreak");
         let dyn_map = map.get("DynamicValues").and_then(Value::as_object);
@@ -440,10 +431,7 @@ impl BattleWorld {
                 td.entry(-949434255).or_insert(-1.0);
             }
             for (h, v) in eval_dyns {
-                let prev = ctx.local_dynamics.insert(h, v);
-                if !shadowed_ld.iter().any(|(k, _)| *k == h) {
-                    shadowed_ld.push((h, prev));
-                }
+                scope.shadow(h, ctx.local_dynamics.insert(h, v));
                 td.insert(h, v);
             }
         }
@@ -472,42 +460,15 @@ impl BattleWorld {
             ctx.template_param_target_spec = Some(std::sync::Arc::new(pt.clone()));
         }
 
-        // Note: damage_data & heal_data mutations intentionally stay on `ctx`.
-        let r = if self.oracle.v2_modifier_oracle_enabled && tasks.len() >= 2 {
-            self.execute_tasks(&tasks, ctx)
-        } else {
-            self.execute_compiled_tasks(&ctasks, ctx)
-        };
-
-        ctx.template_dynamics = saved_td;
-        for (h, prev) in shadowed_ld.into_iter().rev() {
-            if let Some(pv) = prev {
-                ctx.local_dynamics.insert(h, pv);
-            } else {
-                ctx.local_dynamics.remove(&h);
-            }
-        }
-        if let Some(p) = saved_cs {
-            ctx.custom_strings = p;
-        } else if !ctx.custom_strings.is_empty() {
-            ctx.custom_strings.clear();
-        }
-        ctx.template_param_sequences = saved_tps;
-        ctx.param_entity_id = saved_p1;
-        if let Some(p) = saved_tpt {
-            ctx.template_param_targets = p;
-        } else if !ctx.template_param_targets.is_empty() {
-            ctx.template_param_targets.clear();
-        }
-        ctx.template_param_target_spec = saved_tpts;
-        r
+        self.run_template(&tasks, &ctasks, scope, ctx, can_suspend)
     }
 
-    pub(crate) fn exec_compiled_include_template(
+    pub(in crate::vm) fn exec_compiled_include_template(
         &mut self,
         tpl: &crate::vm::ir::CompiledIncludeTemplate,
         ctx: &mut ExecutionContext,
-    ) -> Result<(), String> {
+        can_suspend: bool,
+    ) -> RunResult {
         let mod_name_opt = ctx
             .modifier_uid
             .and_then(|u| self.modifier_engine.get_modifier(u))
@@ -516,23 +477,9 @@ impl BattleWorld {
             .bundle
             .find_compiled_template(&tpl.name, &ctx.ability_name, mod_name_opt)
         else {
-            return Ok(());
+            return self.missing_reference("TaskListTemplate", &tpl.name, ctx).map_err(Into::into);
         };
-        let saved_td = ctx.template_dynamics.clone();
-        let mut shadowed_ld: Vec<(i32, Option<f64>)> = Vec::new();
-        let saved_cs = if ctx.custom_strings.is_empty() {
-            None
-        } else {
-            Some(ctx.custom_strings.clone())
-        };
-        let saved_tps = ctx.template_param_sequences.clone();
-        let saved_p1 = ctx.param_entity_id.clone();
-        let saved_tpt = if ctx.template_param_targets.is_empty() {
-            None
-        } else {
-            Some(ctx.template_param_targets.clone())
-        };
-        let saved_tpts = ctx.template_param_target_spec.clone();
+        let mut scope = TemplateScope::save(ctx);
 
         // Evaluate all RHS expressions BEFORE mutating `ctx` so semantics match `build_template_sub_ctx`.
         let n_dyns = tpl.dyn_values.len();
@@ -550,10 +497,7 @@ impl BattleWorld {
                     td.entry(-949434255).or_insert(-1.0);
                 }
                 for &(h, v) in &stack_buf[..n_dyns] {
-                    let prev = ctx.local_dynamics.insert(h, v);
-                    if !shadowed_ld.iter().any(|(k, _)| *k == h) {
-                        shadowed_ld.push((h, prev));
-                    }
+                    scope.shadow(h, ctx.local_dynamics.insert(h, v));
                     td.insert(h, v);
                 }
             } else {
@@ -572,41 +516,13 @@ impl BattleWorld {
                     td.entry(-949434255).or_insert(-1.0);
                 }
                 for (h, v) in eval_dyns {
-                    ctx.local_dynamics.insert(h, v);
+                    scope.shadow(h, ctx.local_dynamics.insert(h, v));
                     td.insert(h, v);
                 }
             }
         }
 
-        // Note: damage_data & heal_data mutations intentionally stay on `ctx`.
-        let r = if self.oracle.v2_modifier_oracle_enabled && tasks.len() >= 2 {
-            self.execute_tasks(&tasks, ctx)
-        } else {
-            self.execute_compiled_tasks(&ctasks, ctx)
-        };
-
-        ctx.template_dynamics = saved_td;
-        for (h, prev) in shadowed_ld.into_iter().rev() {
-            if let Some(pv) = prev {
-                ctx.local_dynamics.insert(h, pv);
-            } else {
-                ctx.local_dynamics.remove(&h);
-            }
-        }
-        if let Some(p) = saved_cs {
-            ctx.custom_strings = p;
-        } else if !ctx.custom_strings.is_empty() {
-            ctx.custom_strings.clear();
-        }
-        ctx.template_param_sequences = saved_tps;
-        ctx.param_entity_id = saved_p1;
-        if let Some(p) = saved_tpt {
-            ctx.template_param_targets = p;
-        } else if !ctx.template_param_targets.is_empty() {
-            ctx.template_param_targets.clear();
-        }
-        ctx.template_param_target_spec = saved_tpts;
-        r
+        self.run_template(&tasks, &ctasks, scope, ctx, can_suspend)
     }
 
     pub(crate) fn resolve_targets_or_owner_fallback(
@@ -925,7 +841,10 @@ impl BattleWorld {
     pub(crate) fn enqueue_insert_ability(&mut self, ins: PendingInsertAbility) {
         let pid = self.next_payload_id;
         self.next_payload_id += 1;
-        let targets = if ins.target_ids.is_empty() {
+        let revive = self.is_avatar_revive(&ins.actor_id, Some(&ins.priority_key));
+        let targets = if ins.target_ids.is_empty() && revive {
+            vec![ins.actor_id.clone()]
+        } else if ins.target_ids.is_empty() {
             let is_en = self
                 .get_entity(&ins.actor_id)
                 .is_some_and(|e| e.is_enemy);
@@ -967,7 +886,7 @@ impl BattleWorld {
         };
         let is_enemy_caster = ins.actor_id != "__LEVEL__"
             && self.get_entity(&ins.actor_id).is_some_and(|e| e.is_enemy);
-        let has_dead_abort = is_enemy_caster && !ins.allow_limbo;
+        let has_dead_abort = (is_enemy_caster || revive) && !ins.allow_limbo;
         let sw = self.build_enqueue_scheduler_world();
         self.scheduler.enqueue(
             &sw,
@@ -999,8 +918,32 @@ impl BattleWorld {
         let category = act.category;
         let action_kind = act.action_kind;
         let abort_on_wave_clear = act.abort_on_wave_clear;
+        let ctx = &act.pred_ctx;
+        let entity = |id: &str| (id.to_owned(), self.get_entity(id).map(|e| e.spawn_seq));
+        let path_start = ctx.listener_site.map_or(0, |(_, depth)| depth);
+        let modifier = ctx.modifier_uid.and_then(|uid| self.modifier_engine.by_uid.get(&uid));
+        let global = modifier.is_some_and(|m| {
+            self.bundle.global_modifiers.contains_key(&m.name)
+                && !self.bundle.abilities.get(&ctx.ability_name)
+                    .is_some_and(|ab| ab.modifiers.contains_key(&m.name))
+        });
+        let site = InsertSite {
+            wave: self.current_wave,
+            turn: self.current_turn_id,
+            caster: entity(&ctx.caster_id),
+            recipient: entity(&actor_id),
+            ability: (!global).then(|| ctx.ability_name.clone()),
+            modifier: modifier.map(|m| m.name.clone()),
+            owner: ctx.modifier_owner_id.as_deref().map(entity),
+            callback: ctx.listener_site.map(|(listener, _)| listener),
+            path: self.task_path.get(path_start..).unwrap_or_default().to_vec(),
+            tags: act.custom_tags.clone(),
+            kind: action_kind,
+            category,
+        };
+        let source = self.scheduler.insert_source(site);
         self.scheduled_payloads
-            .insert(pid, ScheduledPayload::InsertAction { action: act });
+            .insert(pid, ScheduledPayload::InsertAction { action: act, source });
         let sw = self.build_enqueue_scheduler_world();
         self.scheduler.enqueue(
             &sw,
@@ -1135,8 +1078,19 @@ impl BattleWorld {
         if ability_name.is_empty() {
             return Ok(0);
         }
+        let cancelled: Vec<_> = self.scheduler.all_pending_intents()
+            .filter(|it| it.name == ability_name && actor_ids.is_none_or(|ids| ids.contains(&it.actor_id))
+                && self.is_avatar_revive(&it.actor_id, it.priority_key.as_deref()))
+            .map(|it| it.payload_id)
+            .collect();
         let removed = self.scheduler.abort_pending_actions(actor_ids, ability_name);
         if removed > 0 {
+            if !cancelled.is_empty() {
+                for id in cancelled {
+                    self.scheduled_payloads.remove(&id);
+                }
+                self.finish_avatar_revives()?;
+            }
             let deferred_names: Vec<String> = self
                 .entities
                 .iter()
@@ -1152,6 +1106,23 @@ impl BattleWorld {
         Ok(removed)
     }
 
+
+    pub(crate) fn stance_damage_value(
+        &self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &ExecutionContext,
+        attacker: &str,
+    ) -> f64 {
+        let value = self.eval_dynamic_value(map.get("StanceValue"), ctx, 0.0);
+        if value > 0.0 && !attacker.is_empty() && self.get_entity(attacker).is_some()
+            && map.get("IgnoreAttackerAddRatio").and_then(Value::as_bool) != Some(true)
+        {
+            let efficiency = self.calculate_entity_stat_ref(attacker, StatType::BreakEfficiency, false, None);
+            value * (1.0 + efficiency).max(0.0)
+        } else {
+            value
+        }
+    }
 
     pub(crate) fn execute_batch3_task(
         &mut self,
@@ -2191,18 +2162,7 @@ impl BattleWorld {
                     Some(Value::String(s)) => normalize_element(s).to_string(),
                     _ => String::new(),
                 };
-                let mut sval = map
-                    .get("StanceValue")
-                    .map(|v| self.eval_dynamic_num(v, ctx, 0.0))
-                    .unwrap_or(0.0);
-                let ignore_add = map
-                    .get("IgnoreAttackerAddRatio")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if sval > 0.0 && !atk_id.is_empty() && self.get_entity(&atk_id).is_some() && !ignore_add {
-                    let brk_eff = self.calculate_entity_stat(&atk_id, StatType::BreakEfficiency, false, None);
-                    sval *= (1.0 + brk_eff).max(0.0);
-                }
+                let sval = self.stance_damage_value(map, ctx, &atk_id);
                 if sval > 0.0 {
                     let has_explicit_elem = !explicit_elem.is_empty();
                     let default_el = if has_explicit_elem {
@@ -2283,6 +2243,10 @@ impl BattleWorld {
     ) -> Result<(), String> {
         match ttype {
             "RPG.GameCore.SetDynamicValueByRandom" => {
+                if self.free_run_rng_seed.is_some() {
+                    return Err(self.random_gap(ctx, crate::vm::random::RandomKind::SetDynamicValueByRandom,
+                        "unknown random range distribution and endpoint convention"));
+                }
                 self.sync_views_fast();
                 if let Some(kh) = map.get("DynamicKey").and_then(parse_hash_from_value) {
                     let lo = self.eval_dynamic_value(map.get("Min"), ctx, 0.0);
@@ -2492,11 +2456,11 @@ impl BattleWorld {
                         else {
                             continue;
                         };
-                        let cb_tasks: Vec<std::sync::Arc<[Value]>> = self
+                        let cb_tasks: Vec<_> = self
                             .bundle
                             .lookup_modifier(&m_name, &m_ab)
                             .and_then(|d| d.callbacks_by_event.get("OnCustomEvent"))
-                            .map(|cbs| cbs.iter().map(|c| c.tasks.clone()).collect())
+                            .map(|cbs| cbs.iter().map(|c| (c.cb_idx, c.tasks.clone())).collect())
                             .unwrap_or_default();
                         if cb_tasks.is_empty() {
                             continue;
@@ -2509,12 +2473,13 @@ impl BattleWorld {
                         } else {
                             None
                         };
-                        for tasks in cb_tasks {
+                        for (cb_idx, tasks) in cb_tasks {
                             let mut sub_ctx = ExecutionContext::new(&m_caster, &m_ab);
                             sub_ctx.modifier_owner_id = Some(tid.clone());
                             sub_ctx.modifier_uid = Some(uid);
                             sub_ctx.param_entity_id = Some(tid.clone());
                             sub_ctx.custom_event_type = (enum_idx, ev_val);
+                            sub_ctx.listener_site = Some((InsertListener::Callback(cb_idx), self.task_path.len()));
                             self.execute_tasks(&tasks, &mut sub_ctx)?;
                         }
                         if let Some((kh, old)) = prev_dyn {
@@ -2927,7 +2892,13 @@ impl BattleWorld {
             }
 
             "RPG.GameCore.RandomSelectInTargetList" => {
-                // No-op in deterministic parity mode (matches Python _op_noop).
+                // Bounce_SelectTarget may already have resolved the only possible destination.
+                if self.free_run_rng_seed.is_some() && !(ctx.ability_target_ids.len() == 1
+                    && ctx.param_entity_id.as_ref() == ctx.ability_target_ids.first())
+                {
+                    return Err(self.random_gap(ctx, crate::vm::random::RandomKind::RandomSelectInTargetList,
+                        "unknown target-list selection semantics"));
+                }
             }
 
             "RPG.GameCore.ModifySkillPropertyByName" => {
@@ -3695,7 +3666,8 @@ impl BattleWorld {
             .and_then(Value::as_str)
             .unwrap_or("");
         let allow_limbo = owner_alive_state.contains("Limbo")
-            || owner_alive_state == "Anyone";
+            || owner_alive_state == "Anyone"
+            || (owner_alive_state == "Mask_AliveOrRevivable" && self.is_avatar_revive(&ctx.caster_id, Some(&prio)));
         let can_run_unselectable = map
             .get("CanRunOnUnselectableTarget")
             .and_then(Value::as_bool)
@@ -3714,6 +3686,21 @@ impl BattleWorld {
                 ));
             }
             for actor_id in actors {
+                if self.is_avatar_revive(&actor_id, Some(&prio)) {
+                    let owner_valid = self.get_entity(&actor_id).is_some_and(|e| {
+                        e.current_hp > 0.0 || e.is_infinite_hp || (allow_limbo && e.in_revivable_limbo)
+                    });
+                    let target_mask = map.get("TargetAliveState").and_then(Value::as_str).unwrap_or("");
+                    let valid_target = !map.contains_key("AbilityTarget") || targets.iter().any(|id| {
+                        TargetWorld::get_entity(self, id).is_some_and(|e| {
+                            e.in_revivable_limbo && e.matches_revivable_mask(target_mask) == Some(true)
+                                && (can_run_unselectable || !e.is_unselectable_for(Some(false)))
+                        })
+                    });
+                    if !owner_valid || !valid_target {
+                        continue;
+                    }
+                }
                 let is_level_caster = actor_id == "__LEVEL__";
                 if !is_level_caster
                     && self

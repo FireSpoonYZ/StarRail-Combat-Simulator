@@ -9,6 +9,12 @@ use crate::vm::target_alias::ExecutionContext;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 #[derive(Debug, Clone)]
+pub(super) struct WaveTail {
+    enter_battle: bool,
+    infinite: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct WaveSpec {
     pub wave_index: i32,
     pub enemies: Vec<(Entity, ActorSkillSet)>,
@@ -330,6 +336,7 @@ impl TurnSimulator {
         ent.base_atk = bp.base_atk;
         ent.base_def = bp.base_def;
         ent.base_effect_res = bp.effect_res;
+        ent.base_effect_hit_rate = bp.effect_hit_rate;
         ent.level = bp.level;
         ent.max_toughness = bp.max_toughness;
         ent.current_toughness = bp.max_toughness;
@@ -341,6 +348,7 @@ impl TurnSimulator {
         ent.is_stage_controller = is_controller;
         ent.weaknesses = bp.weaknesses.clone();
         ent.damage_res = bp.damage_res.clone();
+        ent.debuff_resist = bp.debuff_resist.clone();
         ent.monster_id = bp.monster_id;
         ent.monster_template_id = bp.monster_template_id;
         ent.summon_ids = bp.summon_ids.clone();
@@ -501,6 +509,10 @@ impl TurnSimulator {
     }
 
     pub(crate) fn transition_to_next_wave(&mut self) -> Result<(), String> {
+        self.begin_next_wave(false)
+    }
+
+    pub(crate) fn begin_next_wave(&mut self, resumable: bool) -> Result<(), String> {
         let next_wave = self.pending_waves.remove(0);
         self.world.pending_wave_count = self.pending_waves.len();
         self.world.current_wave = (self.world.current_wave + 1).max(next_wave.wave_index);
@@ -667,10 +679,24 @@ impl TurnSimulator {
         )?;
 
         // 8. Dispatch OnWaveMonster & OnEnterBattle, then drain scheduler
+        let tail = WaveTail {
+            enter_battle: !spawned_entries.is_empty(),
+            infinite: next_wave.is_infinite_wave,
+        };
         let mut wm_ctx = ExecutionContext::new("__LEVEL__", "");
-        self.world
-            .dispatch_event("OnWaveMonster", None, &mut wm_ctx)?;
-        if !spawned_entries.is_empty() {
+        if resumable {
+            if let Some(ability) = self.world.dispatch_resumable_wave_monster(&mut wm_ctx)? {
+                self.suspend_wave_monster(ability, tail);
+                return Ok(());
+            }
+        } else {
+            self.world.dispatch_event("OnWaveMonster", None, &mut wm_ctx)?;
+        }
+        self.finish_wave_monster(tail)
+    }
+
+    pub(super) fn finish_wave_monster(&mut self, tail: WaveTail) -> Result<(), String> {
+        if tail.enter_battle {
             let mut eb_ctx = ExecutionContext::new("__LEVEL__", "");
             self.world
                 .dispatch_event("OnEnterBattle", None, &mut eb_ctx)?;
@@ -679,7 +705,7 @@ impl TurnSimulator {
         self.sync_newly_summoned_enemies();
 
         // 9. Non-infinite wave: dispatch OnListenTurnBegin on __LEVEL__
-        if !next_wave.is_infinite_wave {
+        if !tail.infinite {
             let mut tb_ctx = ExecutionContext::new("__LEVEL__", "");
             tb_ctx.param_entity_id = Some("__LEVEL__".to_string());
             self.world

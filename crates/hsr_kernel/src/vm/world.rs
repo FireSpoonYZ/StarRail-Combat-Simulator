@@ -234,6 +234,7 @@ pub(crate) enum ScheduledPayload {
     },
     InsertAction {
         action: PendingInsertAction,
+        source: Box<crate::scheduler::InsertSource>,
     },
 }
 
@@ -267,7 +268,9 @@ pub struct SummonMonsterBlueprint {
     pub is_boss: bool,
     pub weaknesses: Vec<String>,
     pub damage_res: FxHashMap<String, f64>,
+    pub debuff_resist: FxHashMap<String, f64>,
     pub effect_res: f64,
+    pub effect_hit_rate: f64,
     pub ability_list: Vec<String>,
     pub passive_start_abilities: Vec<String>,
     pub initial_dynamics: FxHashMap<i32, f64>,
@@ -287,6 +290,8 @@ pub struct BattleEventSkillMeta {
     pub entry_ability: String,
     pub skill_type: String,
     pub attack_type: String,
+    pub use_type: String,
+    pub target_info: Option<Value>,
     pub always_auto_lock: bool,
 }
 
@@ -303,6 +308,7 @@ pub struct BattleEventBlueprint {
     pub max_sp: f64,
     pub element: String,
     pub have_action_delay: bool,
+    pub is_player_controlled: bool,
     pub ability_list: Vec<String>,
     pub passive_start_abilities: Vec<String>,
     pub initial_dynamics: FxHashMap<i32, f64>,
@@ -363,11 +369,14 @@ pub struct CommonSkillDef {
     pub usable_conditions: Vec<Value>,
 }
 
+// Detach the hash index and then only the rows for the key being written.
+type DynamicBuckets<Row> = Shared<FxHashMap<i32, Shared<Vec<Row>>>>;
+
 /// Hash-first dynamic value store: zero String allocation on `get_str` / `get_hash_entries`,
 /// while preserving `insert((String, i32), f64)` / `get(&(String, i32))` compatibility.
 #[derive(Debug, Clone, Default)]
 pub struct EntityDynMap {
-    by_hash: FxHashMap<i32, Vec<(String, f64)>>,
+    by_hash: DynamicBuckets<(String, f64)>,
 }
 
 impl EntityDynMap {
@@ -421,7 +430,7 @@ impl EntityDynMap {
 
     #[inline]
     pub fn get_hash_entries(&self, key_hash: i32) -> Option<&[(String, f64)]> {
-        self.by_hash.get(&key_hash).map(Vec::as_slice)
+        self.by_hash.get(&key_hash).map(|entries| entries.as_slice())
     }
 
     #[inline]
@@ -447,11 +456,73 @@ impl EntityDynMap {
     }
 }
 
+#[test]
+fn fork_drains_only_its_own_scheduled_payloads() {
+    let mut root = BattleWorld::new();
+    root.scheduled_payloads.insert(
+        1,
+        ScheduledPayload::Ultimate {
+            actor_name: "A".into(),
+            target_ids: Some(vec!["B".into()]),
+        },
+    );
+    let mut fork = root.clone();
+    assert!(std::sync::Arc::ptr_eq(
+        &root.scheduled_payloads.0,
+        &fork.scheduled_payloads.0
+    ));
+    assert!(fork.scheduled_payloads.remove(&1).is_some());
+    assert!(fork.scheduled_payloads.is_empty());
+    assert!(root.scheduled_payloads.contains_key(&1));
+}
+
+#[test]
+fn fork_detaches_dynamic_rows_only_for_the_written_hash() {
+    let mut root = BattleWorld::new();
+    root.entity_dynamics.insert_str("A", 7, 1.0);
+    root.entity_dynamics.insert_str("B", 7, 2.0);
+    root.entity_dynamics.insert_str("A", 8, 3.0);
+    root.set_equip_dynamic("A".into(), "X".into(), 7, 4.0);
+    root.set_equip_dynamic("A".into(), "Y".into(), 7, 5.0);
+    root.set_equip_dynamic("A".into(), "X".into(), 8, 6.0);
+    let mut fork = root.clone();
+    assert!(std::sync::Arc::ptr_eq(
+        &root.equip_dynamics.0,
+        &fork.equip_dynamics.0
+    ));
+    let rows = |world: &BattleWorld, key| {
+        world.entity_dynamics.get_hash_entries(key).unwrap().as_ptr()
+    };
+    assert_eq!(rows(&root, 7), rows(&fork, 7));
+    assert_eq!(fork.entity_dynamics.remove_str("A", 7), Some(1.0));
+    assert_eq!(fork.entity_dynamics.insert(("B".into(), 7), 9.0), Some(2.0));
+    assert_eq!(root.entity_dynamics.get_str("A", 7), Some(1.0));
+    assert_eq!(root.entity_dynamics.get_str("B", 7), Some(2.0));
+    assert_eq!(fork.entity_dynamics.get_str("A", 7), None);
+    assert_eq!(fork.entity_dynamics.get_str("B", 7), Some(9.0));
+    assert_eq!(rows(&root, 8), rows(&fork, 8));
+    fork.set_equip_dynamic("A".into(), "Y".into(), 7, 10.0);
+    assert_eq!(root.get_equip_dynamic("A", "Y", 7), Some(5.0));
+    assert_eq!(fork.get_equip_dynamic("A", "Y", 7), Some(10.0));
+    assert_eq!(fork.get_equip_dynamic("A", "X", 7), Some(4.0));
+    assert!(std::sync::Arc::ptr_eq(
+        &root.equip_dynamics[&8].0,
+        &fork.equip_dynamics[&8].0
+    ));
+}
+
 impl std::ops::Index<&(String, i32)> for EntityDynMap {
     type Output = f64;
     fn index(&self, key: &(String, i32)) -> &Self::Output {
         self.get(key).expect("no entry found for key in EntityDynMap")
     }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct EquipmentModifierParams {
+    pub caster: String,
+    pub ability: String,
+    pub values: FxHashMap<i32, f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -476,13 +547,15 @@ pub struct BattleWorld {
     pub bundle: std::sync::Arc<CompiledAbilityBundle>,
 
     pub entity_dynamics: EntityDynMap,
-    pub equip_dynamics: FxHashMap<i32, Vec<(String, String, f64)>>,
+    pub equip_dynamics: DynamicBuckets<(String, String, f64)>,
+    pub(crate) equipment_modifier_params: Shared<FxHashMap<String, Vec<EquipmentModifierParams>>>,
     pub control_skill_mapping: FxHashMap<(String, String), String>,
     pub turn_control_skill_snapshot: FxHashMap<String, String>,
-    pub pending_use_skill_one_more: FxHashMap<String, Vec<(String, Option<usize>)>>,
+    /// Control slot, child skill index and RefreshActionType belong to the same queued use.
+    pub pending_use_skill_one_more: FxHashMap<String, Vec<(String, Option<usize>, bool)>>,
     pub named_targets_map: FxHashMap<String, Vec<String>>,
     pub dynamic_entity_params: FxHashMap<(String, String), Vec<String>>,
-    pub rank_activated: FxHashSet<(String, i32)>,
+    pub rank_activated: Shared<FxHashSet<(String, i32)>>,
     pub disabled_traces: FxHashMap<String, FxHashSet<String>>,
     pub non_negative_dynamics: FxHashSet<(String, i32)>,
 
@@ -496,6 +569,7 @@ pub struct BattleWorld {
     pub(crate) watch_depth: u32,
     pub(crate) task_depth: u32,
     pub(crate) task_trace: Vec<String>,
+    pub(crate) task_path: Vec<usize>,
     pub(crate) active_listener_events: FxHashSet<(u64, u8)>,
 
     pub current_wave: i32,
@@ -514,7 +588,7 @@ pub struct BattleWorld {
     pub enemy_skill_sp_hit_bases: Shared<FxHashMap<String, Vec<(String, f64)>>>,
     pub skill_usage_turn: FxHashMap<(String, String), i64>,
     pub global_skill_usage_turn: FxHashMap<(i32, String), i64>,
-    pub skill_meta_for_cooldown: FxHashMap<(String, String), (i32, i32)>,
+    pub skill_meta_for_cooldown: Shared<FxHashMap<(String, String), (i32, i32)>>,
     pub stage_type: String,
     pub stage_id: i32,
     pub hard_level_ratios: Shared<FxHashMap<String, f64>>,
@@ -529,11 +603,11 @@ pub struct BattleWorld {
     pub elation_time_override_points: f64,
     pub elation_time_custom_tag: String,
     pub elation_time_units: Vec<String>,
-    pub entity_elation_skills: FxHashMap<String, Vec<ElationSkillSpec>>,
-    pub entity_skill_lists: FxHashMap<String, Vec<(String, String)>>,
-    pub entity_skills_by_key: FxHashMap<String, FxHashMap<String, (String, String)>>,
+    pub entity_elation_skills: Shared<FxHashMap<String, Vec<ElationSkillSpec>>>,
+    pub entity_skill_lists: Shared<FxHashMap<String, Vec<(String, String)>>>,
+    pub entity_skills_by_key: Shared<FxHashMap<String, FxHashMap<String, (String, String)>>>,
     pub entity_hold_turn_skills: FxHashMap<String, FxHashSet<String>>,
-    pub ability_stance_damage_types: FxHashMap<String, Option<String>>,
+    pub ability_stance_damage_types: Shared<FxHashMap<String, Option<String>>>,
     pub appended_global_avatar_ids: FxHashSet<u32>,
     pub appended_global_avatar_props: FxHashMap<u32, FxHashMap<String, f64>>,
     pub(crate) elation_time_be_id: String,
@@ -570,10 +644,16 @@ pub struct BattleWorld {
     pub invasion_monster_rules: Shared<FxHashMap<i32, Vec<bool>>>,
     pub invasion_spawn_counts: std::cell::RefCell<FxHashMap<i32, usize>>,
     pub invasion_target_cache: std::cell::RefCell<FxHashMap<String, bool>>,
+    pub native_challenge: bool,
+    pub challenge_turn_limit: Option<u32>,
+    pub challenge_avatar_deaths: Vec<String>,
+    pub challenge_turn_waves: Vec<i32>,
     pub challenge_turns_elapsed: u32,
+    /// Battle event ID and turn ID of each completed Peak target callback.
+    pub(crate) peak_turn_ends: Vec<(u32, i64)>,
     pub active_battle_event_ids: FxHashSet<i32>,
     pub(crate) next_payload_id: u64,
-    pub(crate) scheduled_payloads: FxHashMap<u64, ScheduledPayload>,
+    pub(crate) scheduled_payloads: Shared<FxHashMap<u64, ScheduledPayload>>,
     pub in_insert_action: bool,
     pub in_charm_action: bool,
     pub charm_target_override: Option<String>,
@@ -622,7 +702,7 @@ pub struct BattleWorld {
     pub removed_from_formation: FxHashSet<String>,
 
     pub battle_event_blueprints: Shared<FxHashMap<i32, BattleEventBlueprint>>,
-    pub battle_event_skills: FxHashMap<String, FxHashMap<String, BattleEventSkillMeta>>,
+    pub battle_event_skills: Shared<FxHashMap<String, FxHashMap<String, BattleEventSkillMeta>>>,
     pub battle_event_default_skill: FxHashMap<String, String>,
     pub servant_blueprints: Shared<FxHashMap<i32, ServantBlueprint>>,
     pub avatar_change_blueprints: Shared<FxHashMap<i32, AvatarChangeBlueprint>>,
@@ -677,13 +757,13 @@ pub struct BattleWorld {
     pub strict_unknown_tasks: bool,
     pub has_cycle_aha_extra_turn: bool,
     pub unhandled_task_counts: std::collections::BTreeMap<String, usize>,
+    pub(crate) first_task_error: Option<String>,
     pub continuous_skill_caps: FxHashMap<String, ContinuousSkillCap>,
     pub continuous_skill_uses: usize,
     pub continuous_skill_count_baseline: Option<i32>,
-    /// Optional seed for weighted random sampling in `RPG.GameCore.RandomConfig` during
-    /// free-run simulation (`None` keeps deterministic argmax for strict replay parity).
+    /// `None` retains the legacy unseeded execution path.
     pub free_run_rng_seed: Option<u64>,
-    pub free_run_rng_state: u64,
+    pub(crate) random: std::cell::RefCell<crate::vm::random::RandomState>,
     pub track_action_tags: bool,
     pub action_template_tags: Vec<String>,
 }
@@ -755,13 +835,14 @@ impl BattleWorld {
             scheduler: ActionScheduler::new(),
             bundle: std::sync::Arc::new(CompiledAbilityBundle::new()),
             entity_dynamics: EntityDynMap::default(),
-            equip_dynamics: FxHashMap::default(),
+            equip_dynamics: Shared::default(),
+            equipment_modifier_params: Shared::default(),
             control_skill_mapping: FxHashMap::default(),
             turn_control_skill_snapshot: FxHashMap::default(),
             pending_use_skill_one_more: FxHashMap::default(),
             named_targets_map: FxHashMap::default(),
             dynamic_entity_params: FxHashMap::default(),
-            rank_activated: FxHashSet::default(),
+            rank_activated: Shared::default(),
             disabled_traces: FxHashMap::default(),
             non_negative_dynamics: FxHashSet::default(),
             ready_queue: Vec::new(),
@@ -774,6 +855,7 @@ impl BattleWorld {
             watch_depth: 0,
             task_depth: 0,
             task_trace: Vec::new(),
+            task_path: Vec::new(),
             active_listener_events: FxHashSet::default(),
             current_wave: 1,
             pending_wave_count: 0,
@@ -791,7 +873,7 @@ impl BattleWorld {
             enemy_skill_sp_hit_bases: Shared::default(),
             skill_usage_turn: FxHashMap::default(),
             global_skill_usage_turn: FxHashMap::default(),
-            skill_meta_for_cooldown: FxHashMap::default(),
+            skill_meta_for_cooldown: Shared::default(),
             stage_type: String::new(),
             stage_id: 0,
             hard_level_ratios: Shared::default(),
@@ -806,11 +888,11 @@ impl BattleWorld {
             elation_time_override_points: 0.0,
             elation_time_custom_tag: String::new(),
             elation_time_units: Vec::new(),
-            entity_elation_skills: FxHashMap::default(),
-            entity_skill_lists: FxHashMap::default(),
-            entity_skills_by_key: FxHashMap::default(),
+            entity_elation_skills: Shared::default(),
+            entity_skill_lists: Shared::default(),
+            entity_skills_by_key: Shared::default(),
             entity_hold_turn_skills: FxHashMap::default(),
-            ability_stance_damage_types: FxHashMap::default(),
+            ability_stance_damage_types: Shared::default(),
             appended_global_avatar_ids: FxHashSet::default(),
             appended_global_avatar_props: FxHashMap::default(),
             elation_time_be_id: String::new(),
@@ -837,10 +919,15 @@ impl BattleWorld {
             invasion_monster_rules: Shared::default(),
             invasion_spawn_counts: std::cell::RefCell::new(FxHashMap::default()),
             invasion_target_cache: std::cell::RefCell::new(FxHashMap::default()),
+            native_challenge: false,
+            challenge_turn_limit: None,
+            challenge_avatar_deaths: Vec::new(),
+            challenge_turn_waves: Vec::new(),
             challenge_turns_elapsed: 0,
+            peak_turn_ends: Vec::new(),
             active_battle_event_ids: FxHashSet::default(),
             next_payload_id: 1,
-            scheduled_payloads: FxHashMap::default(),
+            scheduled_payloads: Shared::default(),
             in_insert_action: false,
             in_charm_action: false,
             charm_target_override: None,
@@ -885,7 +972,7 @@ impl BattleWorld {
             diag: crate::diag::BattleDiagState::default(),
             removed_from_formation: FxHashSet::default(),
             battle_event_blueprints: Shared::default(),
-            battle_event_skills: FxHashMap::default(),
+            battle_event_skills: Shared::default(),
             battle_event_default_skill: FxHashMap::default(),
             servant_blueprints: Shared::default(),
             avatar_change_blueprints: Shared::default(),
@@ -930,29 +1017,15 @@ impl BattleWorld {
             strict_unknown_tasks: true,
             has_cycle_aha_extra_turn: false,
             unhandled_task_counts: std::collections::BTreeMap::new(),
+            first_task_error: None,
             continuous_skill_caps: FxHashMap::default(),
             continuous_skill_uses: 0,
             continuous_skill_count_baseline: None,
             free_run_rng_seed: None,
-            free_run_rng_state: 0,
+            random: Default::default(),
             track_action_tags: false,
             action_template_tags: Vec::new(),
         }
-    }
-
-    pub fn set_free_run_rng_seed(&mut self, seed: Option<u64>) {
-        self.free_run_rng_seed = seed;
-        self.free_run_rng_state = seed.unwrap_or(0).wrapping_add(0x9E37_79B9_7F4A_7C15);
-    }
-
-    #[inline]
-    pub fn next_rng_f64(&mut self) -> f64 {
-        let mut z = self.free_run_rng_state;
-        self.free_run_rng_state = self.free_run_rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z = z ^ (z >> 31);
-        ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
     }
 
     pub fn skill_count_layers(&self, entity_name: &str) -> i32 {
@@ -1128,14 +1201,8 @@ impl BattleWorld {
         actual_delta: i32,
         unclamped_delta: i32,
     ) -> Result<(), String> {
-        if actual_delta != 0 || unclamped_delta != 0 {
-            let mut bp_ctx = ExecutionContext::new(actor_id.to_string(), String::new());
-            bp_ctx.param_entity_id = Some(actor_id.to_string());
-            bp_ctx.change_value = actual_delta as f64;
-            bp_ctx.change_raw_delta = unclamped_delta as f64;
-            self.dispatch_event("OnListenBpChange", None, &mut bp_ctx)?;
-        }
-        Ok(())
+        self.run_bp_change(actor_id, actual_delta, unclamped_delta, false)
+            .map_err(crate::vm::executor::Stop::error)
     }
 
     #[inline]
@@ -1538,6 +1605,7 @@ impl BattleWorld {
                     self.view_dist_snaps[idx] = e.distance_remaining;
                     v.remaining_av = e.remaining_av(v.speed);
                 }
+                v.in_revivable_limbo = e.in_revivable_limbo;
                 if v.in_deathrattle_limbo != e.in_deathrattle_limbo {
                     v.in_deathrattle_limbo = e.in_deathrattle_limbo;
                 }
@@ -1713,6 +1781,7 @@ impl BattleWorld {
                 v.max_energy = e.max_energy;
                 v.remaining_av = rem_av;
                 v.speed = cur_spd;
+                v.in_revivable_limbo = e.in_revivable_limbo;
                 v.in_deathrattle_limbo = e.in_deathrattle_limbo;
                 v.in_servant_init = e.in_servant_init;
                 v.vm_limbo_pending = e.vm_limbo_pending;
@@ -1817,6 +1886,7 @@ impl BattleWorld {
                     protected_weaknesses: e.protected_weaknesses.iter().cloned().collect(),
                     master_name: e.master_name.clone(),
                     summoner_name: e.master_name.clone(),
+                    in_revivable_limbo: e.in_revivable_limbo,
                     in_deathrattle_limbo: e.in_deathrattle_limbo,
                     in_servant_init: e.in_servant_init,
                     vm_limbo_pending: e.vm_limbo_pending,

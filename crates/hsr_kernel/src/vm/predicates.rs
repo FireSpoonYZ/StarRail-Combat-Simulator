@@ -693,6 +693,12 @@ pub trait PredicateWorld: TargetWorld {
     fn has_more_waves(&self) -> bool {
         false
     }
+    fn challenge_turns_left(&self) -> Result<u32, String> {
+        Err("ByCompareChallengeLeft without a challenge turn limit".into())
+    }
+    fn battle_has_certain_result(&self) -> bool {
+        false
+    }
     fn check_skill_usage_limit(&self, _actor_id: &str, _skill_key: &str, _delay_req: i64) -> bool {
         true
     }
@@ -726,6 +732,9 @@ pub trait PredicateWorld: TargetWorld {
     }
     fn eval_random_chance(&self, _ctx: &ExecutionContext, _chance: f64) -> Option<bool> {
         None
+    }
+    fn sample_random_chance(&self, _ctx: &ExecutionContext, _spec: Option<&Value>) -> Result<Option<bool>, String> {
+        Ok(None)
     }
     fn has_avatar_or_appended(&self, _avatar_id: u32) -> bool {
         false
@@ -902,11 +911,14 @@ fn eval_compiled_pred(
         } => {
             let res = match resolve_compiled_alias(world, *target, ctx, param_override) {
                 SimpleTarget::None => false,
-                SimpleTarget::One(tid) => world.get_entity(tid).is_some_and(|e| {
-                    let alive = e.is_alive()
-                        || (*allow_limbo && (e.in_deathrattle_limbo || e.vm_limbo_pending));
-                    *want_dead != alive
-                }),
+                SimpleTarget::One(tid) => {
+                    let e = world.get_entity(tid)?;
+                    // The compact two-boolean form loses the exact limbo mask. Use the raw leaf.
+                    if e.in_revivable_limbo || (*allow_limbo && (e.in_deathrattle_limbo || e.vm_limbo_pending)) {
+                        return None;
+                    }
+                    *want_dead != e.is_alive()
+                },
                 SimpleTarget::Fallback => return None,
             };
             Some(if *inverse { !res } else { res })
@@ -1693,6 +1705,9 @@ fn eval_predicate_map_inner(
             let (want_dead, allow_limbo) = parse_alive_state_mask(mask, alive_state);
             let check = |tid: &str| {
                 world.get_entity(tid).is_some_and(|e| {
+                    if let Some(matches) = e.matches_revivable_mask(mask) {
+                        return matches;
+                    }
                     let alive = e.is_alive()
                         || (allow_limbo && (e.in_deathrattle_limbo || e.vm_limbo_pending));
                     want_dead != alive
@@ -3458,7 +3473,7 @@ fn eval_predicate_rare(
             Ok(targets.iter().any(|tid| {
                 world
                     .get_entity(tid)
-                    .is_some_and(|e| e.in_deathrattle_limbo && !e.vm_limbo_pending)
+                    .is_some_and(|e| e.in_revivable_limbo)
             }))
         }
 
@@ -3629,6 +3644,9 @@ fn eval_predicate_rare(
         }
 
         "ByRandomChance" => {
+            if let Some(result) = world.sample_random_chance(ctx, pred.get("Chance"))? {
+                return Ok(result);
+            }
             let chance = eval_num("Chance", 0.0);
             if let Some(res) = world.eval_random_chance(ctx, chance) {
                 return Ok(res);
@@ -4059,7 +4077,7 @@ fn eval_predicate_rare(
         }
 
         "ByCompareChallengeLeft" => {
-            compare_values(99.0, eval_num("CompareValue", 0.0), cmp_type())
+            compare_values(world.challenge_turns_left()? as f64, eval_num("CompareValue", 0.0), cmp_type())
         }
 
         "ByCurrentTurnState" => {
@@ -4094,7 +4112,7 @@ fn eval_predicate_rare(
             Ok(!cid.is_empty()
                 && world
                     .get_entity(cid)
-                    .is_some_and(|e| e.is_alive() || e.in_deathrattle_limbo))
+                    .is_some_and(|e| e.is_alive() || e.in_revivable_limbo || e.in_deathrattle_limbo))
         }
 
         "EMGMPMKEKOD" => {
@@ -4150,8 +4168,8 @@ fn eval_predicate_rare(
 
         "ByInfiniteMonsterWaveLeft" => Ok(world.has_infinite_monster_wave_left()),
 
-        "ByBattleHasCertainResult"
-        | "ByCompareSomatoType"
+        "ByBattleHasCertainResult" => Ok(world.battle_has_certain_result()),
+        "ByCompareSomatoType"
         | "NDFKINKPKHF"
         | "LKAKGGLAHGA"
         | "DCGNLKPJHKF"
