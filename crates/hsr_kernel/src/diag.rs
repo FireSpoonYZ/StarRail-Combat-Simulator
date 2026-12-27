@@ -10,16 +10,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::vm::executor::DamageEventRecord;
 
-/// Flattened per-hit multiplier breakdown for diagnostic inspection.
+/// Flattened per-hit multipliers. Session traces borrow names; standalone records own them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DamageDiagRecord {
+pub struct DamageDiagRecord<S = String> {
     pub av: f64,
-    pub actor: String,
-    pub target: String,
-    pub ability: String,
-    pub element: String,
-    pub skill_type: String,
-    pub attack_type: String,
+    pub actor: S,
+    pub target: S,
+    pub ability: S,
+    pub element: S,
+    pub skill_type: S,
+    pub attack_type: S,
     pub base: f64,
     pub dmg_boost: f64,
     pub def_mult: f64,
@@ -43,15 +43,21 @@ pub struct DamageDiagRecord {
 
 impl DamageDiagRecord {
     pub fn from_event(rec: &DamageEventRecord) -> Self {
+        rec.into()
+    }
+}
+
+impl<'a, S: From<&'a str>> From<&'a DamageEventRecord> for DamageDiagRecord<S> {
+    fn from(rec: &'a DamageEventRecord) -> Self {
         let b = &rec.breakdown;
         Self {
             av: rec.av,
-            actor: rec.attacker_id.clone(),
-            target: rec.target_id.clone(),
-            ability: rec.ability_name.clone(),
-            element: rec.element.clone(),
-            skill_type: rec.skill_type.clone(),
-            attack_type: rec.attack_type.clone(),
+            actor: rec.attacker_id.as_str().into(),
+            target: rec.target_id.as_str().into(),
+            ability: rec.ability_name.as_str().into(),
+            element: rec.element.as_str().into(),
+            skill_type: rec.skill_type.as_str().into(),
+            attack_type: rec.attack_type.as_str().into(),
             base: b.base_dmg,
             dmg_boost: b.dmg_boost_mult,
             def_mult: b.def_mult,

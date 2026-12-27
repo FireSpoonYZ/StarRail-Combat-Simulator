@@ -190,7 +190,7 @@ pub struct TurnSimulator {
 
     pub(crate) pending_ult_actors: FxHashSet<String>,
 
-    pub turn_log: Vec<TurnEventRecord>,
+    pub turn_log: crate::vm::history::History<TurnEventRecord>,
     pub auto_ultra_log: Vec<AutoUltraRecord>,
     /// Optional V2 GT enemy target plan: `(av, enemy_name, sub_targets_per_sub_action)`.
     pub enemy_target_plan: Vec<(f64, String, Vec<Vec<String>>)>,
@@ -243,7 +243,7 @@ impl TurnSimulator {
             pending_waves: Vec::new(),
             active_wave_ability: None,
             pending_ult_actors: FxHashSet::default(),
-            turn_log: Vec::new(),
+            turn_log: Default::default(),
             auto_ultra_log: Vec::new(),
             enemy_target_plan: Vec::new(),
             enemy_target_plan_used: FxHashSet::default(),

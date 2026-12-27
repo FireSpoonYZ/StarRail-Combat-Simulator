@@ -3,8 +3,11 @@ use super::{
     Unavailable, Window,
 };
 use crate::entity::{DeathState, Entity};
-use crate::vm::{predicates::eval_predicate, target_alias::resolve_target_type};
+use crate::vm::{
+    predicates::eval_predicate, target_alias::resolve_target_type, world::BattleWorld,
+};
 use serde_json::Value;
+use std::cell::RefCell;
 
 impl Decision {
     pub(super) fn explain(&self, command: &Command) -> String {
@@ -49,7 +52,36 @@ fn player(e: &Entity) -> bool {
         && (!e.is_memosprite || e.is_player_controlled)
 }
 
+// Predicate and target evaluation can write through &BattleWorld. Roll back even on early exit.
+struct Restore<'a, T>(&'a RefCell<T>, RefCell<T>);
+
+impl<T> Drop for Restore<'_, T> {
+    fn drop(&mut self) {
+        self.0.swap(&self.1);
+    }
+}
+
 impl TurnSimulator {
+    fn probe_menu<T>(&self, run: impl FnOnce(&BattleWorld, u64) -> T) -> T {
+        let w = &self.world;
+        let cursor = w.random_cursor();
+        // Only a valid seeded world excludes the mutable replay oracles.
+        if w.free_run_rng_seed.is_none() || w.random_error().is_some() {
+            return run(&w.clone(), cursor);
+        }
+        let _random = Restore(&w.random, w.random.clone());
+        let _counts = Restore(&w.invasion_spawn_counts, w.invasion_spawn_counts.clone());
+        let _targets = Restore(&w.invasion_target_cache, w.invasion_target_cache.clone());
+        run(w, cursor)
+    }
+
+    fn probe_targets(&self, spec: &Value, ctx: &ExecutionContext) -> Option<Vec<String>> {
+        self.probe_menu(|probe, cursor| {
+            let ids = resolve_target_type(probe, Some(spec), ctx);
+            (probe.random_cursor() == cursor && probe.random_error().is_none()).then_some(ids)
+        })
+    }
+
     pub(super) fn open_menu(
         &mut self,
         window: Window,
@@ -315,18 +347,17 @@ impl TurnSimulator {
         if !self.world.bundle.abilities.contains_key(ability) {
             return Err(format!("missing {actor}/{key} ability {ability}"));
         }
-        if let Some(preds) = ss.skill_usable_conditions.get(key) {
-            // Some VM predicates can sample via interior mutability. A menu must never do so.
-            let probe = self.world.clone();
+        let Some(preds) = ss.skill_usable_conditions.get(key) else {
+            return Ok(None);
+        };
+        self.probe_menu(|probe, cursor| {
             let mut ctx = ExecutionContext::new(actor, ability);
             ctx.modifier_owner_id = Some(actor.into());
             ctx.param_entity_id = Some(actor.into());
             for pred in preds {
-                let ok = eval_predicate(&probe, Some(pred), &ctx)
+                let ok = eval_predicate(probe, Some(pred), &ctx)
                     .map_err(|err| format!("{actor}/{key} UsableConditions: {err}"))?;
-                if probe.random_cursor() != self.world.random_cursor()
-                    || probe.random_error().is_some()
-                {
+                if probe.random_cursor() != cursor || probe.random_error().is_some() {
                     return Err(format!(
                         "{actor}/{key}: stochastic UsableConditions require a random boundary"
                     ));
@@ -335,8 +366,8 @@ impl TurnSimulator {
                     return Ok(Some(format!("{actor}/{key} condition failed: {pred}")));
                 }
             }
-        }
-        Ok(None)
+            Ok(None)
+        })
     }
 
     fn cast_targets(
@@ -371,17 +402,11 @@ impl TurnSimulator {
             }
         };
         let filter = if let Some(spec) = info.get("TargetFilter") {
-            let probe = self.world.clone();
             let mut ctx = ExecutionContext::new(actor, ability);
             ctx.ability_target_ids.push(actor.into());
-            let ids = resolve_target_type(&probe, Some(spec), &ctx);
-            if probe.random_cursor() != self.world.random_cursor() || probe.random_error().is_some()
-            {
-                return Err(format!(
-                    "{actor}/{key}: stochastic TargetFilter requires a random boundary"
-                ));
-            }
-            Some(ids)
+            Some(self.probe_targets(spec, &ctx).ok_or_else(|| {
+                format!("{actor}/{key}: stochastic TargetFilter requires a random boundary")
+            })?)
         } else {
             None
         };
@@ -477,15 +502,12 @@ impl TurnSimulator {
             let mut ctx = ExecutionContext::new(&m.caster_id, &m.ability_name);
             ctx.modifier_owner_id = Some(actor.into());
             ctx.modifier_uid = Some(uid);
-            let probe = self.world.clone();
-            let ids = resolve_target_type(&probe, Some(spec), &ctx);
-            if probe.random_cursor() != self.world.random_cursor() || probe.random_error().is_some()
-            {
-                return Err(format!(
+            let ids = self.probe_targets(spec, &ctx).ok_or_else(|| {
+                format!(
                     "{}: stochastic TargetSelectRestrict needs a random boundary",
                     m.name
-                ));
-            }
+                )
+            })?;
             if restricted || ids.len() != 1 {
                 return Err(format!(
                     "{}: ambiguous TargetSelectRestrict {spec}: {ids:?}",

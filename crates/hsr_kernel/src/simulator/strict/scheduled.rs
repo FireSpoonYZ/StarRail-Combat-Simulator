@@ -182,12 +182,14 @@ impl TurnSimulator {
         if self.world.score_only {
             self.record_turn_score(&actor_name, &skill_type, None);
         } else {
-            let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
-                .iter()
+            let dmg_dealt: f64 = self
+                .world
+                .damage_log
+                .iter_from(dmg_before)
                 .map(|r| r.breakdown.final_damage)
                 .sum();
             let mut logged_targets: Vec<String> = Vec::new();
-            for r in &self.world.damage_log[dmg_before..] {
+            for r in self.world.damage_log.iter_from(dmg_before) {
                 if !logged_targets.contains(&r.target_id) {
                     logged_targets.push(r.target_id.clone());
                 }

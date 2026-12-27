@@ -245,6 +245,7 @@ fn promotions_traces_and_equipment_bind_to_their_owners_before_entry() {
     // A selected passive needs an actual definition, not just a trigger in the skill tree.
     input.avatars[1].apply_trace_stat_bonuses = true;
     let ability = "Avatar_SilverWolf999_00_SkillTree01";
+    drop((sim, other)); // Both worlds share the loader's immutable definition snapshot.
     let index = std::sync::Arc::get_mut(loader.ability_index.as_mut().unwrap()).unwrap();
     assert!(index.abilities.remove(ability).is_some());
     assert!(matches!(input.build(&mut loader, 71), Err(e) if e.contains(ability)));

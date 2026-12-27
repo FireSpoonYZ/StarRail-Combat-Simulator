@@ -6,18 +6,21 @@ mod replay;
 #[cfg(test)]
 mod tests;
 
-pub use observe::{Modifier, Snapshot, Trace, Unit};
+pub use observe::{DamageTrace, Modifier, Snapshot, Trace, Unit};
 pub use player::{PlayerAnchor, PlayerMarker, PlayerStep, PlayerUnit, PlayerView};
 pub use replay::{diagnose_legacy_axis, replay_axis, verify_axis, Outcome, Summary};
 
-use super::BattleInput;
+use super::{BattleInput, PreparedBattle};
 use crate::damage::CritMode;
 use crate::simulator::strict::{Advance, Anchor, Command, Decision, Receipt, Reject};
 use crate::simulator::TurnSimulator;
+use crate::sp::SPRecord;
 use crate::stage::modes::{ModeJudge, ModeScore};
+use crate::vm::history::History;
 use crate::vm::random::{
     RandomEvent, RandomId, RandomKind, RandomPoint, RandomSource, UnresolvedTarget,
 };
+use crate::vm::world::Shared;
 use hsr_data::{AbilityIndex, GameDataLoader};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -114,18 +117,19 @@ pub struct Session<'cfg> {
     config: &'cfg BattleInput,
     seed: u64,
     sim: Box<TurnSimulator>,
-    judge: ModeJudge,
+    judge: Arc<ModeJudge>,
     index: Arc<AbilityIndex>,
-    prefix: Vec<Step>,
-    receipts: Vec<Receipt>,
-    controls: Vec<ControlChange>,
-    stopped: Option<Boundary<'cfg>>,
+    prefix: History<Step>,
+    receipts: History<Receipt>,
+    controls: History<ControlChange>,
+    bp: Shared<Vec<SPRecord>>,
+    stopped: Option<Arc<Boundary<'cfg>>>,
 }
 
 impl<'cfg> Gap<'cfg> {
     fn before_battle(
         config: &'cfg BattleInput,
-        loader: &GameDataLoader,
+        index: Option<&AbilityIndex>,
         seed: u64,
         source: &'static str,
         detail: String,
@@ -136,9 +140,7 @@ impl<'cfg> Gap<'cfg> {
             prefix: vec![],
             attempted: None,
             source,
-            data_sources: loader
-                .ability_index
-                .as_deref()
+            data_sources: index
                 .map(|index| data_sources(index, &detail))
                 .unwrap_or_default(),
             detail,
@@ -158,27 +160,72 @@ impl<'cfg> Session<'cfg> {
         loader: &mut GameDataLoader,
         seed: u64,
     ) -> Result<Self, Box<Gap<'cfg>>> {
-        let (sim, judge) = config.build_with_judge(loader, seed).map_err(|e| {
-            Gap::before_battle(config, loader, seed, "BattleInput::build_with_judge", e)
-        })?;
-        let index = loader.ability_index.clone().ok_or_else(|| {
+        let built = config.build_with_judge(loader, seed);
+        Self::from_build(config, loader.ability_index.as_ref(), seed, built)
+    }
+
+    /// Build one battle and synchronously release the loader, including on setup failure.
+    /// Pair with [`hsr_data::ExcelTables::compact`] to also reduce the initial loading peak.
+    /// With an exclusive index only registered skills, all globals and all sources remain;
+    /// an external `Arc` or `Weak` keeps the full index. Use [`Self::new`] to reuse a loader.
+    pub fn new_compact(
+        config: &'cfg BattleInput,
+        mut loader: GameDataLoader,
+        seed: u64,
+    ) -> Result<Self, Box<Gap<'cfg>>> {
+        let mut setup_only = AbilityIndex::default();
+        let built = config.build_compact_with_judge(&mut loader, seed, &mut setup_only);
+        let session = Self::from_build(config, loader.ability_index.as_ref(), seed, built);
+        // Reuse the loader's parallel release only after entry and any Gap have finished.
+        if !setup_only.abilities.is_empty() {
+            loader.ability_index = Some(setup_only.into());
+        }
+        loader.release();
+        session
+    }
+
+    /// Start a fresh world, including seeded entry effects, without recompiling the setup.
+    pub fn from_prepared(
+        prepared: &PreparedBattle<'cfg>,
+        seed: u64,
+    ) -> Result<Self, Box<Gap<'cfg>>> {
+        Self::from_build(
+            prepared.config,
+            Some(&prepared.index),
+            seed,
+            prepared.build_with_judge(seed),
+        )
+    }
+
+    fn from_build(
+        config: &'cfg BattleInput,
+        index: Option<&Arc<AbilityIndex>>,
+        seed: u64,
+        built: Result<(TurnSimulator, ModeJudge), String>,
+    ) -> Result<Self, Box<Gap<'cfg>>> {
+        let gap = |detail| {
             Gap::before_battle(
                 config,
-                loader,
+                index.map(Arc::as_ref),
                 seed,
                 "BattleInput::build_with_judge",
-                "missing ability index".into(),
+                detail,
             )
-        })?;
+        };
+        let (mut sim, judge) = built.map_err(gap)?;
+        let index = index
+            .cloned()
+            .ok_or_else(|| gap("missing ability index".into()))?;
         let session = Self {
             config,
             seed,
+            bp: Shared::new(std::mem::take(&mut sim.world.sp.history)),
             sim: Box::new(sim),
-            judge,
+            judge: Arc::new(judge),
             index,
-            prefix: vec![],
-            receipts: vec![],
-            controls: vec![],
+            prefix: History::default(),
+            receipts: History::default(),
+            controls: History::default(),
             stopped: None,
         };
         let w = &session.sim.world;
@@ -224,7 +271,7 @@ impl<'cfg> Session<'cfg> {
         Box::new(Gap {
             config: self.config,
             seed: self.seed,
-            prefix: self.prefix.clone(),
+            prefix: self.prefix.to_vec(),
             attempted: attempted.cloned(),
             source,
             data_sources: data_sources(&self.index, &detail),
@@ -240,7 +287,7 @@ impl<'cfg> Session<'cfg> {
                 tasks: w.task_count,
                 random_cursor: w.random_cursor(),
             }),
-            controls: self.controls.clone(),
+            controls: self.controls.to_vec(),
             remaining_random_script: w.remaining_random_script(),
             pending_random: w.pending_random(),
             unresolved_target: w.unresolved_target(),
@@ -391,15 +438,25 @@ impl<'cfg> Session<'cfg> {
         self.check_result("resume_strict", result, None)
     }
 
+    // The private simulator only appends BP events. Keep the public trace slice contiguous
+    // and shared across forks until a driver actually records another payment or gain.
+    fn collect_bp(&mut self) {
+        let events = &mut self.sim.world.sp.history;
+        if !events.is_empty() {
+            self.bp.append(events);
+        }
+    }
+
     pub fn advance(&mut self) -> Boundary<'cfg> {
-        if let Some(done) = &self.stopped {
+        if let Some(done) = self.stopped.as_deref() {
             return done.clone();
         }
         let result = self.advance_inner().unwrap_or_else(|detail| {
             Boundary::Unknown(self.gap("advance_strict_until", detail, None))
         });
+        self.collect_bp();
         if !matches!(result, Boundary::Decision(_) | Boundary::Chance(_)) {
-            self.stopped = Some(result.clone());
+            self.stopped = Some(Arc::new(result.clone()));
         }
         result
     }
@@ -478,16 +535,17 @@ impl<'cfg> Session<'cfg> {
         result: Result<T, Reject>,
         attempted: Option<&Step>,
     ) -> Result<T, Reject> {
+        self.collect_bp();
         let error = Self::vm_error(&self.sim).or_else(|| match &result {
             Err(Reject::Gap(detail)) => Some(detail.clone()),
             _ => None,
         });
         if let Some(detail) = error {
-            self.stopped = Some(Boundary::Unknown(self.gap(
+            self.stopped = Some(Arc::new(Boundary::Unknown(self.gap(
                 source,
                 detail.clone(),
                 attempted,
-            )));
+            ))));
             return Err(Reject::Gap(detail));
         }
         result

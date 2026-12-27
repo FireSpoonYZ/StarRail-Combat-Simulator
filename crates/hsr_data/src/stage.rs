@@ -395,8 +395,7 @@ pub fn load_peak_rules(
     let mut knight_event = None;
     for id in &knight_stages {
         let event = tables
-            .stages
-            .as_ref()
+            .stage_rows()
             .and_then(|stages| stages.get(id))
             .and_then(|s| s["StageConfigData"].as_array())
             .and_then(|data| {
@@ -857,7 +856,7 @@ pub fn load_challenge_rules(
         .into_iter()
         .map(|id| challenge_target(tables, target_file, id))
         .collect::<io::Result<Vec<_>>>()?;
-    let raw_stages = tables.stages.as_ref().ok_or_else(|| err("StageConfig"))?;
+    let raw_stages = tables.stage_rows().ok_or_else(|| err("StageConfig"))?;
     let raw = raw_stages
         .get(&stage_id)
         .ok_or_else(|| err("StageConfig"))?;
@@ -1002,7 +1001,7 @@ pub fn get_hard_level_curve(
     hard_level_group: i64,
     level: i64,
 ) -> io::Result<HardLevelCurveSpec> {
-    tables.ensure_stage_tables()?;
+    tables.ensure_stage_lookup()?;
     let row = tables
         .hard_level_groups
         .as_ref()
@@ -1035,7 +1034,7 @@ pub fn get_elite_group(
     if elite_group_id <= 0 {
         return Ok(EliteGroupSpec::default());
     }
-    tables.ensure_stage_tables()?;
+    tables.ensure_stage_lookup()?;
     let eg = tables.elite_groups.as_ref().unwrap();
     let ieg = tables.infinite_elite_groups.as_ref().unwrap();
     let row = if prefer_infinite {
@@ -1120,7 +1119,7 @@ pub fn compile_battle_event(
     battle_event_id: i64,
     curve: Option<&HardLevelCurveSpec>,
 ) -> io::Result<CompiledBattleEventSpec> {
-    tables.ensure_stage_tables()?;
+    tables.ensure_stage_lookup()?;
     let row = tables
         .battle_events
         .as_ref()
@@ -1334,10 +1333,9 @@ pub fn compile_monster(
     stage_elite_group: Option<i64>,
     prefer_infinite_elite: bool,
 ) -> io::Result<CompiledMonsterSpec> {
-    tables.ensure_stage_tables()?;
+    tables.ensure_stage_lookup()?;
     let mrow = tables
-        .monsters
-        .as_ref()
+        .monster_rows()
         .unwrap()
         .get(&monster_id)
         .cloned()
@@ -1494,7 +1492,7 @@ pub fn compile_monster(
 
     let mut skills = FxHashMap::default();
     let mut skills_by_key = FxHashMap::default();
-    let m_skills = tables.monster_skills.as_ref().unwrap();
+    let m_skills = tables.monster_skill_rows().unwrap();
     if let Some(sids) = mrow.get("SkillList").and_then(Value::as_array) {
         for sid_v in sids {
             let sid = unwrap_excel_i64(Some(sid_v), 0);
@@ -1837,8 +1835,7 @@ fn collect_summons(
     for v in monster.custom_values.values() {
         if let Some(sid) = v.as_i64() {
             if tables
-                .monsters
-                .as_ref()
+                .monster_rows()
                 .is_some_and(|m| m.contains_key(&sid))
                 && !cand_sids.contains(&sid)
             {
@@ -1849,8 +1846,7 @@ fn collect_summons(
     for sid in cand_sids {
         if !registry.contains_key(&sid)
             && tables
-                .monsters
-                .as_ref()
+                .monster_rows()
                 .is_some_and(|m| m.contains_key(&sid))
         {
             let sm = compile_monster(
@@ -1885,7 +1881,7 @@ pub fn resolve_maze_buff_abilities(
     if buff_ids.is_empty() {
         return Ok(Vec::new());
     }
-    tables.ensure_stage_tables()?;
+    tables.ensure_stage_lookup()?;
     let mb = tables.maze_buffs.as_ref().unwrap();
     let amb = tables.avatar_maze_buffs.as_ref().unwrap();
     let mut out = Vec::new();
@@ -2213,10 +2209,9 @@ pub fn load_stage(
     ability_index: &AbilityIndex,
     stage_id: i64,
 ) -> io::Result<CompiledStageSpec> {
-    tables.ensure_stage_tables()?;
+    tables.ensure_stage_lookup()?;
     let srow = tables
-        .stages
-        .as_ref()
+        .stage_rows()
         .unwrap()
         .get(&stage_id)
         .cloned()

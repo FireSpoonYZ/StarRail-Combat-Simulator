@@ -8,8 +8,150 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 
-static GLOBAL_EXCEL_ROWS: OnceLock<RwLock<FxHashMap<PathBuf, Arc<[Value]>>>> = OnceLock::new();
+mod compact;
+pub use compact::RowLookup;
+
+// An index owns its Values. Keep only the original text until a caller also needs
+// an independent, ordered slice of every row (including duplicate IDs).
+#[derive(Clone)]
+enum CachedExcel {
+    Text(Arc<String>),
+    Rows(Arc<Vec<Value>>),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ExcelUse {
+    Ordered,
+    Index,
+}
+
+fn excel_cache() -> &'static RwLock<FxHashMap<PathBuf, CachedExcel>> {
+    static CACHE: OnceLock<RwLock<FxHashMap<PathBuf, CachedExcel>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(FxHashMap::default()))
+}
+
 static GLOBAL_REL_JSON: OnceLock<RwLock<FxHashMap<PathBuf, Arc<Value>>>> = OnceLock::new();
+
+fn parse_excel_json(text: &str) -> serde_json::Result<Value> {
+    const MIN_PART: usize = 1024 * 1024;
+    if !cfg!(target_family = "wasm") && text.len() >= 2 * MIN_PART {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(text.len() / MIN_PART)
+            .min(8);
+        if workers > 1 {
+            if let Some(rows) = parse_array_parts(text, workers) {
+                return Ok(Value::Array(rows));
+            }
+        }
+    }
+    // Also supplies the original error location if any fragment failed.
+    serde_json::from_str(text)
+}
+
+// Whitespace only suggests cuts. Each original comma is replaced by `]` / `[`;
+// require complete nonempty arrays, keeping the original first and last bytes.
+// Joining their interiors with those same commas recovers exactly the input.
+fn parse_array_parts(text: &str, workers: usize) -> Option<Vec<Value>> {
+    let inner = text.strip_prefix('[')?;
+    let space = &inner[..inner.find('{')?];
+    if space.len() > 32 || !space.bytes().all(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let separator = format!(",{space}{{");
+    let size = text.len() / workers;
+    let mut parts = Vec::with_capacity(workers);
+    let mut start = 0;
+    for i in 1..workers {
+        let at = text.floor_char_boundary(size * i - size / 8);
+        let end = text.floor_char_boundary(at + size / 2);
+        let comma = at + text[at..end].find(&separator)?;
+        parts.push(&text[start..comma]);
+        start = comma + 1;
+    }
+    parts.push(&text[start..]);
+    let parse = |i: usize, part: &str| {
+        let mut array = String::with_capacity(part.len() + 2);
+        if i != 0 {
+            array.push('[');
+        }
+        array.push_str(part);
+        if i + 1 != workers {
+            array.push(']');
+        }
+        let Value::Array(rows) = serde_json::from_str(&array).ok()? else {
+            return None;
+        };
+        (!rows.is_empty()).then_some(rows)
+    };
+    std::thread::scope(|scope| {
+        let mut jobs = Vec::with_capacity(workers - 1);
+        for (i, &part) in parts.iter().enumerate().skip(1) {
+            let job = std::thread::Builder::new()
+                .spawn_scoped(scope, move || parse(i, part))
+                .ok()?;
+            jobs.push(job);
+        }
+        let mut rows = parse(0, parts[0])?;
+        for job in jobs {
+            rows.extend(job.join().unwrap()?);
+        }
+        Some(rows)
+    })
+}
+
+fn excel_source(path: &Path, optional: bool) -> io::Result<CachedExcel> {
+    if let Some(cached) = excel_cache().read().ok().and_then(|m| m.get(path).cloned()) {
+        return Ok(cached);
+    }
+    let text = if optional && !path.is_file() {
+        String::new()
+    } else {
+        fs::read_to_string(path)?
+    };
+    Ok(CachedExcel::Text(Arc::new(text)))
+}
+
+fn read_excel_file(
+    root: &Path,
+    filename: &str,
+    optional: bool,
+    usage: ExcelUse,
+) -> io::Result<Arc<Vec<Value>>> {
+    let path = root.join("ExcelOutput").join(filename);
+    match excel_source(&path, optional)? {
+        CachedExcel::Rows(rows) => Ok(rows),
+        CachedExcel::Text(text) => parse_excel_file(path, filename, optional, usage, text),
+    }
+}
+
+fn parse_excel_file(
+    path: PathBuf,
+    filename: &str,
+    optional: bool,
+    usage: ExcelUse,
+    text: Arc<String>,
+) -> io::Result<Arc<Vec<Value>>> {
+    let rows = Arc::new(match parse_excel_json(&text) {
+        Ok(Value::Array(rows)) => rows,
+        Ok(Value::Object(map)) => map.into_values().collect(),
+        Err(e) if !optional => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{filename}: {e}"),
+            ));
+        }
+        _ => Vec::new(),
+    });
+    if let Ok(mut cache) = excel_cache().write() {
+        if usage == ExcelUse::Index && !rows.is_empty() {
+            cache.entry(path).or_insert(CachedExcel::Text(text));
+        } else {
+            cache.insert(path, CachedExcel::Rows(Arc::clone(&rows)));
+        }
+    }
+    Ok(rows)
+}
 
 /// Exact `.NET` 32-bit interleaved 5381 string hash (matches `hsr_kernel::expr::dotnet_hash`).
 #[inline]
@@ -176,11 +318,33 @@ pub struct CommonSkillDef {
     pub usable_conditions: Vec<Value>,
 }
 
+fn skill_key(row: &Value) -> (i64, i64, i64) {
+    let sid = unwrap_excel_i64(row.get("SkillID"), 0);
+    let lv = unwrap_excel_i64(row.get("Level"), 1);
+    (sid, lv, unwrap_excel_i64(row.get("MaxLevel"), lv))
+}
+
+fn index_skills<T>(
+    rows: impl IntoIterator<Item = ((i64, i64, i64), T)>,
+) -> (FxHashMap<(i64, i64), T>, FxHashMap<i64, i64>) {
+    let mut map = FxHashMap::default();
+    let mut max_lv = FxHashMap::default();
+    for ((sid, lv, mlv), row) in rows {
+        if sid > 0 {
+            let prev = max_lv.get(&sid).copied().unwrap_or(1);
+            max_lv.insert(sid, prev.max(mlv));
+            map.insert((sid, lv), row);
+        }
+    }
+    (map, max_lv)
+}
+
 /// Cached ExcelOutput & GlobalConfig tables under `TurnBasedGameData`.
 #[derive(Debug)]
 pub struct ExcelTables {
     source: DataSource,
-    raw_excel_cache: FxHashMap<String, Arc<[Value]>>,
+    compact: Option<Box<compact::Compact>>,
+    raw_excel_cache: FxHashMap<String, Arc<Vec<Value>>>,
     json_cache: FxHashMap<String, Arc<Value>>,
 
     pub avatars: Option<FxHashMap<i64, Value>>,
@@ -237,6 +401,7 @@ impl ExcelTables {
     pub fn with_source(source: DataSource) -> Self {
         Self {
             source,
+            compact: None,
             raw_excel_cache: FxHashMap::default(),
             json_cache: FxHashMap::default(),
             avatars: None,
@@ -308,6 +473,9 @@ impl ExcelTables {
 
     /// Clear all lazily-indexed table caches (call after merging new web chunks into memory).
     pub fn invalidate_caches(&mut self) {
+        if let Some(compact) = &mut self.compact {
+            **compact = compact::Compact::default();
+        }
         self.raw_excel_cache.clear();
         self.json_cache.clear();
         self.avatars = None;
@@ -360,94 +528,62 @@ impl ExcelTables {
         }
     }
 
-    pub fn read_excel_rows(&mut self, filename: &str) -> io::Result<&[Value]> {
-        if !self.raw_excel_cache.contains_key(filename) {
-            let rows = match &self.source {
-                DataSource::Memory(store) => {
-                    let vec = store.get_excel_rows(filename).ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::NotFound,
-                            format!("ExcelOutput/{filename} not found in memory store"),
-                        )
-                    })?;
-                    Arc::from(vec)
-                }
-                DataSource::FileSystem(root) => {
-                    let path = root.join("ExcelOutput").join(filename);
-                    let cache =
-                        GLOBAL_EXCEL_ROWS.get_or_init(|| RwLock::new(FxHashMap::default()));
-                    let cached = cache.read().ok().and_then(|m| m.get(&path).cloned());
-                    if let Some(r) = cached {
-                        r
-                    } else {
-                        let raw = fs::read_to_string(&path)?;
-                        let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
-                            io::Error::new(io::ErrorKind::InvalidData, format!("{filename}: {e}"))
-                        })?;
-                        let vec = match parsed {
-                            Value::Array(arr) => arr,
-                            Value::Object(map) => map.into_values().collect(),
-                            _ => Vec::new(),
-                        };
-                        let arc: Arc<[Value]> = Arc::from(vec);
-                        if let Ok(mut w) = cache.write() {
-                            w.insert(path, Arc::clone(&arc));
-                        }
-                        arc
-                    }
-                }
-            };
-            self.raw_excel_cache.insert(filename.to_string(), rows);
+    fn load_excel_rows(
+        &mut self,
+        filename: &str,
+        optional: bool,
+        usage: ExcelUse,
+    ) -> io::Result<Arc<Vec<Value>>> {
+        if let Some(rows) = self.raw_excel_cache.get(filename) {
+            return Ok(Arc::clone(rows));
         }
-        Ok(self
-            .raw_excel_cache
-            .get(filename)
-            .map(Arc::as_ref)
-            .unwrap_or(&[]))
+        let result = match &self.source {
+            DataSource::Memory(store) => {
+                store.get_excel_rows(filename).map(Arc::new).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("ExcelOutput/{filename} not found in memory store"),
+                    )
+                })
+            }
+            DataSource::FileSystem(root) => read_excel_file(root, filename, optional, usage),
+        };
+        let rows = if optional {
+            result.unwrap_or_default()
+        } else {
+            result?
+        };
+        if usage == ExcelUse::Ordered || self.is_memory() || rows.is_empty() {
+            self.raw_excel_cache
+                .insert(filename.to_string(), Arc::clone(&rows));
+        }
+        Ok(rows)
+    }
+
+    fn ordered_rows(&mut self, filename: &str, optional: bool) -> io::Result<&[Value]> {
+        if !self.raw_excel_cache.contains_key(filename) {
+            self.load_excel_rows(filename, optional, ExcelUse::Ordered)?;
+        }
+        Ok(&self.raw_excel_cache[filename])
+    }
+
+    pub fn read_excel_rows(&mut self, filename: &str) -> io::Result<&[Value]> {
+        self.ordered_rows(filename, false)
     }
 
     pub fn try_read_excel_rows(&mut self, filename: &str) -> &[Value] {
-        if !self.raw_excel_cache.contains_key(filename) {
-            let rows = match &self.source {
-                DataSource::Memory(store) => match store.get_excel_rows(filename) {
-                    Some(vec) => Arc::from(vec),
-                    None => Arc::from([]),
-                },
-                DataSource::FileSystem(root) => {
-                    let path = root.join("ExcelOutput").join(filename);
-                    let cache =
-                        GLOBAL_EXCEL_ROWS.get_or_init(|| RwLock::new(FxHashMap::default()));
-                    let cached = cache.read().ok().and_then(|m| m.get(&path).cloned());
-                    if let Some(r) = cached {
-                        r
-                    } else if !path.is_file() {
-                        let arc: Arc<[Value]> = Arc::from([]);
-                        if let Ok(mut w) = cache.write() {
-                            w.insert(path, Arc::clone(&arc));
-                        }
-                        arc
-                    } else if let Ok(raw) = fs::read_to_string(&path) {
-                        let vec = match serde_json::from_str::<Value>(&raw) {
-                            Ok(Value::Array(arr)) => arr,
-                            Ok(Value::Object(map)) => map.into_values().collect(),
-                            _ => Vec::new(),
-                        };
-                        let arc: Arc<[Value]> = Arc::from(vec);
-                        if let Ok(mut w) = cache.write() {
-                            w.insert(path, Arc::clone(&arc));
-                        }
-                        arc
-                    } else {
-                        Arc::from([])
-                    }
-                }
-            };
-            self.raw_excel_cache.insert(filename.to_string(), rows);
-        }
-        self.raw_excel_cache
-            .get(filename)
-            .map(Arc::as_ref)
-            .unwrap_or(&[])
+        self.ordered_rows(filename, true).unwrap_or_default()
+    }
+
+    fn index_rows(&mut self, filename: &str) -> io::Result<Vec<Value>> {
+        self.load_excel_rows(filename, false, ExcelUse::Index)
+            .map(Arc::unwrap_or_clone)
+    }
+
+    fn try_index_rows(&mut self, filename: &str) -> Vec<Value> {
+        self.load_excel_rows(filename, true, ExcelUse::Index)
+            .map(Arc::unwrap_or_clone)
+            .unwrap_or_default()
     }
 
     pub fn read_rel_json(&mut self, rel_path: &str) -> io::Result<&Value> {
@@ -488,7 +624,7 @@ impl ExcelTables {
         if self.avatars.is_some() {
             return Ok(());
         }
-        let rows = self.read_excel_rows("AvatarConfig.json")?.to_vec();
+        let rows = self.index_rows("AvatarConfig.json")?;
         let mut map = FxHashMap::default();
         for r in rows {
             let id = unwrap_excel_i64(r.get("AvatarID"), 0);
@@ -496,7 +632,7 @@ impl ExcelTables {
                 map.insert(id, r);
             }
         }
-        for r in self.try_read_excel_rows("AvatarConfigLD.json").to_vec() {
+        for r in self.try_index_rows("AvatarConfigLD.json") {
             let id = unwrap_excel_i64(r.get("AvatarID"), 0);
             if id > 0 {
                 map.entry(id).or_insert(r);
@@ -510,7 +646,7 @@ impl ExcelTables {
         if self.enhanced_avatars.is_some() {
             return;
         }
-        let rows = self.try_read_excel_rows("AvatarConfigEnhanced.json").to_vec();
+        let rows = self.try_index_rows("AvatarConfigEnhanced.json");
         let mut map = FxHashMap::default();
         for r in rows {
             let id = unwrap_excel_i64(r.get("AvatarID"), 0);
@@ -548,7 +684,7 @@ impl ExcelTables {
         if self.avatar_promotions.is_some() {
             return Ok(());
         }
-        let rows = self.read_excel_rows("AvatarPromotionConfig.json")?.to_vec();
+        let rows = self.index_rows("AvatarPromotionConfig.json")?;
         let mut map = FxHashMap::default();
         for r in rows {
             let aid = unwrap_excel_i64(r.get("AvatarID"), 0);
@@ -557,7 +693,7 @@ impl ExcelTables {
                 map.insert((aid, promo), r);
             }
         }
-        for r in self.try_read_excel_rows("AvatarPromotionConfigLD.json").to_vec() {
+        for r in self.try_index_rows("AvatarPromotionConfigLD.json") {
             let aid = unwrap_excel_i64(r.get("AvatarID"), 0);
             let promo = unwrap_excel_i64(r.get("Promotion"), 0);
             if aid > 0 {
@@ -572,19 +708,11 @@ impl ExcelTables {
         if self.avatar_skills.is_some() {
             return Ok(());
         }
-        let mut rows = self.read_excel_rows("AvatarSkillConfig.json")?.to_vec();
-        rows.extend(self.try_read_excel_rows("AvatarSkillConfigLD.json").to_vec());
-        let mut map = FxHashMap::default();
-        let mut max_lv = FxHashMap::default();
-        for r in rows {
-            let sid = unwrap_excel_i64(r.get("SkillID"), 0);
-            let lv = unwrap_excel_i64(r.get("Level"), 1);
-            let mlv = unwrap_excel_i64(r.get("MaxLevel"), lv);
-            if sid > 0 {
-                let prev = max_lv.get(&sid).copied().unwrap_or(1);
-                max_lv.insert(sid, prev.max(mlv));
-                map.insert((sid, lv), r);
-            }
+        let mut rows = self.index_rows("AvatarSkillConfig.json")?;
+        rows.extend(self.try_index_rows("AvatarSkillConfigLD.json"));
+        let (map, max_lv) = index_skills(rows.into_iter().map(|row| (skill_key(&row), row)));
+        if let Some(compact) = &mut self.compact {
+            compact.avatar_skills = None;
         }
         self.avatar_skills = Some(map);
         self.avatar_skill_max_lv = Some(max_lv);
@@ -595,8 +723,8 @@ impl ExcelTables {
         if self.avatar_trees.is_some() {
             return Ok(());
         }
-        let mut rows = self.read_excel_rows("AvatarSkillTreeConfig.json")?.to_vec();
-        rows.extend(self.try_read_excel_rows("AvatarSkillTreeConfigLD.json").to_vec());
+        let mut rows = self.index_rows("AvatarSkillTreeConfig.json")?;
+        rows.extend(self.try_index_rows("AvatarSkillTreeConfigLD.json"));
         let mut by_key: FxHashMap<(i64, i64), FxHashMap<String, Vec<Value>>> = FxHashMap::default();
         let mut by_pid: FxHashMap<(i64, i64), FxHashMap<i64, Value>> = FxHashMap::default();
         for r in rows {
@@ -639,13 +767,13 @@ impl ExcelTables {
             return Ok(());
         }
         let mut map = FxHashMap::default();
-        for r in self.read_excel_rows("AvatarRankConfig.json")?.to_vec() {
+        for r in self.index_rows("AvatarRankConfig.json")? {
             let rid = unwrap_excel_i64(r.get("RankID"), 0);
             if rid > 0 {
                 map.insert(rid, r);
             }
         }
-        for r in self.try_read_excel_rows("AvatarRankConfigLD.json").to_vec() {
+        for r in self.try_index_rows("AvatarRankConfigLD.json") {
             let rid = unwrap_excel_i64(r.get("RankID"), 0);
             if rid > 0 {
                 map.entry(rid).or_insert(r);
@@ -660,7 +788,7 @@ impl ExcelTables {
             return Ok(());
         }
         let mut map: FxHashMap<i64, Vec<Value>> = FxHashMap::default();
-        for r in self.try_read_excel_rows("AvatarExRankConfig.json").to_vec() {
+        for r in self.try_index_rows("AvatarExRankConfig.json") {
             let aid = unwrap_excel_i64(r.get("ACCJKGEKHKP"), 0);
             if aid > 0 {
                 map.entry(aid).or_default().push(r);
@@ -677,7 +805,7 @@ impl ExcelTables {
         if self.servants.is_some() {
             return Ok(());
         }
-        let rows = self.try_read_excel_rows("AvatarServantConfig.json").to_vec();
+        let rows = self.try_index_rows("AvatarServantConfig.json");
         let mut map = FxHashMap::default();
         for r in rows {
             let sid = unwrap_excel_i64(r.get("ServantID"), 0);
@@ -693,9 +821,7 @@ impl ExcelTables {
         if self.servant_skills.is_some() {
             return Ok(());
         }
-        let rows = self
-            .try_read_excel_rows("AvatarServantSkillConfig.json")
-            .to_vec();
+        let rows = self.try_index_rows("AvatarServantSkillConfig.json");
         let mut map = FxHashMap::default();
         let mut max_lv = FxHashMap::default();
         for r in rows {
@@ -718,14 +844,14 @@ impl ExcelTables {
             return Ok(());
         }
         let mut eq = FxHashMap::default();
-        for r in self.read_excel_rows("EquipmentConfig.json")?.to_vec() {
+        for r in self.index_rows("EquipmentConfig.json")? {
             let eid = unwrap_excel_i64(r.get("EquipmentID"), 0);
             if eid > 0 {
                 eq.insert(eid, r);
             }
         }
         let mut ep = FxHashMap::default();
-        for r in self.try_read_excel_rows("EquipmentPromotionConfig.json").to_vec() {
+        for r in self.try_index_rows("EquipmentPromotionConfig.json") {
             let eid = unwrap_excel_i64(r.get("EquipmentID"), 0);
             let p = unwrap_excel_i64(r.get("Promotion"), 0);
             if eid > 0 {
@@ -733,7 +859,7 @@ impl ExcelTables {
             }
         }
         let mut es = FxHashMap::default();
-        for r in self.read_excel_rows("EquipmentSkillConfig.json")?.to_vec() {
+        for r in self.index_rows("EquipmentSkillConfig.json")? {
             let sid = unwrap_excel_i64(r.get("SkillID"), 0);
             let lv = unwrap_excel_i64(r.get("Level"), 1);
             if sid > 0 {
@@ -751,7 +877,7 @@ impl ExcelTables {
             return Ok(());
         }
         let mut rs = FxHashMap::default();
-        for r in self.read_excel_rows("RelicSetSkillConfig.json")?.to_vec() {
+        for r in self.index_rows("RelicSetSkillConfig.json")? {
             let sid = unwrap_excel_i64(r.get("SetID"), 0);
             let req = unwrap_excel_i64(r.get("RequireNum"), 0);
             if sid > 0 && req > 0 {
@@ -774,7 +900,7 @@ impl ExcelTables {
             "StatusConfig.json",
             "StatusConfigLD.json",
         ] {
-            let rows = self.try_read_excel_rows(fn_name).to_vec();
+            let rows = self.try_read_excel_rows(fn_name);
             for row in rows {
                 let mn = row
                     .get("ModifierName")
@@ -800,7 +926,7 @@ impl ExcelTables {
     pub fn ensure_elation_tables(&mut self) {
         if self.elation_level_dmg.is_none() {
             let mut tbl = FxHashMap::default();
-            for row in self.try_read_excel_rows("ElationBasicLevelDamage.json").to_vec() {
+            for row in self.try_read_excel_rows("ElationBasicLevelDamage.json") {
                 let lv = unwrap_excel_i64(row.get("Level"), 0);
                 if lv > 0 {
                     let val = unwrap_excel_f64(row.get("ElationBasicLevelDamage"), 0.0);
@@ -811,7 +937,7 @@ impl ExcelTables {
         }
         if self.elation_skill_priority.is_none() {
             let mut prio = FxHashMap::default();
-            for row in self.try_read_excel_rows("ElationSkill.json").to_vec() {
+            for row in self.try_read_excel_rows("ElationSkill.json") {
                 let sid = unwrap_excel_i64(row.get("ElationSkillID"), 0);
                 if sid > 0 {
                     let pv = row
@@ -837,7 +963,7 @@ impl ExcelTables {
         if let Some(tbl) = &self.break_base_dmg {
             return Ok(tbl.clone());
         }
-        let rows = self.read_excel_rows("AvatarBreakDamage.json")?.to_vec();
+        let rows = self.read_excel_rows("AvatarBreakDamage.json")?;
         let mut map = FxHashMap::default();
         for row in rows {
             let lv = unwrap_excel_i64(row.get("Level"), 0);
@@ -1010,9 +1136,28 @@ impl ExcelTables {
     }
 
     pub fn ensure_stage_tables(&mut self) -> io::Result<()> {
-        if self.stages.is_none() {
+        if let Some(compact) = &mut self.compact {
+            compact.stages = None;
+            compact.monsters = None;
+            compact.monster_skills = None;
+        }
+        self.stage_tables(false)
+    }
+
+    /// Prepare lookup access without forcing the editable maps on compact loaders.
+    pub fn ensure_stage_lookup(&mut self) -> io::Result<()> {
+        self.stage_tables(self.compact.is_some())
+    }
+
+    fn stage_tables(&mut self, compact: bool) -> io::Result<()> {
+        if compact {
+            if self.stage_rows().is_none() {
+                let rows = self.compact_ids("StageConfig.json", "StageID")?;
+                self.compact.as_mut().unwrap().stages = Some(rows);
+            }
+        } else if self.stages.is_none() {
             let mut m = FxHashMap::default();
-            for r in self.read_excel_rows("StageConfig.json")?.to_vec() {
+            for r in self.index_rows("StageConfig.json")? {
                 let id = unwrap_excel_i64(r.get("StageID"), 0);
                 if id > 0 {
                     m.insert(id, r);
@@ -1020,9 +1165,14 @@ impl ExcelTables {
             }
             self.stages = Some(m);
         }
-        if self.monsters.is_none() {
+        if compact {
+            if self.monster_rows().is_none() {
+                let rows = self.compact_ids("MonsterConfig.json", "MonsterID")?;
+                self.compact.as_mut().unwrap().monsters = Some(rows);
+            }
+        } else if self.monsters.is_none() {
             let mut m = FxHashMap::default();
-            for r in self.read_excel_rows("MonsterConfig.json")?.to_vec() {
+            for r in self.index_rows("MonsterConfig.json")? {
                 let id = unwrap_excel_i64(r.get("MonsterID"), 0);
                 if id > 0 {
                     m.insert(id, r);
@@ -1032,7 +1182,7 @@ impl ExcelTables {
         }
         if self.monster_templates.is_none() {
             let mut m = FxHashMap::default();
-            for r in self.read_excel_rows("MonsterTemplateConfig.json")?.to_vec() {
+            for r in self.index_rows("MonsterTemplateConfig.json")? {
                 let id = unwrap_excel_i64(r.get("MonsterTemplateID"), 0);
                 if id > 0 {
                     m.insert(id, r);
@@ -1040,9 +1190,14 @@ impl ExcelTables {
             }
             self.monster_templates = Some(m);
         }
-        if self.monster_skills.is_none() {
+        if compact {
+            if self.monster_skill_rows().is_none() {
+                let rows = self.compact_ids("MonsterSkillConfig.json", "SkillID")?;
+                self.compact.as_mut().unwrap().monster_skills = Some(rows);
+            }
+        } else if self.monster_skills.is_none() {
             let mut m = FxHashMap::default();
-            for r in self.read_excel_rows("MonsterSkillConfig.json")?.to_vec() {
+            for r in self.index_rows("MonsterSkillConfig.json")? {
                 let id = unwrap_excel_i64(r.get("SkillID"), 0);
                 if id > 0 {
                     m.insert(id, r);
@@ -1052,7 +1207,7 @@ impl ExcelTables {
         }
         if self.hard_level_groups.is_none() {
             let mut m = FxHashMap::default();
-            for r in self.read_excel_rows("HardLevelGroup.json")?.to_vec() {
+            for r in self.index_rows("HardLevelGroup.json")? {
                 let g = unwrap_excel_i64(r.get("HardLevelGroup"), 0);
                 let lv = unwrap_excel_i64(r.get("Level"), 0);
                 if g > 0 && lv > 0 {
@@ -1063,7 +1218,7 @@ impl ExcelTables {
         }
         if self.elite_groups.is_none() {
             let mut m = FxHashMap::default();
-            for r in self.read_excel_rows("EliteGroup.json")?.to_vec() {
+            for r in self.index_rows("EliteGroup.json")? {
                 let g = unwrap_excel_i64(r.get("EliteGroup"), 0);
                 if g > 0 {
                     m.insert(g, r);
@@ -1073,7 +1228,7 @@ impl ExcelTables {
         }
         if self.infinite_elite_groups.is_none() {
             let mut m = FxHashMap::default();
-            for r in self.try_read_excel_rows("InfiniteEliteGroup.json").to_vec() {
+            for r in self.try_index_rows("InfiniteEliteGroup.json") {
                 let g = unwrap_excel_i64(r.get("EliteGroup"), 0);
                 if g > 0 {
                     m.insert(g, r);
@@ -1083,7 +1238,7 @@ impl ExcelTables {
         }
         if self.battle_events.is_none() {
             let mut m = FxHashMap::default();
-            for r in self.read_excel_rows("BattleEventConfig.json")?.to_vec() {
+            for r in self.index_rows("BattleEventConfig.json")? {
                 let id = unwrap_excel_i64(r.get("BattleEventID"), 0);
                 if id > 0 {
                     m.insert(id, r);
@@ -1093,7 +1248,7 @@ impl ExcelTables {
         }
         if self.battle_event_data.is_none() {
             let mut m = FxHashMap::default();
-            for r in self.try_read_excel_rows("BattleEventData.json").to_vec() {
+            for r in self.try_index_rows("BattleEventData.json") {
                 let id = unwrap_excel_i64(r.get("BattleEventID"), 0);
                 if id > 0 {
                     m.insert(id, r);
@@ -1103,7 +1258,7 @@ impl ExcelTables {
         }
         if self.infinite_groups.is_none() {
             let mut m = FxHashMap::default();
-            for r in self.try_read_excel_rows("StageInfiniteGroup.json").to_vec() {
+            for r in self.try_index_rows("StageInfiniteGroup.json") {
                 let id = unwrap_excel_i64(r.get("WaveGroupID"), 0);
                 if id > 0 {
                     m.insert(id, r);
@@ -1113,7 +1268,7 @@ impl ExcelTables {
         }
         if self.infinite_waves.is_none() {
             let mut m = FxHashMap::default();
-            for r in self.try_read_excel_rows("StageInfiniteWaveConfig.json").to_vec() {
+            for r in self.try_index_rows("StageInfiniteWaveConfig.json") {
                 let id = unwrap_excel_i64(r.get("InfiniteWaveID"), 0);
                 if id > 0 {
                     m.insert(id, r);
@@ -1123,10 +1278,7 @@ impl ExcelTables {
         }
         if self.infinite_monster_groups.is_none() {
             let mut m = FxHashMap::default();
-            for r in self
-                .try_read_excel_rows("StageInfiniteMonsterGroup.json")
-                .to_vec()
-            {
+            for r in self.try_index_rows("StageInfiniteMonsterGroup.json") {
                 let id = unwrap_excel_i64(r.get("InfiniteMonsterGroupID"), 0);
                 if id > 0 {
                     m.insert(id, r);
@@ -1136,7 +1288,7 @@ impl ExcelTables {
         }
         if self.maze_buffs.is_none() {
             let mut m = FxHashMap::default();
-            for r in self.try_read_excel_rows("MazeBuff.json").to_vec() {
+            for r in self.try_index_rows("MazeBuff.json") {
                 let id = unwrap_excel_i64(r.get("ID"), 0);
                 if id > 0 {
                     m.insert(id, r);
@@ -1147,7 +1299,7 @@ impl ExcelTables {
         if self.avatar_maze_buffs.is_none() {
             let mut m = FxHashMap::default();
             for fname in ["AvatarMazeBuff.json", "AvatarMazeBuffLD.json"] {
-                for r in self.try_read_excel_rows(fname).to_vec() {
+                for r in self.try_index_rows(fname) {
                     let id = unwrap_excel_i64(r.get("ID"), 0);
                     if id <= 0 {
                         continue;
@@ -1180,7 +1332,7 @@ impl ExcelTables {
             ];
             let mut mode_map = FxHashMap::default();
             for (fn_name, ev_keys, mode) in specs {
-                let rows = self.try_read_excel_rows(fn_name).to_vec();
+                let rows = self.try_read_excel_rows(fn_name);
                 for row in rows {
                     for ek in *ev_keys {
                         if let Some(Value::Array(arr)) = row.get(*ek) {
@@ -1203,8 +1355,8 @@ impl ExcelTables {
         {
             return m.clone();
         }
-        let _ = self.ensure_stage_tables();
-        if let Some(srow) = self.stages.as_ref().and_then(|m| m.get(&stage_id)) {
+        let _ = self.ensure_stage_lookup();
+        if let Some(srow) = self.stage_rows().and_then(|m| m.get(&stage_id)) {
             if srow.get("StageType").and_then(Value::as_str) == Some("Challenge") {
                 let has_inf = srow
                     .get("StageConfigData")
@@ -1371,6 +1523,10 @@ impl ExcelTables {
         static MONSTER_NAMES: std::sync::OnceLock<FxHashMap<i64, String>> =
             std::sync::OnceLock::new();
         let map = MONSTER_NAMES.get_or_init(|| {
+            let tm_path = root.join("TextMap").join("TextMapCHS.json");
+            let Ok(file) = std::fs::File::open(&tm_path) else {
+                return FxHashMap::default();
+            };
             let mut template_hashes: FxHashMap<i64, String> = FxHashMap::default();
             let mt_path = root.join("ExcelOutput").join("MonsterTemplateConfig.json");
             if let Ok(raw) = std::fs::read_to_string(&mt_path) {
@@ -1437,10 +1593,6 @@ impl ExcelTables {
             if hash_to_mid.is_empty() {
                 return out;
             }
-            let tm_path = root.join("TextMap").join("TextMapCHS.json");
-            let Ok(file) = std::fs::File::open(&tm_path) else {
-                return out;
-            };
             let mut remaining = hash_to_mid.len();
             let reader = std::io::BufReader::new(file);
             for line in std::io::BufRead::lines(reader).map_while(Result::ok) {
@@ -2022,4 +2174,120 @@ fn strip_rich_text_tags(s: &str) -> String {
         }
     }
     out.replace("\\n", "\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn indexing_preserves_original_rows_and_isolates_loader_edits() -> io::Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("excel_rows_{}", std::process::id()));
+        let dir = root.join("ExcelOutput");
+        fs::create_dir_all(root.parent().unwrap())?;
+        fs::create_dir(&root)?;
+        fs::create_dir(&dir)?;
+        let skills = "AvatarSkillConfig.json";
+        let base = json!([
+            {"SkillID": 7, "MaxLevel": 5},
+            {"SkillID": 0},
+            {"SkillID": 7, "MaxLevel": 3}
+        ]);
+        fs::write(dir.join(skills), base.to_string())?;
+        fs::write(
+            dir.join("AvatarSkillConfigLD.json"),
+            r#"{"z":{"SkillID":7,"MaxLevel":2},"a":{"SkillID":7,"MaxLevel":4}}"#,
+        )?;
+        let mut first = ExcelTables::new(&root);
+        first.ensure_avatar_skills()?;
+        let map = first.avatar_skills.as_mut().unwrap();
+        assert_eq!(map.len(), 1);
+        assert_eq!(map[&(7, 1)]["MaxLevel"], 2);
+        map.get_mut(&(7, 1)).unwrap()["MaxLevel"] = json!(99);
+        assert_eq!(first.avatar_skill_max_lv.as_ref().unwrap()[&7], 5);
+
+        // The source snapshot must survive a local edit and a second loader, in either read order.
+        fs::remove_file(dir.join(skills))?;
+        let mut second = ExcelTables::new(&root);
+        second.ensure_avatar_skills()?;
+        assert_eq!(second.avatar_skills.as_ref().unwrap()[&(7, 1)]["MaxLevel"], 2);
+        assert_eq!(first.read_excel_rows(skills)?, base.as_array().unwrap());
+        let mut third = ExcelTables::new(&root);
+        assert_eq!(third.read_excel_rows(skills)?, base.as_array().unwrap());
+        third.ensure_avatar_skills()?;
+        assert_eq!(third.avatar_skills.as_ref().unwrap()[&(7, 1)]["MaxLevel"], 2);
+        assert_eq!(first.avatar_skills.as_ref().unwrap()[&(7, 1)]["MaxLevel"], 99);
+
+        let mut missing = ExcelTables::new(&root);
+        assert_eq!(missing.ensure_avatars().unwrap_err().kind(), io::ErrorKind::NotFound);
+        fs::write(dir.join("AvatarConfig.json"), "[\n{]")?;
+        let err = missing.ensure_avatars().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("AvatarConfig.json:") && err.to_string().contains("line 2"));
+        fs::write(dir.join("AvatarConfig.json"), b"[\xff]")?;
+        assert_eq!(missing.ensure_avatars().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn memory_rows_keep_chunk_order_and_rebuild_after_invalidation() -> io::Result<()> {
+        let file = "AvatarConfig.json";
+        let mut store = MemoryDataStore::new();
+        store.append_excel_rows(file, vec![json!({"AvatarID": 6, "Level": 1})]);
+        let mut tables = ExcelTables::from_memory(store);
+        tables.ensure_avatars()?;
+        tables.avatars.as_mut().unwrap().clear();
+        assert_eq!(tables.read_excel_rows(file)?[0]["Level"], 1);
+        tables.memory_store_mut().unwrap().append_excel_rows(
+            file,
+            vec![json!({"AvatarID": 6, "Level": 2})],
+        );
+        tables.invalidate_caches();
+        tables.ensure_avatars()?;
+        assert_eq!(tables.read_excel_rows(file)?.len(), 2);
+        assert_eq!(tables.avatars.as_ref().unwrap()[&6]["Level"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_array_requires_complete_parts_and_keeps_original_errors() {
+        let row = format!(
+            r#"{{"v":"{}","nested":[{{}},"\\",1.25]}}"#,
+            "雪".repeat(350_000)
+        );
+        let valid = format!("[\n  {row},\n  {row}\n]");
+        let expected = serde_json::from_str::<Value>(&valid).unwrap();
+        assert_eq!(parse_excel_json(&valid).unwrap(), expected);
+        if !cfg!(target_family = "wasm") {
+            assert_eq!(Value::Array(parse_array_parts(&valid, 2).unwrap()), expected);
+        }
+        for text in [
+            format!(r#"[{{"list":[{row},{row}]}}]"#),
+            r#"[{"escaped":"text \",{}"}]"#.into(),
+            r#"{"key":{"v":1}}"#.into(),
+            "[]".into(),
+        ] {
+            assert!(parse_array_parts(&text, 2).is_none());
+            assert_eq!(
+                parse_excel_json(&text).unwrap(),
+                serde_json::from_str::<Value>(&text).unwrap()
+            );
+        }
+        for text in [
+            String::new(),
+            format!("[{row},{row},]"),
+            format!("[{row},{row}] junk"),
+            format!("[{row},{row}"),
+            format!("[{row},{{\n\"v\":}}, {row}]"),
+        ] {
+            assert!(parse_array_parts(&text, 2).is_none());
+            assert_eq!(
+                parse_excel_json(&text).unwrap_err().to_string(),
+                serde_json::from_str::<Value>(&text).unwrap_err().to_string(),
+            );
+        }
+    }
 }

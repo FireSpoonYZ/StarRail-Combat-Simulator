@@ -27,6 +27,7 @@ use crate::vm::target_alias::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
+use std::cell::LazyCell;
 
 const RANGE_KEY_APC: u8 = 0;
 const RANGE_KEY_DVC: u8 = 1;
@@ -379,9 +380,14 @@ impl BattleWorld {
         if let Some(snap) = self.capture_caster_snapshot(&ctx.caster_id, use_snap_entity) {
             self.modifier_engine.set_caster_snapshot(out.uid, snap);
         }
-        let mut cb_ctx = ctx.clone();
-        cb_ctx.modifier_owner_id = Some(owner_id.to_string());
-        cb_ctx.modifier_uid = Some(out.uid);
+        // Most refreshes have neither lifecycle tasks nor children. Share one private
+        // context across those that do, without copying the caller for empty hooks.
+        let mut cb_ctx = LazyCell::new(|| {
+            let mut callback = ctx.clone();
+            callback.modifier_owner_id = Some(owner_id.to_string());
+            callback.modifier_uid = Some(out.uid);
+            callback
+        });
         let inserted_defer = self.deferred_hp_sync_uids.insert(out.uid);
         if out.is_transient_replace_dip {
             if let Some((dip_owner, saved_props, saved_conv)) = self
@@ -564,7 +570,8 @@ impl BattleWorld {
         if inserted_defer {
             self.deferred_hp_sync_uids.remove(&out.uid);
         }
-        self.finish_add_modifier(owner_id, mod_name, ref_name, &cb_ctx, &out, add_body_res)?;
+        let ability = &LazyCell::get(&cb_ctx).unwrap_or(ctx).ability_name;
+        self.finish_add_modifier(owner_id, mod_name, ref_name, ability, || &cb_ctx, &out, add_body_res)?;
         Ok(Some(out.uid))
     }
 
@@ -1551,12 +1558,13 @@ impl BattleWorld {
         Ok(())
     }
 
-    pub(crate) fn attach_sub_modifiers(
+    pub(in crate::vm) fn attach_sub_modifiers<'a>(
         &mut self,
         parent_uid: u64,
         mod_name: &str,
         ref_name: &str,
-        parent_ctx: &ExecutionContext,
+        ability: &str,
+        callback: impl FnOnce() -> &'a ExecutionContext,
     ) -> Result<(), String> {
         let eff_name = if !mod_name.is_empty() {
             mod_name
@@ -1564,17 +1572,7 @@ impl BattleWorld {
             ref_name
         };
         let subs = {
-            let def_opt = self
-                .bundle
-                .lookup_modifier(eff_name, &parent_ctx.ability_name)
-                .or_else(|| {
-                    if !ref_name.is_empty() && ref_name != eff_name {
-                        self.bundle
-                            .lookup_modifier(ref_name, &parent_ctx.ability_name)
-                    } else {
-                        None
-                    }
-                });
+            let def_opt = self.bundle.lookup_modifier_with_ref(eff_name, ref_name, ability);
             let Some(def) = def_opt else {
                 return Ok(());
             };
@@ -1583,6 +1581,7 @@ impl BattleWorld {
             }
             def.sub_modifiers.clone()
         };
+        let parent_ctx = callback();
         for sub in subs {
             self.sync_views();
             if let Some(pred) = &sub.predicate {
@@ -1647,21 +1646,24 @@ impl BattleWorld {
             else {
                 continue;
             };
-            let mut mctx = ctx.clone();
-            mctx.caster_id = caster_id;
-            mctx.ability_name = ability_name;
-            mctx.modifier_owner_id = Some(owner_id);
-            mctx.modifier_uid = Some(uid);
+            let mut mctx = LazyCell::new(|| {
+                let mut mctx = ctx.clone();
+                mctx.caster_id = caster_id;
+                mctx.ability_name = ability_name;
+                mctx.modifier_owner_id = Some(owner_id);
+                mctx.modifier_uid = Some(uid);
+                mctx
+            });
             self.dispatch_single_modifier_event(uid, event_name, &mut mctx)?;
         }
         Ok(())
     }
 
-    pub(crate) fn dispatch_single_modifier_event(
+    fn dispatch_single_modifier_event(
         &mut self,
         uid: u64,
         event_name: &str,
-        ctx: &mut ExecutionContext,
+        callback: &mut LazyCell<ExecutionContext, impl FnOnce() -> ExecutionContext>,
     ) -> Result<(), String> {
         let need_raw_multi = self.oracle.v2_modifier_oracle_enabled;
         let Some((first_task, extra_tasks)) = self.modifier_engine.get_modifier(uid).and_then(|m| {
@@ -1703,6 +1705,7 @@ impl BattleWorld {
         }) else {
             return Ok(());
         };
+        let ctx = &mut **callback;
         for (cb_idx, ctasks, raw_opt) in std::iter::once(first_task).chain(extra_tasks) {
             let previous = ctx.listener_site.replace((InsertListener::Callback(cb_idx), self.task_path.len()));
             let result = if let Some(raw) = raw_opt {
@@ -1841,19 +1844,9 @@ impl BattleWorld {
             if self.pending_clamped_prop_deltas.is_empty() {
                 FxHashMap::default()
             } else if let Some(co) = changed_owner {
-                let mut extracted = FxHashMap::default();
-                let keys: Vec<(String, String)> = self
-                    .pending_clamped_prop_deltas
-                    .keys()
-                    .filter(|k| k.0 == co)
-                    .cloned()
-                    .collect();
-                for k in keys {
-                    if let Some(v) = self.pending_clamped_prop_deltas.remove(&k) {
-                        extracted.insert(k, v);
-                    }
-                }
-                extracted
+                self.pending_clamped_prop_deltas
+                    .extract_if(|(owner, _), _| owner == co)
+                    .collect()
             } else {
                 std::mem::take(&mut self.pending_clamped_prop_deltas)
             };
@@ -1889,6 +1882,7 @@ impl BattleWorld {
             if res.is_err() {
                 break;
             }
+            let owned_owner;
             let (owner_id, apc_list) = {
                 let Some(m) = self.modifier_engine.get_modifier(uid) else {
                     continue;
@@ -1900,7 +1894,14 @@ impl BattleWorld {
                     &m.ability_name,
                 ) {
                     Some(def) if !def.on_property_change.is_empty() => {
-                        (m.owner_id.clone(), std::sync::Arc::clone(&def.on_property_change))
+                        let owner = match changed_owner {
+                            Some(owner) if owner == m.owner_id => owner,
+                            _ => {
+                                owned_owner = m.owner_id.clone();
+                                &owned_owner
+                            }
+                        };
+                        (owner, std::sync::Arc::clone(&def.on_property_change))
                     }
                     _ => continue,
                 }
@@ -1910,13 +1911,13 @@ impl BattleWorld {
                 if res.is_err() {
                     break;
                 }
-                let cur_val = self.read_property_mut(&owner_id, &watch.property);
+                let cur_val = self.read_property_mut(owner_id, &watch.property);
                 let prev_opt = self.last_apc_val.insert((uid, w_idx), cur_val);
                 let clamped_raw_delta = if clamped_deltas.is_empty() {
                     None
                 } else {
                     clamped_deltas
-                        .get(&(owner_id.clone(), watch.property.clone()))
+                        .get(&(owner_id.to_owned(), watch.property.clone()))
                         .copied()
                 };
                 let val_changed = prev_opt.is_none_or(|pv| (pv - cur_val).abs() >= 1e-9);
@@ -1937,8 +1938,7 @@ impl BattleWorld {
                         let in_range = rng.contains(cur_val, lo, hi);
                         let was_in = self
                             .modifier_engine
-                            .get_modifier_mut_preserving_flags(uid)
-                            .and_then(|m| m.range_states.insert(key, in_range))
+                            .update_range_state(uid, key, in_range)
                             .unwrap_or(false);
                         let fire_enter = val_changed && !was_in && in_range && !rng.on_enter.is_empty();
                         let fire_exit = val_changed && !fire_enter && was_in && !in_range && !rng.on_exit.is_empty();
@@ -1955,9 +1955,9 @@ impl BattleWorld {
                                 .unwrap_or_default()
                         });
                         let mut cb_ctx = ExecutionContext::new(caster_id.clone(), ability_name.clone());
-                        cb_ctx.modifier_owner_id = Some(owner_id.clone());
+                        cb_ctx.modifier_owner_id = Some(owner_id.to_owned());
                         cb_ctx.modifier_uid = Some(uid);
-                        cb_ctx.param_entity_id = Some(owner_id.clone());
+                        cb_ctx.param_entity_id = Some(owner_id.to_owned());
                         let raw_delta = clamped_raw_delta.unwrap_or(clamped_delta);
                         cb_ctx.change_value = clamped_delta;
                         cb_ctx.change_raw_delta = raw_delta;
@@ -1979,9 +1979,9 @@ impl BattleWorld {
                                 .unwrap_or_default()
                         });
                         let mut cb_ctx = ExecutionContext::new(caster_id.clone(), ability_name.clone());
-                        cb_ctx.modifier_owner_id = Some(owner_id.clone());
+                        cb_ctx.modifier_owner_id = Some(owner_id.to_owned());
                         cb_ctx.modifier_uid = Some(uid);
-                        cb_ctx.param_entity_id = Some(owner_id.clone());
+                        cb_ctx.param_entity_id = Some(owner_id.to_owned());
                         let raw_delta = clamped_raw_delta.unwrap_or(clamped_delta);
                         cb_ctx.change_value = clamped_delta;
                         cb_ctx.change_raw_delta = raw_delta;
@@ -1992,8 +1992,7 @@ impl BattleWorld {
                         let in_range = rng.contains(cur_val, lo, hi);
                         let was_in = self
                             .modifier_engine
-                            .get_modifier_mut_preserving_flags(uid)
-                            .and_then(|m| m.range_states.insert(key, in_range))
+                            .update_range_state(uid, key, in_range)
                             .unwrap_or(false);
                         if val_changed && !was_in && in_range && !rng.compiled_on_enter.is_empty() {
                             res = self.execute_compiled_tasks(&rng.compiled_on_enter, &mut cb_ctx);
@@ -2147,8 +2146,7 @@ impl BattleWorld {
                         let in_range = rng.contains(new_val, lo, hi);
                         let was_in = self
                             .modifier_engine
-                            .get_modifier_mut_preserving_flags(uid)
-                            .and_then(|m| m.range_states.insert(key, in_range))
+                            .update_range_state(uid, key, in_range)
                             .unwrap_or(false);
                         let fire_enter = !was_in && in_range && !rng.on_enter.is_empty();
                         let fire_exit = !fire_enter && was_in && !in_range && !rng.on_exit.is_empty();
@@ -2199,8 +2197,7 @@ impl BattleWorld {
                         let in_range = rng.contains(new_val, lo, hi);
                         let was_in = self
                             .modifier_engine
-                            .get_modifier_mut_preserving_flags(uid)
-                            .and_then(|m| m.range_states.insert(key, in_range))
+                            .update_range_state(uid, key, in_range)
                             .unwrap_or(false);
                         if !was_in && in_range && !rng.compiled_on_enter.is_empty() {
                             cb_ctx.listener_site = site(RangeEvent::OnEnterRange);
@@ -2294,8 +2291,7 @@ impl BattleWorld {
                     let default_was_in = old_val >= lo - 1e-9 && old_val <= hi + 1e-9;
                     let was_in = self
                         .modifier_engine
-                        .get_modifier_mut_preserving_flags(uid)
-                        .and_then(|m| m.range_states.insert(key, now_in))
+                        .update_range_state(uid, key, now_in)
                         .unwrap_or(default_was_in);
                     let fire_enter = now_in && !was_in && !rng.on_enter.is_empty();
                     let fire_change = now_in && !rng.on_change.is_empty();
@@ -2345,8 +2341,7 @@ impl BattleWorld {
                     let default_was_in = old_val >= lo - 1e-9 && old_val <= hi + 1e-9;
                     let was_in = self
                         .modifier_engine
-                        .get_modifier_mut_preserving_flags(uid)
-                        .and_then(|m| m.range_states.insert(key, now_in))
+                        .update_range_state(uid, key, now_in)
                         .unwrap_or(default_was_in);
                     if now_in && !was_in && !rng.compiled_on_enter.is_empty() {
                         res = self.execute_compiled_tasks(&rng.compiled_on_enter, &mut cb_ctx);
@@ -3015,22 +3010,16 @@ impl BattleWorld {
             target_uids.push(uid);
         }
         for uid in target_uids {
-            let old_val = self
-                .modifier_engine
-                .get_modifier(uid)
-                .and_then(|m| m.dynamic_values.get(&kh).copied())
-                .unwrap_or(0.0);
-            let new_val = match mfunc {
-                "Add" => old_val + val,
-                "Sub" | "Minus" => old_val - val,
-                "Multiply" | "Mul" => old_val * val,
-                "MaxSet" => old_val.max(val),
-                "MinSet" => old_val.min(val),
-                _ => val,
-            };
-            if let Some(m) = self.modifier_engine.get_modifier_mut_preserving_flags(uid) {
-                m.dynamic_values.insert(kh, new_val);
-            }
+            let (old_val, new_val) = self.modifier_engine.update_dynamic_value(uid, kh, |old| {
+                match mfunc {
+                    "Add" => old + val,
+                    "Sub" | "Minus" => old - val,
+                    "Multiply" | "Mul" => old * val,
+                    "MaxSet" => old.max(val),
+                    "MinSet" => old.min(val),
+                    _ => val,
+                }
+            });
             if (new_val - old_val).abs() > 1e-12 {
                 self.check_dynamic_value_changes(None, Some(uid), kh, old_val, new_val)?;
             }

@@ -115,6 +115,63 @@ impl GameDataLoader {
         self.load_web_chunk(&chunk)
     }
 
+    /// Consume the loader, joining any workers used to release large JSON tables.
+    /// Equivalent to `drop` for small or shared indexes; live sessions keep their own references.
+    pub fn release(self) {
+        let workers = if cfg!(target_arch = "wasm32") {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(8)
+        };
+        self.release_with_workers(workers);
+    }
+
+    fn release_with_workers(mut self, workers: usize) {
+        let Some(mut index) = self.ability_index.take().and_then(Arc::into_inner) else {
+            return;
+        };
+        if workers < 2 || index.abilities.len() + index.global_modifiers.len() < 1024 {
+            return;
+        }
+        // Split just the largest trees. Other loader fields are dropped by the calling thread.
+        let values = index
+            .abilities
+            .drain()
+            .chain(index.global_modifiers.drain())
+            .map(|(_, value)| value)
+            .chain(
+                index
+                    .global_templates
+                    .drain()
+                    .map(|(_, tasks)| Value::Array(tasks)),
+            )
+            .chain(self.tables.stages.take().unwrap_or_default().into_values())
+            .chain(
+                self.tables
+                    .avatar_skills
+                    .take()
+                    .unwrap_or_default()
+                    .into_values(),
+            );
+        let mut shards = vec![Vec::new(); workers];
+        for (i, value) in values.enumerate() {
+            shards[i % workers].push(value);
+        }
+        std::thread::scope(|scope| {
+            for shard in shards.drain(1..) {
+                if std::thread::Builder::new()
+                    .spawn_scoped(scope, move || drop(shard))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            drop((self, index, shards));
+        });
+    }
+
     pub fn root(&self) -> &Path {
         self.tables.root()
     }
@@ -195,6 +252,36 @@ mod tests {
             .join("..")
             .join("data")
             .join("TurnBasedGameData")
+    }
+
+    #[test]
+    fn release_joins_workers_and_preserves_other_index_owners() {
+        for (size, workers, shared) in [
+            (2, 2, false),
+            (1024, 1, false),
+            (1024, 2, false),
+            (1024, 2, true),
+        ] {
+            let mut store = MemoryDataStore::new();
+            store.insert_json("file", Value::Null);
+            let file = Arc::downgrade(store.get_file("file").unwrap());
+            let mut index = AbilityIndex::default();
+            for n in 0..size {
+                index.abilities.insert(n.to_string(), Value::from(n));
+            }
+            let mut loader = GameDataLoader::from_memory(store, index);
+            loader.tables.stages = Some([(1, serde_json::json!({"id":1}))].into_iter().collect());
+            let index = loader.ability_index.as_ref().unwrap();
+            let weak = Arc::downgrade(index);
+            let active = shared.then(|| index.clone());
+            loader.release_with_workers(workers);
+            assert!(file.upgrade().is_none());
+            assert_eq!(weak.strong_count(), usize::from(shared));
+            if let Some(active) = active {
+                assert_eq!(active.abilities["512"], 512);
+            }
+            assert!(weak.upgrade().is_none());
+        }
     }
 
     #[test]

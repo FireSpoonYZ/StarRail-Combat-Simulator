@@ -9,6 +9,7 @@ use crate::vm::target_alias::ExecutionContext;
 use crate::vm::executor::AbilityContinuation;
 use crate::simulator::strict::scheduled::{ElationTail, InsertTail};
 use rustc_hash::FxHashMap;
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub(crate) struct SkillFrame {
@@ -33,7 +34,8 @@ pub(crate) struct ControlAction {
     ability_name: String,
     skill_type_str: String,
     action_kind_str: String,
-    ss: ActorSkillSet,
+    // The mapping is frozen at skill start, including across chance and confirmation forks.
+    ss: Arc<ActorSkillSet>,
     is_enemy: bool,
     is_memosprite: bool,
     is_battle_event: bool,
@@ -51,7 +53,8 @@ pub(crate) struct ControlTail {
 #[derive(Clone, Debug)]
 pub(crate) struct SuspendedSkill {
     pub(crate) ability: Option<AbilityContinuation>,
-    tail: ActionTail,
+    // Only the ability advances between draws; the enclosing action resumes once.
+    tail: Arc<ActionTail>,
 }
 
 #[derive(Clone, Debug)]
@@ -242,7 +245,7 @@ impl TurnSimulator {
         let resumable = self.strict.active && self.decision().is_some() && !is_enemy;
         let action = ControlAction {
             actor: actor_id.to_string(), ability_name, skill_type_str, action_kind_str,
-            ss, is_enemy, is_memosprite, is_battle_event,
+            ss: Arc::new(ss), is_enemy, is_memosprite, is_battle_event,
         };
         if !is_battle_event && !is_memosprite && eff_kind != ActionKind::MemospriteSkill {
             let base = if use_skill { action.ss.skill_sp_delta } else { action.ss.basic_sp_delta };
@@ -511,8 +514,10 @@ impl TurnSimulator {
         if self.world.score_only {
             self.record_turn_score(actor_id, &action_kind_str, first_target.as_deref());
         } else {
-            let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
-                .iter()
+            let dmg_dealt: f64 = self
+                .world
+                .damage_log
+                .iter_from(dmg_before)
                 .map(|rec| rec.breakdown.final_damage)
                 .sum();
             self.turn_log.push(TurnEventRecord {
@@ -997,8 +1002,10 @@ impl TurnSimulator {
         if self.world.score_only {
             self.record_turn_score(actor_name, "Ultimate", first_target.as_deref());
         } else {
-            let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
-                .iter()
+            let dmg_dealt: f64 = self
+                .world
+                .damage_log
+                .iter_from(dmg_before)
                 .map(|r| r.breakdown.final_damage)
                 .sum();
             self.turn_log.push(TurnEventRecord {
@@ -1867,8 +1874,10 @@ impl TurnSimulator {
             if self.world.score_only {
                 self.record_turn_score(&actor_name, &action_kind_str, first_target.as_deref());
             } else {
-                let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
-                    .iter()
+                let dmg_dealt: f64 = self
+                    .world
+                    .damage_log
+                    .iter_from(dmg_before)
                     .map(|r| r.breakdown.final_damage)
                     .sum();
                 self.turn_log.push(TurnEventRecord {
@@ -1949,7 +1958,7 @@ impl TurnSimulator {
     }
 
     fn suspend_action(&mut self, ability: AbilityContinuation, tail: ActionTail) {
-        self.strict.skill = Some(Box::new(SuspendedSkill { ability: Some(ability), tail }));
+        self.strict.skill = Some(Box::new(SuspendedSkill { ability: Some(ability), tail: Arc::new(tail) }));
     }
 
     pub(super) fn suspend_wave_monster(&mut self, ability: AbilityContinuation, tail: WaveTail) {
@@ -1975,7 +1984,7 @@ impl TurnSimulator {
     pub(crate) fn finish_suspended_skill(
         &mut self, skill: SuspendedSkill, result: Result<(), String>,
     ) -> Result<(), String> {
-        let (frame, tail) = match skill.tail {
+        let (frame, tail) = match Arc::unwrap_or_clone(skill.tail) {
             ActionTail::PaidControl { action, skill_key, targets } => {
                 result?;
                 let actor = action.actor.clone();

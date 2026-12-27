@@ -19,23 +19,38 @@ struct ListenerScope {
 }
 
 impl ListenerScope {
+    fn save(ctx: &mut ExecutionContext) -> Self {
+        Self {
+            caster: std::mem::take(&mut ctx.caster_id),
+            owner: ctx.modifier_owner_id.take(),
+            uid: ctx.modifier_uid,
+            site: ctx.listener_site,
+            ability: std::mem::take(&mut ctx.ability_name),
+            locals: std::mem::take(&mut ctx.local_dynamics),
+            template: ctx.template_dynamics.take(),
+            strings: std::mem::take(&mut ctx.custom_strings),
+            delay_batch: std::mem::take(&mut ctx.set_delay_zero_batch),
+            delay_av: std::mem::take(&mut ctx.set_delay_zero_prev_av),
+        }
+    }
+
     fn enter(
+        &self,
         ctx: &mut ExecutionContext,
         listener: &VmModifierInstance,
         site: (InsertListener, usize),
-    ) -> Self {
-        Self {
-            caster: std::mem::replace(&mut ctx.caster_id, listener.caster_id.clone()),
-            owner: ctx.modifier_owner_id.replace(listener.owner_id.clone()),
-            uid: ctx.modifier_uid.replace(listener.uid),
-            site: ctx.listener_site.replace(site),
-            ability: std::mem::replace(&mut ctx.ability_name, listener.ability_name.clone()),
-            locals: ctx.local_dynamics.clone(),
-            template: ctx.template_dynamics.clone(),
-            strings: ctx.custom_strings.clone(),
-            delay_batch: ctx.set_delay_zero_batch.clone(),
-            delay_av: ctx.set_delay_zero_prev_av.clone(),
-        }
+    ) {
+        // Siblings start from the same parent locals, but can reuse the previous buffers.
+        ctx.caster_id.clone_from(&listener.caster_id);
+        ctx.modifier_owner_id.get_or_insert_default().clone_from(&listener.owner_id);
+        ctx.modifier_uid = Some(listener.uid);
+        ctx.listener_site = Some(site);
+        ctx.ability_name.clone_from(&listener.ability_name);
+        ctx.local_dynamics.clone_from(&self.locals);
+        ctx.template_dynamics.clone_from(&self.template);
+        ctx.custom_strings.clone_from(&self.strings);
+        ctx.set_delay_zero_batch.clone_from(&self.delay_batch);
+        ctx.set_delay_zero_prev_av.clone_from(&self.delay_av);
     }
 
     fn restore(self, ctx: &mut ExecutionContext) {
@@ -114,7 +129,8 @@ impl FinishAdd {
             &self.owner,
             &self.name,
             &self.reference,
-            &self.callback,
+            &self.callback.ability_name,
+            || &self.callback,
             &self.outcome,
             result,
         )
@@ -134,6 +150,7 @@ impl BattleWorld {
         can_suspend: bool,
     ) -> Result<bool, Stop> {
         let mut ran_any = false;
+        let scope = ListenerScope::save(ctx);
         for (index, cb) in callbacks.iter().enumerate() {
             if let Some(done) = dispatched.as_deref_mut() {
                 let key = (cb.mod_uid, cb.cb_idx);
@@ -151,7 +168,7 @@ impl BattleWorld {
             let Some(listener) = self.modifier_engine.get_modifier(cb.mod_uid) else {
                 continue;
             };
-            let scope = ListenerScope::enter(
+            scope.enter(
                 ctx,
                 listener,
                 (InsertListener::Callback(cb.cb_idx), self.task_path.len()),
@@ -189,9 +206,12 @@ impl BattleWorld {
             if let Some(key) = guard {
                 self.active_listener_events.remove(&key);
             }
-            scope.restore(ctx);
-            result?;
+            if let Err(stop) = result {
+                scope.restore(ctx);
+                return Err(stop);
+            }
         }
+        scope.restore(ctx);
         Ok(ran_any)
     }
 
@@ -227,12 +247,14 @@ impl BattleWorld {
         Ok(())
     }
 
-    pub(in crate::vm) fn finish_add_modifier(
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::vm) fn finish_add_modifier<'a>(
         &mut self,
         owner: &str,
         name: &str,
         reference: &str,
-        callback: &ExecutionContext,
+        ability: &str,
+        callback: impl FnOnce() -> &'a ExecutionContext,
         outcome: &AddModifierOutcome,
         mut result: RunResult,
     ) -> RunResult {
@@ -241,7 +263,7 @@ impl BattleWorld {
                 owner: owner.to_owned(),
                 name: name.to_owned(),
                 reference: reference.to_owned(),
-                callback: callback.clone(),
+                callback: callback().clone(),
                 outcome: outcome.clone(),
             });
             return result;
@@ -257,7 +279,7 @@ impl BattleWorld {
         if self.apc_defer_depth == 0 || outcome.is_transient_replace_dip {
             self.flush_dirty_apc()?;
         }
-        self.attach_sub_modifiers(outcome.uid, name, reference, callback)?;
+        self.attach_sub_modifiers(outcome.uid, name, reference, ability, callback)?;
         if outcome.is_new {
             self.init_dynamic_value_ranges(outcome.uid)?;
         }

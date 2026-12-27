@@ -1,10 +1,14 @@
 //! Seeded, world-local VM draws. Observing a point never reserves a draw.
-use super::{ir::DynamicFloatSpec, target_alias::ExecutionContext, world::BattleWorld};
+use super::{
+    ir::DynamicFloatSpec,
+    target_alias::ExecutionContext,
+    world::{BattleWorld, Shared},
+};
 use crate::damage::CritMode;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RandomKind {
@@ -122,8 +126,9 @@ pub struct RandomEvent {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RandomState {
-    events: Vec<RandomEvent>,
-    counts: FxHashMap<RandomId, u64>,
+    events: super::history::History<RandomEvent>,
+    // A fork detaches the touched turn's counters, not the immutable names and paths.
+    counts: FxHashMap<i64, Shared<FxHashMap<Arc<RandomId>, u64>>>,
     forced: FxHashMap<RandomId, String>,
     script: Option<VecDeque<f64>>,
     round_robin: Option<(String, usize)>,
@@ -139,11 +144,23 @@ pub(crate) struct RandomState {
     pending: Option<RandomPoint>,
     error: Option<String>,
     unresolved_target: Option<Box<UnresolvedTarget>>,
-    target_selections: Vec<TargetSelection>,
+    target_selections: Shared<Vec<TargetSelection>>,
     previous_crit: Option<CritMode>,
 }
 
 impl RandomState {
+    fn record_occurrence(&mut self, mut id: RandomId) -> RandomId {
+        let occurrence = std::mem::take(&mut id.occurrence);
+        let turn = self.counts.entry(id.turn).or_default();
+        if let Some(count) = turn.get_mut(&id) {
+            *count += 1;
+        } else {
+            turn.insert(Arc::new(id.clone()), 1);
+        }
+        id.occurrence = occurrence;
+        id
+    }
+
     fn rounds_bounce(&self, id: &RandomId) -> bool {
         id.kind == RandomKind::Bounce
             && self
@@ -164,7 +181,7 @@ fn sample(seed: u64, cursor: u64) -> f64 {
 
 impl BattleWorld {
     pub fn set_free_run_rng_seed(&mut self, seed: Option<u64>) {
-        let state = self.random.get_mut();
+        let state: &mut RandomState = self.random.get_mut();
         if state.natural_only || state.pending.is_some() {
             state
                 .error
@@ -190,6 +207,10 @@ impl BattleWorld {
     }
 
     pub fn random_events(&self) -> Vec<RandomEvent> {
+        self.random.borrow().events.to_vec()
+    }
+
+    pub(crate) fn random_history(&self) -> super::history::History<RandomEvent> {
         self.random.borrow().events.clone()
     }
 
@@ -206,7 +227,7 @@ impl BattleWorld {
     }
 
     pub fn target_selections(&self) -> Vec<TargetSelection> {
-        self.random.borrow().target_selections.clone()
+        self.random.borrow().target_selections.to_vec()
     }
 
     pub(crate) fn target_restricted(&self, name: &str) -> bool {
@@ -359,9 +380,7 @@ impl BattleWorld {
         match result {
             Ok(selected) => {
                 let mut state = self.random.borrow_mut();
-                let mut key = id.clone();
-                key.occurrence = 0;
-                *state.counts.entry(key).or_default() += 1;
+                let id = state.record_occurrence(id);
                 state.target_selections.push(TargetSelection {
                     id,
                     cursor,
@@ -583,7 +602,14 @@ impl BattleWorld {
                 .map_or(0, |e| e.spawn_seq),
             occurrence: 0,
         };
-        id.occurrence = self.random.borrow().counts.get(&id).copied().unwrap_or(0);
+        id.occurrence = self
+            .random
+            .borrow()
+            .counts
+            .get(&id.turn)
+            .and_then(|turn| turn.get(&id))
+            .copied()
+            .unwrap_or(0);
         id
     }
 
@@ -1348,11 +1374,9 @@ impl BattleWorld {
             };
         state.controlled_history |= source != RandomSource::Natural;
         state.forced.remove(&point.id);
-        let mut key = point.id.clone();
-        key.occurrence = 0;
-        *state.counts.entry(key).or_default() += 1;
+        let id = state.record_occurrence(point.id);
         state.events.push(RandomEvent {
-            id: point.id,
+            id,
             cursor: point.cursor,
             candidates: point.candidates,
             selected,
@@ -1381,6 +1405,36 @@ mod tests {
         let mut world = BattleWorld::new();
         world.set_free_run_rng_seed(Some(71));
         world
+    }
+
+    #[test]
+    fn observing_draws_retains_the_original_candidates_across_later_commits() {
+        let world = seeded();
+        let ctx = ExecutionContext::new("actor", "skill");
+        let draw = || {
+            world
+                .pick_chance(&ctx, RandomKind::ByRandomChance, None, 0.5, false)
+                .unwrap()
+        };
+        draw();
+        let before = world.random_history();
+        let mut edited = world.random_history();
+        edited[0].candidates.clear();
+        draw();
+        let after = world.random_history();
+        assert_eq!(
+            (before.len(), after.len(), world.random_cursor()),
+            (1, 2, 2)
+        );
+        assert_eq!(before[0].candidates.len(), 2);
+        assert_eq!(after.iter().next(), before.last());
+        let original = world.random_events();
+        assert_eq!(after, original);
+        assert_eq!(
+            serde_json::to_vec(&after).unwrap(),
+            serde_json::to_vec(&original).unwrap()
+        );
+        assert_eq!(after.into_iter().collect::<Vec<_>>(), original);
     }
 
     #[test]
@@ -1723,6 +1777,37 @@ mod tests {
         assert_eq!(point.cursor, 0);
         assert_eq!(world.resolve_random(&point.id, None).unwrap() == 0, natural);
         assert_eq!(world.random_events(), direct.random_events());
+    }
+
+    #[test]
+    fn occurrence_counts_are_local_to_each_fork_and_keep_old_turns() {
+        let mut root = seeded();
+        let ctx = ExecutionContext::new("actor", "attack");
+        let draw = |world: &mut BattleWorld, turn| {
+            world.current_turn_id = turn;
+            world
+                .pick_chance(&ctx, RandomKind::Crit, None, 0.5, false)
+                .unwrap();
+            world.random.borrow().events.last().unwrap().id.occurrence
+        };
+        assert_eq!(draw(&mut root, 1), 0);
+        assert_eq!(draw(&mut root, 2), 0);
+        let mut branch = root.clone();
+        assert_eq!(draw(&mut branch, 2), 1);
+        assert!(Arc::ptr_eq(
+            &root.random.borrow().counts[&1].0,
+            &branch.random.borrow().counts[&1].0,
+        ));
+        assert!(Arc::ptr_eq(
+            root.random.borrow().counts[&2].keys().next().unwrap(),
+            branch.random.borrow().counts[&2].keys().next().unwrap(),
+        ));
+        for occurrence in 2..=256 {
+            assert_eq!(draw(&mut branch, 2), occurrence);
+        }
+        assert_eq!(draw(&mut branch, 1), 1);
+        assert_eq!(draw(&mut root, 1), 1);
+        assert_eq!(draw(&mut root, 2), 1);
     }
 
     #[test]
@@ -2141,6 +2226,31 @@ mod tests {
         assert_eq!(selections[1].candidates.len(), 2);
         assert_eq!(selections[1].id.occurrence, 1);
         assert_eq!(selections[1].cursor, 0);
+        let mut child = sim.clone();
+        assert!(Arc::ptr_eq(
+            &sim.world.random.borrow().target_selections.0,
+            &child.world.random.borrow().target_selections.0,
+        ));
+        let id = &selections[1].id;
+        let ctx = ExecutionContext::new(&id.actor, &id.ability);
+        child.world.pause_enemy_targets(true).unwrap();
+        let weights = vec![("first".into(), 1.0), ("second".into(), 1.0)];
+        assert_eq!(
+            child.world.draw_weighted(&ctx, id.kind, weights, true),
+            Ok(None)
+        );
+        let point = child.world.pending_random().unwrap();
+        assert_eq!(point.id.occurrence, 2);
+        child
+            .world
+            .resolve_random(&point.id, Some("first"))
+            .unwrap();
+        assert_eq!(select(&mut child, "grab").unwrap(), ["second"]);
+        let child_selections = child.world.target_selections();
+        assert_eq!(child_selections[2].id.occurrence, 3);
+        assert_eq!(child_selections[2].cursor, 1);
+        assert_eq!(sim.world.target_selections(), selections);
+        assert_eq!(sim.world.random_cursor(), 0);
         assert!(selections[1]
             .candidates
             .iter()

@@ -18,6 +18,7 @@ use crate::priority_table::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 pub const MAX_SCHEDULED_ACTIONS_PER_DRAIN: usize = 100;
 
@@ -147,7 +148,7 @@ pub struct InsertSource {
 
 #[derive(Debug, Default, Clone)]
 pub struct ActionScheduler {
-    insert_counts: FxHashMap<InsertSite, u64>,
+    insert_counts: Arc<FxHashMap<InsertSite, u64>>,
     pub staging_intents: Vec<ScheduledActionIntent>,
     pub immediate_queue: VecDeque<ScheduledActionIntent>,
     pub followup_queue: VecDeque<ScheduledActionIntent>,
@@ -404,7 +405,7 @@ impl ActionScheduler {
 
     pub(crate) fn insert_source(&mut self, site: InsertSite) -> Box<InsertSource> {
         // Count at enqueue, including inserts subsequently cancelled or invalidated.
-        let count = self.insert_counts.entry(site.clone()).or_default();
+        let count = Arc::make_mut(&mut self.insert_counts).entry(site.clone()).or_default();
         *count += 1;
         Box::new(InsertSource { site, ordinal: *count })
     }
@@ -811,6 +812,31 @@ mod tests {
             abort_on_wave_clear: false,
             has_dead_abort: false,
         }
+    }
+
+    #[test]
+    fn insert_ordinals_detach_on_enqueue_not_fork() {
+        let mut root = ActionScheduler::new();
+        let site = InsertSite {
+            wave: 1,
+            turn: 7,
+            caster: ("A".into(), Some(1)),
+            recipient: ("B".into(), Some(2)),
+            ability: Some("skill".into()),
+            modifier: None,
+            owner: None,
+            callback: None,
+            path: vec![1, 0],
+            tags: vec![],
+            kind: ActionKind::Basic,
+            category: ActionScheduleCategory::ImmediateExtraTurn,
+        };
+        assert_eq!(root.insert_source(site.clone()).ordinal, 1);
+        let mut fork = root.clone();
+        assert!(Arc::ptr_eq(&root.insert_counts, &fork.insert_counts));
+        assert_eq!(fork.insert_source(site.clone()).ordinal, 2);
+        assert_eq!(fork.insert_source(site.clone()).ordinal, 3);
+        assert_eq!(root.insert_source(site).ordinal, 2);
     }
 
     #[test]

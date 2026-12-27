@@ -686,40 +686,39 @@ pub struct DispatchedCallbackRef {
     pub ability_name: String,
 }
 
+// A fork adding one modifier need not copy every expired UID up to the current turn.
+const UID_PAGE: usize = 64;
+
 /// Dense sparse-set handles keep lookup and swap removal O(1). A fork only detaches
 /// the modifier being written, not every instance and its nested maps.
 #[derive(Debug, Default, Clone)]
 pub struct ModifierMap {
     dense: Vec<Arc<VmModifierInstance>>,
-    uid_to_slot: Vec<u32>,
+    uid_to_slot: Shared<Vec<Shared<[u32; UID_PAGE]>>>,
 }
 
 impl ModifierMap {
     #[inline]
+    fn slot(&self, uid: u64) -> Option<usize> {
+        let u = uid as usize;
+        let slot = self.uid_to_slot.get(u / UID_PAGE)?[u % UID_PAGE];
+        (slot != u32::MAX).then_some(slot as usize)
+    }
+
+    #[inline]
     pub fn get(&self, uid: &u64) -> Option<&VmModifierInstance> {
-        let idx = *self.uid_to_slot.get(*uid as usize)?;
-        if idx == u32::MAX {
-            None
-        } else {
-            self.dense.get(idx as usize).map(Arc::as_ref)
-        }
+        self.dense.get(self.slot(*uid)?).map(Arc::as_ref)
     }
 
     #[inline]
     pub fn get_mut(&mut self, uid: &u64) -> Option<&mut VmModifierInstance> {
-        let idx = *self.uid_to_slot.get(*uid as usize)?;
-        if idx == u32::MAX {
-            None
-        } else {
-            self.dense.get_mut(idx as usize).map(Arc::make_mut)
-        }
+        let idx = self.slot(*uid)?;
+        self.dense.get_mut(idx).map(Arc::make_mut)
     }
 
     #[inline]
     pub fn contains_key(&self, uid: &u64) -> bool {
-        self.uid_to_slot
-            .get(*uid as usize)
-            .is_some_and(|&idx| idx != u32::MAX)
+        self.slot(*uid).is_some()
     }
 
     #[inline]
@@ -757,32 +756,30 @@ impl ModifierMap {
     }
 
     pub fn insert(&mut self, uid: u64, inst: VmModifierInstance) -> Option<VmModifierInstance> {
-        let u = uid as usize;
-        if u >= self.uid_to_slot.len() {
-            self.uid_to_slot.resize(u + 1, u32::MAX);
-        }
         let inst = Arc::new(inst);
-        let existing = self.uid_to_slot[u];
-        if existing != u32::MAX {
-            let old = std::mem::replace(&mut self.dense[existing as usize], inst);
+        if let Some(idx) = self.slot(uid) {
+            let old = std::mem::replace(&mut self.dense[idx], inst);
             return Some(Arc::unwrap_or_clone(old));
         }
-        let slot = self.dense.len() as u32;
+        let u = uid as usize;
+        let page = u / UID_PAGE;
+        if page >= self.uid_to_slot.len() {
+            self.uid_to_slot
+                .resize(page + 1, Shared::new([u32::MAX; UID_PAGE]));
+        }
+        self.uid_to_slot[page][u % UID_PAGE] = self.dense.len() as u32;
         self.dense.push(inst);
-        self.uid_to_slot[u] = slot;
         None
     }
 
     pub fn remove(&mut self, uid: &u64) -> Option<VmModifierInstance> {
+        let slot = self.slot(*uid)?;
         let u = *uid as usize;
-        let slot = *self.uid_to_slot.get(u)?;
-        if slot == u32::MAX {
-            return None;
-        }
-        self.uid_to_slot[u] = u32::MAX;
-        let removed = self.dense.swap_remove(slot as usize);
-        if let Some(moved) = self.dense.get(slot as usize) {
-            self.uid_to_slot[moved.uid as usize] = slot;
+        self.uid_to_slot[u / UID_PAGE][u % UID_PAGE] = u32::MAX;
+        let removed = self.dense.swap_remove(slot);
+        if let Some(moved) = self.dense.get(slot) {
+            let u = moved.uid as usize;
+            self.uid_to_slot[u / UID_PAGE][u % UID_PAGE] = slot as u32;
         }
         Some(Arc::unwrap_or_clone(removed))
     }
@@ -793,7 +790,14 @@ impl ModifierMap {
     }
 }
 
-type ModifierBuckets = Shared<FxHashMap<String, Vec<u64>>>;
+type NamedModifiers = Shared<FxHashMap<Arc<str>, Shared<Vec<u64>>>>;
+
+// Keep both lists for the same event together so a fork detaches only that event.
+#[derive(Debug, Default, Clone)]
+struct EventListeners {
+    all: Vec<u64>,
+    by_owner: FxHashMap<String, Vec<u64>>,
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct ModifierEngine {
@@ -801,12 +805,11 @@ pub struct ModifierEngine {
     next_order: u64,
     pub by_uid: ModifierMap,
     owner_to_id: Shared<FxHashMap<String, u16>>,
-    by_owner: Shared<Vec<Vec<u64>>>,
-    by_owner_name: Shared<FxHashMap<String, ModifierBuckets>>,
+    by_owner: Shared<Vec<Shared<Vec<u64>>>>,
+    by_owner_name: Shared<FxHashMap<Arc<str>, NamedModifiers>>,
     by_event_hot: Shared<[Vec<u64>; crate::vm::ir::HOT_EVENT_COUNT]>,
     by_event_owner_hot: Shared<[FxHashMap<u16, Vec<u64>>; crate::vm::ir::HOT_EVENT_COUNT]>,
-    by_event: ModifierBuckets,
-    by_event_owner: Shared<FxHashMap<String, ModifierBuckets>>,
+    by_event: Shared<FxHashMap<Arc<str>, Shared<EventListeners>>>,
     stat_cache_by_owner: Vec<OwnerStatCache>,
     pub stat_epoch: u64,
     pub entity_stat_epoch: u64,
@@ -820,7 +823,7 @@ pub struct ModifierEngine {
     pub one_more_per_turn_owners: FxHashSet<String>,
     pub active_hit_order_cutoff: Option<u64>,
     apc_watcher_uids: Vec<u64>,
-    apc_watcher_by_owner: ModifierBuckets,
+    apc_watcher_by_owner: Shared<FxHashMap<String, Vec<u64>>>,
     dvc_watcher_uids: Vec<u64>,
     dvc_watcher_by_key: Shared<FxHashMap<i32, Vec<u64>>>,
     epc_watcher_uids: Vec<u64>,
@@ -911,7 +914,7 @@ impl ModifierEngine {
         let id = self.by_owner.len();
         debug_assert!(id < u16::MAX as usize, "too many interned modifier owners");
         let id_u16 = id as u16;
-        self.by_owner.push(Vec::new());
+        self.by_owner.push(Shared::default());
         self.stat_cache_by_owner.push(OwnerStatCache::default());
         self.owner_stat_epochs.push(0);
         self.owner_flag_bits.push(0);
@@ -923,7 +926,7 @@ impl ModifierEngine {
     #[inline]
     pub fn take_owner_modifier_uids(&mut self, owner_id: &str) -> Vec<u64> {
         match self.owner_to_id.get(owner_id).copied() {
-            Some(slot) => std::mem::take(&mut self.by_owner[slot as usize]),
+            Some(slot) => std::mem::take(&mut *self.by_owner[slot as usize]),
             None => Vec::new(),
         }
     }
@@ -1005,22 +1008,16 @@ impl ModifierEngine {
                 self.by_event_owner_hot[hi].insert(slot, vec![uid]);
             }
         } else {
-            if let Some(v) = self.by_event.get_mut(ev_name) {
+            let listeners = if let Some(listeners) = self.by_event.get_mut(ev_name) {
+                listeners
+            } else {
+                self.by_event.entry(Arc::from(ev_name)).or_default()
+            };
+            Self::push_uid_unique(&mut listeners.all, uid);
+            if let Some(v) = listeners.by_owner.get_mut(owner_id) {
                 Self::push_uid_unique(v, uid);
             } else {
-                self.by_event.insert(ev_name.to_string(), vec![uid]);
-            }
-            if let Some(by_own) = self.by_event_owner.get_mut(ev_name) {
-                if let Some(v) = by_own.get_mut(owner_id) {
-                    Self::push_uid_unique(v, uid);
-                } else {
-                    by_own.insert(owner_id.to_string(), vec![uid]);
-                }
-            } else {
-                let mut by_own = FxHashMap::default();
-                by_own.insert(owner_id.to_string(), vec![uid]);
-                self.by_event_owner
-                    .insert(ev_name.to_string(), Shared::new(by_own));
+                listeners.by_owner.insert(owner_id.to_string(), vec![uid]);
             }
         }
     }
@@ -1042,16 +1039,12 @@ impl ModifierEngine {
                     }
                 }
             }
-        } else {
-            if let Some(b) = self.by_event.get_mut(ev_name) {
-                Self::remove_uid(b, uid);
-            }
-            if let Some(by_own) = self.by_event_owner.get_mut(ev_name) {
-                if let Some(ob) = by_own.get_mut(owner_id) {
-                    Self::remove_uid(ob, uid);
-                    if ob.is_empty() {
-                        by_own.remove(owner_id);
-                    }
+        } else if let Some(listeners) = self.by_event.get_mut(ev_name) {
+            Self::remove_uid(&mut listeners.all, uid);
+            if let Some(ob) = listeners.by_owner.get_mut(owner_id) {
+                Self::remove_uid(ob, uid);
+                if ob.is_empty() {
+                    listeners.by_owner.remove(owner_id);
                 }
             }
         }
@@ -1074,13 +1067,13 @@ impl ModifierEngine {
             } else {
                 Some(self.by_event_hot[hi].as_slice())
             }
-        } else if is_owner_scoped {
-            self.by_event_owner
-                .get(event_name)
-                .and_then(|m| m.get(owner_id.unwrap()))
-                .map(Vec::as_slice)
         } else {
-            self.by_event.get(event_name).map(Vec::as_slice)
+            let listeners = self.by_event.get(event_name)?;
+            if is_owner_scoped {
+                listeners.by_owner.get(owner_id.unwrap()).map(Vec::as_slice)
+            } else {
+                Some(&listeners.all)
+            }
         }
     }
 
@@ -1337,6 +1330,45 @@ impl ModifierEngine {
         self.by_uid.get_mut(&uid).filter(|m| !m.destroyed)
     }
 
+    // Keep an unchanged watch on its shared instance; an absent range is not a stored false.
+    #[inline]
+    pub(crate) fn update_range_state(
+        &mut self,
+        uid: u64,
+        key: (u8, usize, usize),
+        in_range: bool,
+    ) -> Option<bool> {
+        let old = self.get_modifier(uid)?.range_states.get(&key).copied();
+        if old != Some(in_range) {
+            self.get_modifier_mut_preserving_flags(uid)?
+                .range_states
+                .insert(key, in_range);
+        }
+        old
+    }
+
+    // Absence and signed zero are observable. Callers still run the original notification checks.
+    #[inline]
+    pub(crate) fn update_dynamic_value(
+        &mut self,
+        uid: u64,
+        key: i32,
+        update: impl FnOnce(f64) -> f64,
+    ) -> (f64, f64) {
+        let stored = self
+            .get_modifier(uid)
+            .and_then(|m| m.dynamic_values.get(&key))
+            .copied();
+        let old = stored.unwrap_or(0.0);
+        let new = update(old);
+        if stored.map(f64::to_bits) != Some(new.to_bits()) {
+            if let Some(m) = self.get_modifier_mut_preserving_flags(uid) {
+                m.dynamic_values.insert(key, new);
+            }
+        }
+        (old, new)
+    }
+
     /// Zero-allocation slice of modifier UIDs for `owner_id` (optionally filtered by `name`).
     /// Callers must check `!m.destroyed` when reading each UID from `by_uid`.
     #[inline]
@@ -1345,18 +1377,12 @@ impl ModifierEngine {
             Some(n) => self.by_owner_name.get(owner_id).and_then(|m| m.get(n)),
             None => self.get_owner_id(owner_id).map(|s| &self.by_owner[s as usize]),
         };
-        src.map(Vec::as_slice).unwrap_or(&[])
+        src.map(|uids| uids.as_slice()).unwrap_or(&[])
     }
 
     pub fn get_owner_modifier_uids(&self, owner_id: &str, name: Option<&str>) -> Vec<u64> {
-        let src = match name {
-            Some(n) => self.by_owner_name.get(owner_id).and_then(|m| m.get(n)),
-            None => self.get_owner_id(owner_id).map(|s| &self.by_owner[s as usize]),
-        };
-        let Some(uids) = src else {
-            return Vec::new();
-        };
-        uids.iter()
+        self.owner_modifier_uids_slice(owner_id, name)
+            .iter()
             .copied()
             .filter(|u| self.by_uid.get(u).is_some_and(|m| !m.destroyed))
             .collect()
@@ -2005,13 +2031,13 @@ impl ModifierEngine {
                 if let Some(list) = by_name.get_mut(eff_mod_name) {
                     list.push(new_uid);
                 } else {
-                    by_name.insert(eff_mod_name.to_string(), vec![new_uid]);
+                    by_name.insert(Arc::from(eff_mod_name), Shared::new(vec![new_uid]));
                 }
             } else {
                 let mut by_name = FxHashMap::default();
-                by_name.insert(eff_mod_name.to_string(), vec![new_uid]);
+                by_name.insert(Arc::from(eff_mod_name), Shared::new(vec![new_uid]));
                 self.by_owner_name
-                    .insert(params.owner_id.to_string(), Shared::new(by_name));
+                    .insert(Arc::from(params.owner_id), Shared::new(by_name));
             }
             for ev_name in def.callbacks_by_event.keys() {
                 self.register_event_uid(ev_name, params.owner_id, owner_slot, new_uid);
@@ -2653,11 +2679,11 @@ impl ModifierEngine {
                 list.swap_remove(pos);
             }
         }
-        if let Some(by_name) = self.by_owner_name.get_mut(&owner_id) {
-            if let Some(list) = by_name.get_mut(&mod_name) {
+        if let Some(by_name) = self.by_owner_name.get_mut(owner_id.as_str()) {
+            if let Some(list) = by_name.get_mut(mod_name.as_str()) {
                 list.retain(|&u| u != uid);
                 if list.is_empty() {
-                    by_name.remove(&mod_name);
+                    by_name.remove(mod_name.as_str());
                 }
             }
         }
@@ -2824,33 +2850,19 @@ impl ModifierEngine {
     #[inline]
     pub fn has_event_listeners(&self, event_name: &str, owner_id: Option<&str>) -> bool {
         let hot_ev = crate::vm::ir::hot_event_index(event_name);
-        let all_empty = if let Some(hi) = hot_ev {
+        let empty = if let Some(hi) = hot_ev {
             self.by_event_hot[hi].is_empty()
         } else {
-            self.by_event
-                .get(event_name)
-                .is_none_or(|v| v.is_empty())
+            self.by_event.get(event_name).is_none_or(|listeners| listeners.all.is_empty())
         };
-        if all_empty {
+        if empty {
             return false;
         }
-        let is_listen = event_name.starts_with("OnListen");
-        if let (Some(oid), false) = (owner_id, is_listen) {
-            if let Some(hi) = hot_ev {
-                self.get_owner_id(oid).is_some_and(|s| {
-                    self.by_event_owner_hot[hi]
-                        .get(&s)
-                        .is_some_and(|v| !v.is_empty())
-                })
-            } else {
-                self.by_event_owner
-                    .get(event_name)
-                    .and_then(|m| m.get(oid))
-                    .is_some_and(|v| !v.is_empty())
-            }
-        } else {
-            true
+        if owner_id.is_none() || event_name.starts_with("OnListen") {
+            return true;
         }
+        self.event_bucket_slice(event_name, hot_ev, owner_id, true)
+            .is_some_and(|uids| !uids.is_empty())
     }
 
     /// Zero-String-allocation callback collector used on the hot `dispatch_event_ex` path.
@@ -3246,13 +3258,13 @@ impl ModifierEngine {
 
         let inst_order = inst.spawn_order;
         let owner_id = inst.owner_id.clone();
-        let mod_name = inst.name.clone();
+        let mod_name = Arc::<str>::from(inst.name.as_str());
         let inst_flags = if inst.behavior_flags.is_empty() {
             None
         } else {
             Some(inst.behavior_flags.clone())
         };
-        if mod_name == "OneMorePerTurn" && !owner_id.is_empty() {
+        if mod_name.as_ref() == "OneMorePerTurn" && !owner_id.is_empty() {
             self.one_more_per_turn_owners.insert(owner_id.clone());
         }
         let inst_has_team_block = !inst.destroyed && inst.behavior_flags.contains("TeamBlock");
@@ -3272,7 +3284,7 @@ impl ModifierEngine {
             self.by_owner[owner_slot as usize].push(uid);
         }
         self.by_owner_name
-            .entry(owner_id.clone())
+            .entry(Arc::from(owner_id.as_str()))
             .or_default()
             .entry(mod_name)
             .or_default()
@@ -3518,14 +3530,32 @@ mod tests {
             eng.get_stat_sums("DPS", StatType::Speed, false, None, false).0
         };
         assert_eq!(speed(&mut root), 0.0);
+        root.update_dynamic_value(timed, -1234, |_| 0.0);
+        let watch = (0, 1, 2);
+        assert_eq!(root.update_range_state(timed, watch, false), None);
         let mut fork = root.clone();
         let shared = |eng: &ModifierEngine, uid| {
             std::ptr::eq(root.get_modifier(uid).unwrap(), eng.get_modifier(uid).unwrap())
         };
+        assert_eq!(fork.update_range_state(timed, watch, false), Some(false));
         assert!(shared(&fork, timed));
+        let mut peer = fork.clone();
+        assert_eq!(peer.update_range_state(timed, watch, true), Some(false));
+        assert!(!shared(&peer, timed));
+        assert!(!root.get_modifier(timed).unwrap().range_states[&watch]);
+        assert_eq!(peer.update_range_state(timed, watch, false), Some(true));
+        assert_eq!(fork.update_dynamic_value(timed, -1234, |v| v), (0.0, 0.0));
+        assert!(shared(&fork, timed));
+        assert!(Arc::ptr_eq(
+            &root.by_uid.uid_to_slot.0,
+            &fork.by_uid.uid_to_slot.0
+        ));
         fork.collect_expired_life_step("TurnEnd", "DPS", 1);
         assert!(!shared(&fork, timed));
         assert!(shared(&fork, permanent));
+        fork.update_dynamic_value(timed, -1234, |_| -0.0);
+        assert!(fork.get_modifier(timed).unwrap().dynamic_values[&-1234].is_sign_negative());
+        assert!(root.get_modifier(timed).unwrap().dynamic_values[&-1234].is_sign_positive());
         assert_eq!(fork.get_modifier(timed).unwrap().life_time, Some(1.0));
         assert_eq!(root.get_modifier(timed).unwrap().life_time, Some(2.0));
         fork.stack_property(timed, "SpeedDelta", 12.0, false, false);
@@ -3538,6 +3568,26 @@ mod tests {
         assert!(root.has_event_listeners("OnBeforeHitAll", Some("DPS")));
         assert!(root.has_modifier("DPS", "M_Buff", None));
         assert!(!fork.has_modifier("DPS", "M_Buff", None));
+    }
+
+    #[test]
+    fn fork_detaches_only_modified_cold_event_lists() {
+        let mut root = ModifierEngine::new();
+        root.register_event_uid("OnCustomEvent", "A", 0, 10);
+        root.register_event_uid("OnCustomEvent", "B", 1, 11);
+        root.register_event_uid("OnListenOther", "A", 0, 12);
+        let mut child = root.clone();
+        child.unregister_event_uid("OnCustomEvent", "A", 0, 10);
+        child.register_event_uid("OnCustomEvent", "B", 1, 13);
+        assert_eq!(root.by_event["OnCustomEvent"].all, [10, 11]);
+        assert_eq!(child.by_event["OnCustomEvent"].all, [11, 13]);
+        assert!(root.has_event_listeners("OnCustomEvent", Some("A")));
+        assert!(!child.has_event_listeners("OnCustomEvent", Some("A")));
+        assert!(child.has_event_listeners("OnListenOther", Some("B")));
+        assert!(Arc::ptr_eq(
+            &root.by_event["OnListenOther"].0,
+            &child.by_event["OnListenOther"].0
+        ));
     }
 
     #[test]
@@ -4699,6 +4749,13 @@ mod tests {
         assert_eq!(eng.get_modifier(o1.uid).unwrap().owner_slot, s1);
         assert!(eng.has_event_listeners("OnAfterAttack", Some("Hero1")));
 
+        let o1_name = eng.get_modifier(o1.uid).unwrap().name.clone();
+        let mut fork = eng.clone();
+        fork.destroy_modifier(&bundle, o1.uid);
+        assert!(Arc::ptr_eq(&eng.by_owner[s2 as usize].0, &fork.by_owner[s2 as usize].0));
+        assert!(fork.owner_modifier_uids_slice("Hero1", Some(&o1_name)).is_empty());
+        assert_eq!(eng.owner_modifier_uids_slice("Hero1", Some(&o1_name)), &[o1.uid]);
+
         let taken = eng.take_owner_modifier_uids("Hero2");
         assert_eq!(taken, vec![o2.uid]);
         assert!(eng.owner_modifier_uids_slice("Hero2", None).is_empty());
@@ -4773,7 +4830,21 @@ mod tests {
         assert_eq!(map.len(), 2);
         assert_eq!(map.get(&5).unwrap().name, "B3");
 
+        // Restore sparse UIDs, fork, then move the last row across a page boundary.
+        let page = UID_PAGE as u64;
+        map.insert(page, mk(page, "D"));
+        map.insert(3 * page, mk(3 * page, "E"));
+        let mut fork = map.clone();
+        assert_eq!(fork.remove(&5).unwrap().name, "B3");
+        assert!(!fork.contains_key(&5));
+        assert!(!fork.contains_key(&(2 * page)));
+        assert_eq!(fork.get(&(3 * page)).unwrap().name, "E");
+        assert_eq!(fork.keys().copied().collect::<Vec<_>>(), [3, 3 * page, page]);
+        assert_eq!(map.keys().copied().collect::<Vec<_>>(), [3, 5, page, 3 * page]);
+        assert_eq!(map.get(&5).unwrap().name, "B3");
+        assert!(Arc::ptr_eq(&map.uid_to_slot[1].0, &fork.uid_to_slot[1].0));
         map.clear();
+        assert!(fork.contains_key(&page));
         assert!(map.is_empty());
         assert!(map.get(&3).is_none());
     }

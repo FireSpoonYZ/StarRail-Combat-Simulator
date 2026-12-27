@@ -1,7 +1,7 @@
 //! Read-only projections, not a save format. A checkpoint is a live Session fork.
 
 use super::{ControlChange, Session, Step};
-use crate::diag::{collect_damage_diag, DamageDiagRecord};
+use crate::diag::DamageDiagRecord;
 use crate::entity::{DeathState, Entity};
 use crate::scheduler::ScheduledActionIntent;
 use crate::simulator::strict::{Decision, Receipt};
@@ -9,10 +9,14 @@ use crate::simulator::{AutoUltraRecord, TurnEventRecord};
 use crate::sp::{SPRecord, SPSummary};
 use crate::stage::modes::ModeProgress;
 use crate::status::StatType;
+use crate::vm::history::History;
 use crate::vm::random::{RandomEvent, RandomPoint, TargetSelection};
+use crate::vm::world::DamageEventRecord;
 use rustc_hash::FxHashMap;
-use serde::Serialize;
+use serde::{ser::SerializeSeq, Serialize};
 use std::collections::VecDeque;
+use std::ops::Deref;
+use std::sync::OnceLock;
 
 #[derive(Debug, Serialize)]
 pub struct Unit<'s> {
@@ -76,23 +80,119 @@ pub struct Snapshot<'s> {
     pub decision: Option<&'s Decision>,
 }
 
+/// Borrowed hits in absolute log order. `iter()` and serialization stream across forks;
+/// indexing or borrowing a slice builds one contiguous projection, without copying names.
+#[derive(Clone)]
+pub struct DamageTrace<'s> {
+    records: &'s History<DamageEventRecord>,
+    slice: OnceLock<Vec<DamageDiagRecord<&'s str>>>,
+}
+
+impl<'s> DamageTrace<'s> {
+    fn new(records: &'s History<DamageEventRecord>) -> Self {
+        Self {
+            records,
+            slice: OnceLock::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = DamageDiagRecord<&'s str>> + 's {
+        self.records.iter().map(DamageDiagRecord::from)
+    }
+
+    pub fn as_slice(&self) -> &[DamageDiagRecord<&'s str>] {
+        self.slice.get_or_init(|| {
+            let mut rows = Vec::with_capacity(self.len());
+            rows.extend(self.iter());
+            rows
+        })
+    }
+
+    /// Independent, editable diagnostics that can outlive the session.
+    pub fn to_vec(&self) -> Vec<DamageDiagRecord> {
+        let mut rows = Vec::with_capacity(self.len());
+        rows.extend(self.records.iter().map(DamageDiagRecord::from_event));
+        rows
+    }
+}
+
+impl<'s> Deref for DamageTrace<'s> {
+    type Target = [DamageDiagRecord<&'s str>];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl<'a, 's> IntoIterator for &'a DamageTrace<'s> {
+    type Item = &'a DamageDiagRecord<&'s str>;
+    type IntoIter = std::slice::Iter<'a, DamageDiagRecord<&'s str>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl IntoIterator for DamageTrace<'_> {
+    type Item = DamageDiagRecord;
+    type IntoIter = std::vec::IntoIter<DamageDiagRecord>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.to_vec().into_iter()
+    }
+}
+
+impl PartialEq<DamageTrace<'_>> for DamageTrace<'_> {
+    fn eq(&self, other: &DamageTrace<'_>) -> bool {
+        self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| a == b)
+    }
+}
+
+impl std::fmt::Debug for DamageTrace<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl Serialize for DamageTrace<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.len()))?;
+        for hit in self.iter() {
+            seq.serialize_element(&hit)?;
+        }
+        seq.end()
+    }
+}
+
+/// `iter()` and serialization leave forked histories segmented. Request a slice
+/// explicitly (e.g. `&trace.receipts[..]`) only when contiguous storage is needed.
 #[derive(Debug, Serialize)]
 pub struct Trace<'s> {
     pub seed: u64,
-    pub prefix: &'s [Step],
-    pub receipts: &'s [Receipt],
-    pub turns: &'s [TurnEventRecord],
+    pub prefix: &'s History<Step>,
+    pub receipts: &'s History<Receipt>,
+    pub turns: &'s History<TurnEventRecord>,
     #[serde(skip_serializing_if = "<[AutoUltraRecord]>::is_empty")]
     pub auto_ultras: &'s [AutoUltraRecord],
     pub bp: &'s [SPRecord],
-    pub damage: Vec<DamageDiagRecord>,
+    /// Use `damage.iter()` to stream or `damage.to_vec()` for standalone records.
+    pub damage: DamageTrace<'s>,
     #[serde(skip_serializing_if = "<[ControlChange]>::is_empty")]
     pub controls: &'s [ControlChange],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remaining_random_script: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_random: Option<RandomPoint>,
-    pub random: Vec<RandomEvent>,
+    /// Shared event segments; `random.to_vec()` makes an independent copy.
+    pub random: History<RandomEvent>,
     pub target_selections: Vec<TargetSelection>,
 }
 
@@ -188,13 +288,63 @@ impl Session<'_> {
             receipts: &self.receipts,
             turns: &self.sim.turn_log,
             auto_ultras: &self.sim.auto_ultra_log,
-            bp: &self.sim.world.sp.history,
-            damage: collect_damage_diag(&self.sim.world.damage_log),
+            bp: &self.bp,
+            damage: DamageTrace::new(&self.sim.world.damage_log),
             controls: &self.controls,
             remaining_random_script: self.sim.world.remaining_random_script(),
             pending_random: self.sim.world.pending_random(),
-            random: self.sim.world.random_events(),
+            random: self.sim.world.random_history(),
             target_selections: self.sim.world.target_selections(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn damage_trace_streams_forked_hits_and_borrows_names_in_slices() {
+        let empty = History::default();
+        let view = DamageTrace::new(&empty);
+        assert!(view.is_empty());
+        assert_eq!(serde_json::to_string(&view).unwrap(), "[]");
+        assert!(view.as_slice().is_empty());
+
+        let hit = |target: &str| DamageEventRecord {
+            av: 17.0,
+            attacker_id: "actor".into(),
+            target_id: target.into(),
+            ability_name: "ability".into(),
+            element: "Ice".into(),
+            skill_type: "Normal".into(),
+            attack_type: "Direct".into(),
+            toughness_damage: 25.0,
+            is_dot: false,
+            breakdown: crate::damage::calculate_damage(&Default::default()),
+        };
+        let root: History<_> = vec![hit("root"); 1024].into();
+        let mut branch = root.clone();
+        branch.push(hit("branch"));
+        let mut leaf = branch.clone();
+        leaf.push(hit("leaf"));
+        let view = DamageTrace::new(&leaf);
+        let mut owned: Vec<DamageDiagRecord> = view.to_vec();
+        assert_eq!(view.len(), 1026);
+        assert_eq!(view.iter().next().unwrap().target, "root");
+        assert_eq!(view.iter().next_back().unwrap().target, "leaf");
+        assert_eq!(
+            serde_json::to_vec(&view).unwrap(),
+            serde_json::to_vec(&owned).unwrap()
+        );
+        assert!(view.slice.get().is_none());
+        assert_eq!(view.as_slice(), view.iter().collect::<Vec<_>>());
+        assert_eq!(view[1024..].len(), 2);
+        assert_eq!(view[1024].target, "branch");
+        assert!(std::ptr::eq(view[0].actor, root[0].attacker_id.as_str()));
+        owned[0].actor.clear();
+        assert_eq!(view[0].actor, "actor");
+        assert_eq!(DamageTrace::new(&branch).len(), 1025);
+        assert_eq!(view, DamageTrace::new(&leaf));
     }
 }

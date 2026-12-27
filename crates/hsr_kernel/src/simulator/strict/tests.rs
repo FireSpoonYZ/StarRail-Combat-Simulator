@@ -94,6 +94,51 @@ fn menu_is_read_only_and_invalid_commands_are_atomic() {
 }
 
 #[test]
+fn menu_probes_discard_draws_errors_and_invasion_counters() {
+    let mut sim = battle(71);
+    sim.world.invasion_monster_rules.insert(0, vec![true, false]);
+    let skills = sim.skill_sets.get_mut("hero").unwrap();
+    skills.skill_usable_conditions.insert(
+        "Skill03".into(),
+        vec![
+            json!({"$type":"DNILHDGHLGL", "TargetType":{"Alias":"AllDarkTeam"}}),
+            json!({"$type":"RPG.GameCore.ByRandomChance", "Chance":0.5}),
+        ],
+    );
+    for pause in [false, true] {
+        let mut branch = sim.clone();
+        branch.world.pause_random_chances(pause).unwrap();
+        branch.world.set_random_script(vec![0.25]).unwrap();
+        let error = branch.advance_strict(5).unwrap_err();
+        let expected = if pause {
+            "unsupported random continuation"
+        } else {
+            "stochastic UsableConditions"
+        };
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(branch.world.remaining_random_script(), Some(1));
+        assert!(branch.world.invasion_spawn_counts.borrow().is_empty());
+        assert!(branch.world.invasion_target_cache.borrow().is_empty());
+        assert!(branch.world.random_error().is_none());
+        assert_eq!(branch.world.random_cursor(), 0);
+        assert!(branch.world.pending_random().is_none());
+    }
+
+    // A later predicate error must also roll back earlier reads with side effects.
+    let skills = sim.skill_sets.get_mut("hero").unwrap();
+    skills.skill_usable_conditions.get_mut("Skill03").unwrap()[1] =
+        json!({"$type":"UnknownMenuPredicate"});
+    for seed in [Some(71), None] {
+        let mut branch = sim.clone();
+        branch.world.set_free_run_rng_seed(seed);
+        let error = branch.advance_strict(5).unwrap_err();
+        assert!(error.contains("UnknownMenuPredicate"), "{error}");
+        assert!(branch.world.invasion_spawn_counts.borrow().is_empty());
+        assert!(branch.world.invasion_target_cache.borrow().is_empty());
+    }
+}
+
+#[test]
 fn mixed_bp_payment_is_atomic_and_reported_once() {
     let mut sim = battle(71);
     sim.world.sp.current_sp = 1;

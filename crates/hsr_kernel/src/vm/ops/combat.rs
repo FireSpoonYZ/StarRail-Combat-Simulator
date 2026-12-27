@@ -224,21 +224,16 @@ impl BattleWorld {
         if raw_dmg <= 0.0 {
             return Ok((raw_dmg, None));
         }
-        let uids = self.modifier_engine.get_owner_modifier_uids(target_id, None);
-        for uid in uids {
-            let cur_opt = self.modifier_engine.get_modifier(uid).and_then(|m| {
-                if !m.destroyed
-                    && m.behavior_flags.contains("SingleBlock")
-                    && m.single_block_cur > 0.0
-                {
-                    Some(m.single_block_cur)
-                } else {
-                    None
-                }
+        let block = self
+            .modifier_engine
+            .owner_modifier_uids_slice(target_id, None)
+            .iter()
+            .find_map(|&uid| {
+                let m = self.modifier_engine.get_modifier(uid)?;
+                (m.single_block_cur > 0.0 && m.behavior_flags.contains("SingleBlock"))
+                    .then_some((uid, m.single_block_cur))
             });
-            let Some(cur_shld) = cur_opt else {
-                continue;
-            };
+        if let Some((uid, cur_shld)) = block {
             let absorbed = cur_shld.min(raw_dmg);
             let new_shld = (cur_shld - raw_dmg).max(0.0);
             if let Some(m) = self.modifier_engine.get_modifier_mut_preserving_flags(uid) {
@@ -307,37 +302,26 @@ impl BattleWorld {
         uids.sort_by_key(|&(so, uid)| (so, uid));
         let team_block_hash = dotnet_hash("MDF_TeamBlockValue");
         for (_, uid) in uids {
-            let Some((caster_id, ability_name, owner_id, cur, rate, pred)) = self
-                .modifier_engine
-                .get_modifier(uid)
-                .map(|m| {
-                    (
-                        m.caster_id.clone(),
-                        m.ability_name.clone(),
-                        m.owner_id.clone(),
-                        m.team_block_cur,
-                        m.team_block_rate,
-                        m.team_block_predicate.clone(),
-                    )
-                })
-            else {
+            let Some(m) = self.modifier_engine.get_modifier(uid) else {
                 continue;
             };
+            let cur = m.team_block_cur;
             if cur <= 0.0 {
                 continue;
             }
-            if let Some(ref p_val) = pred {
-                let mut p_ctx = ExecutionContext::new(&caster_id, &ability_name);
-                p_ctx.modifier_owner_id = Some(owner_id.clone());
-                p_ctx.modifier_uid = Some(uid);
-                p_ctx.param_entity_id = Some(target_id.to_string());
-                if !eval_predicate(self, Some(p_val), &p_ctx)? {
+            let mut cb_ctx = ExecutionContext::new(&m.caster_id, &m.ability_name);
+            cb_ctx.modifier_owner_id = Some(m.owner_id.clone());
+            cb_ctx.modifier_uid = Some(uid);
+            cb_ctx.param_entity_id = Some(target_id.to_string());
+            if let Some(pred) = &m.team_block_predicate {
+                if !eval_predicate(self, Some(pred), &cb_ctx)? {
                     continue;
                 }
             }
-            let eff_rate = rate.clamp(0.0, 1.0);
+            let eff_rate = m.team_block_rate.clamp(0.0, 1.0);
             let absorbed = cur.min(raw_dmg * eff_rate);
             if absorbed > 0.0 {
+                let owner_id = m.owner_id.clone();
                 let new_val = (cur - absorbed).max(0.0);
                 if let Some(m) = self.modifier_engine.get_modifier_mut_preserving_flags(uid) {
                     m.team_block_cur = new_val;
@@ -346,10 +330,6 @@ impl BattleWorld {
                 self.modifier_engine.invalidate_stat_cache(&owner_id);
                 self.check_dynamic_value_changes(None, Some(uid), team_block_hash, cur, new_val)?;
                 raw_dmg -= absorbed;
-                let mut cb_ctx = ExecutionContext::new(&caster_id, &ability_name);
-                cb_ctx.modifier_owner_id = Some(owner_id.clone());
-                cb_ctx.modifier_uid = Some(uid);
-                cb_ctx.param_entity_id = Some(target_id.to_string());
                 cb_ctx.change_value = -absorbed;
                 self.dispatch_event("OnModifierTeamBlockChange", Some(&owner_id), &mut cb_ctx)?;
                 if raw_dmg <= 0.0 {
@@ -606,8 +586,8 @@ impl BattleWorld {
                     "OnListenBeforeAttack",
                     None,
                     ctx,
-                    Some(attacker_id.clone()),
-                    targets.first().cloned(),
+                    &attacker_id,
+                    targets.first().map(String::as_str),
                 )?;
                 let post_lba_dmg = self.calculate_entity_stat(&attacker_id, StatType::DmgBoost, false, None);
                 let lba_dmg_delta = post_lba_dmg - pre_lba_dmg;
@@ -1077,15 +1057,15 @@ impl BattleWorld {
                         "OnAfterBeingHitAll",
                         Some(tid),
                         ctx,
-                        Some(attacker_id.clone()),
+                        &attacker_id,
                     );
                     let r2 = if r1.is_ok() {
                         self.dispatch_event_with_p12(
                             "OnListenAfterBeingHitAll",
                             None,
                             ctx,
-                            Some(tid.clone()),
-                            Some(attacker_id.clone()),
+                            tid,
+                            Some(&attacker_id),
                         )
                     } else {
                         r1
@@ -1103,7 +1083,7 @@ impl BattleWorld {
                     "OnListenAfterHitAll",
                     None,
                     ctx,
-                    Some(attacker_id.clone()),
+                    &attacker_id,
                 )?;
             } else if is_enemy_self_base_dmg
                 && ctx.modifier_uid.is_none()
@@ -1302,7 +1282,7 @@ impl BattleWorld {
                             "OnBeforeBeingAttacked",
                             Some(tid),
                             ctx,
-                            Some(attacker_id.clone()),
+                            attacker_id,
                         )?;
                     }
                 }
@@ -1312,14 +1292,14 @@ impl BattleWorld {
                         "OnListenBeforeHitAll",
                         None,
                         ctx,
-                        Some(attacker_id.clone()),
-                        Some(tid.clone()),
+                        attacker_id,
+                        Some(tid),
                     )?;
                     self.dispatch_event_with_p1(
                         "OnBeforeBeingHitAll",
                         Some(tid),
                         ctx,
-                        Some(attacker_id.clone()),
+                        attacker_id,
                     )?;
                 }
                 self.apc_defer_depth += 1;
@@ -1333,22 +1313,22 @@ impl BattleWorld {
                         "OnListenBeforeHit",
                         None,
                         ctx,
-                        Some(attacker_id.clone()),
-                        Some(tid.clone()),
+                        attacker_id,
+                        Some(tid),
                     )?;
                     if !is_additional_dmg && !is_indirect {
                         self.dispatch_event_with_p1(
                             "OnBeforeBeingHit",
                             Some(tid),
                             ctx,
-                            Some(attacker_id.clone()),
+                            attacker_id,
                         )?;
                         self.dispatch_event_with_p12(
                             "OnListenBeforeBeingHit",
                             None,
                             ctx,
-                            Some(tid.clone()),
-                            Some(attacker_id.clone()),
+                            tid,
+                            Some(attacker_id),
                         )?;
                     }
                 }
@@ -2160,22 +2140,22 @@ impl BattleWorld {
                     "OnListenAfterHit",
                     None,
                     ctx,
-                    Some(attacker_id.clone()),
-                    Some(tid.clone()),
+                    attacker_id,
+                    Some(tid),
                 )?;
                 if !is_additional_dmg {
                     self.dispatch_event_with_p1(
                         "OnAfterBeingHit",
                         Some(tid),
                         ctx,
-                        Some(attacker_id.clone()),
+                        attacker_id,
                     )?;
                     self.dispatch_event_with_p12(
                         "OnListenAfterBeingHit",
                         None,
                         ctx,
-                        Some(tid.clone()),
-                        Some(attacker_id.clone()),
+                        tid,
+                        Some(attacker_id),
                     )?;
                 }
             }
@@ -2183,14 +2163,14 @@ impl BattleWorld {
                 "OnAfterBeingHitAll",
                 Some(tid),
                 ctx,
-                Some(attacker_id.clone()),
+                attacker_id,
             )?;
             self.dispatch_event_with_p12(
                 "OnListenAfterBeingHitAll",
                 None,
                 ctx,
-                Some(tid.clone()),
-                Some(attacker_id.clone()),
+                tid,
+                Some(attacker_id),
             )?;
             if !is_true_dmg {
                 self.dispatch_event("OnAfterHitAll", Some(attacker_id), ctx)?;
@@ -2535,7 +2515,7 @@ impl BattleWorld {
                 "OnListenAfterHitAll",
                 None,
                 ctx,
-                Some(attacker_id.clone()),
+                attacker_id,
             )?;
         }
         if is_primary_attack {
@@ -2786,8 +2766,8 @@ impl BattleWorld {
                     "OnListenBeforeHitAll",
                     None,
                     &mut brk_hit_ctx,
-                    Some(attacker_id.to_string()),
-                    Some(tid.to_string()),
+                    attacker_id,
+                    Some(tid),
                 )?;
                 let dd = brk_hit_ctx.damage_data.as_ref();
                 if let Some(dd) = dd {
@@ -4548,6 +4528,62 @@ impl BattleWorld {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn single_block_intercepts_only_the_first_live_positive_shield() {
+        let mut world = BattleWorld::new();
+        world.add_entity(Entity::new(EntityId(1), "actor", 100., 1000., false));
+        for (name, value) in [("empty", 0.), ("first", 7.), ("second", 10.)] {
+            world.bundle_mut().load_global_modifier_value(
+                name,
+                &json!({"BehaviorFlagList":["SingleBlock"]}),
+            );
+            let uid = world.grant_modifier_simple("actor", "actor", name).unwrap().unwrap();
+            world.modifier_engine.get_modifier_mut(uid).unwrap().single_block_cur = value;
+        }
+        assert_eq!(world.intercept_single_block_damage("actor", 9., true).unwrap(), (0., Some(2.)));
+        assert_eq!(world.get_entity("actor").unwrap().current_hp, 998.);
+        assert!(!world.modifier_engine.has_modifier("actor", "first", None));
+        let second = world.modifier_engine.owner_modifier_uids_slice("actor", Some("second"))[0];
+        assert_eq!(world.modifier_engine.get_modifier(second).unwrap().single_block_cur, 10.);
+    }
+
+    #[test]
+    fn hit_hooks_see_listeners_added_earlier_in_the_same_hit() {
+        let mut world = BattleWorld::new();
+        world.add_entity(Entity::new(EntityId(1), "actor", 100., 1000., false));
+        world.add_entity(Entity::new(EntityId(2), "target", 100., 2000., true));
+        world.bundle_mut().load_global_modifier_value(
+            "install",
+            &json!({"_CallbackList":[{"Event":"OnBeforeHitAll", "CallbackConfig":[{
+                "$type":"RPG.GameCore.AddModifier", "ModifierName":"watch",
+                "TargetType":{"Alias":"ParamEntity"}
+            }]}]}),
+        );
+        let record_hp = |alias: &str, key: i32| json!({
+            "$type":"RPG.GameCore.SetDynamicValueByProperty", "DynamicKey":{"Hash":key},
+            "ReadTargetType":{"Alias":alias}, "Property":"CurrentHP"
+        });
+        world.bundle_mut().load_global_modifier_value(
+            "watch",
+            &json!({"_CallbackList":[
+                {"Event":"OnListenBeforeHitAll", "CallbackConfig":[record_hp("ParamEntity2", 1)]},
+                {"Event":"OnBeforeBeingHitAll", "CallbackConfig":[record_hp("ParamEntity", 2)]}
+            ]}),
+        );
+        world.grant_modifier_simple("actor", "actor", "install").unwrap().unwrap();
+        let mut ctx = ExecutionContext::new("actor", "hit");
+        ctx.param_entity_id = Some("parent".into());
+        ctx.param_entity2_id = Some("outer".into());
+        ctx.ability_target_ids.push("target".into());
+        let hit = json!({"TargetType":{"Alias":"AbilityTargetEntity"},
+            "AttackProperty":{"DamagePercentage":1.0}});
+        world.run_damage(hit.as_object().unwrap(), &mut ctx, false).unwrap();
+        assert_eq!(world.entity_dynamics.get_str("actor", 1), Some(2000.));
+        assert_eq!(world.entity_dynamics.get_str("actor", 2), Some(1000.));
+        assert_eq!(ctx.param_entity_id.as_deref(), Some("parent"));
+        assert_eq!(ctx.param_entity2_id.as_deref(), Some("outer"));
+    }
 
     #[test]
     fn crit_frame_keeps_final_hit_and_restores_outer_damage_scope_even_on_error() {

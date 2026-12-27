@@ -84,9 +84,19 @@ fn run() -> Result<(), String> {
         .unwrap_or_else(|| "target/tbg-480".into());
     let index = AbilityIndex::load_with_cache(&root, None).map_err(|e| e.to_string())?;
     let mut loader = GameDataLoader::with_ability_index(root, index.into());
+    let result = review_with_loader(&config, &mut loader, review);
+    loader.release();
+    result
+}
+
+fn review_with_loader(
+    config: &BattleInput,
+    loader: &mut GameDataLoader,
+    review: Option<Review>,
+) -> Result<(), String> {
     let Some(review) = review else {
         for seed in [71, 99] {
-            let (summary, session) = replay_axis(&config, &mut loader, &[], seed);
+            let (summary, session) = replay_axis(config, loader, &[], seed);
             let decision = session.as_ref().and_then(|s| s.decision());
             let player_view = session.as_ref().and_then(|s| s.player_view());
             println!(
@@ -103,14 +113,14 @@ fn run() -> Result<(), String> {
         return Err("traceSeed must be a verification seed".into());
     }
     for row in verify_axis(
-        &config,
-        &mut loader,
+        config,
+        loader,
         &review.steps,
         &review.search_seeds,
         &review.verification_seeds,
     )? {
         if review.trace_seed == Some(row.seed) {
-            let (again, session) = replay_axis(&config, &mut loader, &review.steps, row.seed);
+            let (again, session) = replay_axis(config, loader, &review.steps, row.seed);
             if again != row {
                 return Err(format!("replay mismatch at seed {}", row.seed));
             }

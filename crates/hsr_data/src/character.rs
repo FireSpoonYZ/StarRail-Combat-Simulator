@@ -257,7 +257,7 @@ pub fn compute_effective_skill_levels(
     enhanced: bool,
 ) -> io::Result<FxHashMap<i64, i64>> {
     tables.ensure_avatars()?;
-    tables.ensure_avatar_skills()?;
+    tables.ensure_skill_lookup()?;
     tables.ensure_servant_skills()?;
     tables.ensure_servants()?;
     tables.ensure_ranks()?;
@@ -267,7 +267,7 @@ pub fn compute_effective_skill_levels(
         .unwrap_or(Value::Null);
     let mut levels = FxHashMap::default();
 
-    let av_skills = tables.avatar_skills.as_ref().unwrap();
+    let av_skills = tables.skill_rows(false).unwrap();
     let av_max_lv = tables.avatar_skill_max_lv.as_ref().unwrap();
 
     if let Some(slist) = av.get("SkillList").and_then(Value::as_array) {
@@ -412,7 +412,7 @@ pub fn resolve_avatar_dynamic_floats_with_ex_ranks(
     ex_ranks: &[i64],
 ) -> io::Result<FxHashMap<i32, f64>> {
     tables.ensure_avatars()?;
-    tables.ensure_avatar_skills()?;
+    tables.ensure_skill_lookup()?;
     tables.ensure_avatar_trees()?;
     tables.ensure_ranks()?;
     tables.ensure_ex_ranks()?;
@@ -420,7 +420,7 @@ pub fn resolve_avatar_dynamic_floats_with_ex_ranks(
     let av = tables
         .get_avatar_config(avatar_id, enhanced)?
         .unwrap_or(Value::Null);
-    let av_skills = tables.avatar_skills.as_ref().unwrap();
+    let av_skills = tables.skill_rows(false).unwrap();
     let ranks = tables.ranks.as_ref().unwrap();
     let ex_rank_rows = tables.ex_ranks.as_ref().unwrap();
 
@@ -749,7 +749,7 @@ pub fn resolve_ability_local_dynamic_floats(ability: &Value) -> FxHashMap<i32, f
 fn build_ability_stance_lists(
     skill_ids: &[i64],
     eff_levels: &FxHashMap<i64, i64>,
-    skill_rows: &FxHashMap<(i64, i64), Value>,
+    skill_rows: crate::excel::RowLookup<'_, (i64, i64)>,
     skill_ability_list: &[Value],
 ) -> FxHashMap<String, Vec<f64>> {
     let mut trigger_to_stance: FxHashMap<String, Vec<f64>> = FxHashMap::default();
@@ -796,7 +796,7 @@ fn build_ability_stance_lists(
 fn build_ability_stance_damage_types(
     skill_ids: &[i64],
     eff_levels: &FxHashMap<i64, i64>,
-    skill_rows: &FxHashMap<(i64, i64), Value>,
+    skill_rows: crate::excel::RowLookup<'_, (i64, i64)>,
     skill_ability_list: &[Value],
     top_ability_list: &[String],
 ) -> FxHashMap<String, Option<String>> {
@@ -902,7 +902,7 @@ pub fn load_character_with_ex_ranks(
     tables.ensure_avatar_trees()?;
     tables.ensure_ranks()?;
     tables.ensure_ex_ranks()?;
-    tables.ensure_avatar_skills()?;
+    tables.ensure_skill_lookup()?;
 
     let av = tables
         .get_avatar_config(avatar_id, enhanced)?
@@ -1107,7 +1107,7 @@ pub fn load_character_with_ex_ranks(
     let ability_stance_lists = build_ability_stance_lists(
         &skill_ids,
         &eff_levels,
-        tables.avatar_skills.as_ref().unwrap(),
+        tables.skill_rows(false).unwrap(),
         sa_slice,
     );
     let top_ability_list: Vec<String> = cfg
@@ -1123,7 +1123,7 @@ pub fn load_character_with_ex_ranks(
     let ability_stance_damage_types = build_ability_stance_damage_types(
         &skill_ids,
         &eff_levels,
-        tables.avatar_skills.as_ref().unwrap(),
+        tables.skill_rows(false).unwrap(),
         sa_slice,
         &top_ability_list,
     );
@@ -1233,13 +1233,13 @@ pub fn load_servant(
     let ability_stance_lists = build_ability_stance_lists(
         &skill_ids,
         &eff_levels,
-        tables.servant_skills.as_ref().unwrap(),
+        tables.skill_rows(true).unwrap(),
         sa_slice,
     );
     let ability_stance_damage_types = build_ability_stance_damage_types(
         &skill_ids,
         &eff_levels,
-        tables.servant_skills.as_ref().unwrap(),
+        tables.skill_rows(true).unwrap(),
         sa_slice,
         &top_ability_list,
     );
@@ -1269,7 +1269,7 @@ pub fn get_servant_base_inheritance(
     eidolon: i64,
 ) -> io::Result<ServantInheritance> {
     tables.ensure_servants()?;
-    tables.ensure_avatar_skills()?;
+    tables.ensure_skill_lookup()?;
     let sv = tables
         .servants
         .as_ref()
@@ -1284,7 +1284,7 @@ pub fn get_servant_base_inheritance(
         })?;
     let aid = servant_id - 10000;
     let eff_levels = compute_effective_skill_levels(tables, aid, eidolon, None, false)?;
-    let av_skills = tables.avatar_skills.as_ref().unwrap();
+    let av_skills = tables.skill_rows(false).unwrap();
 
     let parse_expr = |val: Option<&Value>, skill_id_key: &str| -> f64 {
         let s = val.and_then(Value::as_str).unwrap_or("0").trim();

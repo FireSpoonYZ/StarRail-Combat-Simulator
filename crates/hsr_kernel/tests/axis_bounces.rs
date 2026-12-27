@@ -101,11 +101,13 @@ fn silverwolf_480_round_robin_changes_only_the_named_actors_bounce_draws() {
                 assert_eq!(steered.source, RandomSource::RoundRobin);
                 assert_eq!(steered.selected, shots % point.candidates.len());
                 assert_eq!(observed.damage.len(), before + 1);
-                for (j, (trace, draw)) in [(&expected, original), (&observed, steered)]
-                    .into_iter()
-                    .enumerate()
+                for (j, (hit, draw)) in [
+                    (&expected.damage[before], original),
+                    (&observed.damage[before], steered),
+                ]
+                .into_iter()
+                .enumerate()
                 {
-                    let hit = &trace.damage[before];
                     assert_eq!(hit.actor, ACTOR);
                     assert_eq!(hit.ability, draw.id.ability);
                     assert_eq!(hit.target, draw.candidates[draw.selected].value);

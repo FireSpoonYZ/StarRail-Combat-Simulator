@@ -376,13 +376,20 @@ type DynamicBuckets<Row> = Shared<FxHashMap<i32, Shared<Vec<Row>>>>;
 /// while preserving `insert((String, i32), f64)` / `get(&(String, i32))` compatibility.
 #[derive(Debug, Clone, Default)]
 pub struct EntityDynMap {
-    by_hash: DynamicBuckets<(String, f64)>,
+    // Frequent writes on a fork should not copy the whole dynamic-value index.
+    shards: [DynamicBuckets<(String, f64)>; 16],
 }
 
 impl EntityDynMap {
     #[inline]
+    fn shard(key_hash: i32) -> usize {
+        // Keep the low bits available for the hash table's own bucket selection.
+        (key_hash as u32 >> 28) as usize
+    }
+
+    #[inline]
     pub fn insert(&mut self, (owner, key_hash): (String, i32), val: f64) -> Option<f64> {
-        let entries = self.by_hash.entry(key_hash).or_default();
+        let entries = self.shards[Self::shard(key_hash)].entry(key_hash).or_default();
         for (o, v) in entries.iter_mut() {
             if *o == owner {
                 let prev = *v;
@@ -396,7 +403,7 @@ impl EntityDynMap {
 
     #[inline]
     pub fn insert_str(&mut self, owner: &str, key_hash: i32, val: f64) -> Option<f64> {
-        let entries = self.by_hash.entry(key_hash).or_default();
+        let entries = self.shards[Self::shard(key_hash)].entry(key_hash).or_default();
         for (o, v) in entries.iter_mut() {
             if o == owner {
                 let prev = *v;
@@ -410,7 +417,7 @@ impl EntityDynMap {
 
     #[inline]
     pub fn get_str(&self, owner: &str, key_hash: i32) -> Option<f64> {
-        let entries = self.by_hash.get(&key_hash)?;
+        let entries = self.get_hash_entries(key_hash)?;
         for (o, v) in entries {
             if o == owner {
                 return Some(*v);
@@ -421,7 +428,7 @@ impl EntityDynMap {
 
     #[inline]
     pub fn remove_str(&mut self, owner: &str, key_hash: i32) -> Option<f64> {
-        let entries = self.by_hash.get_mut(&key_hash)?;
+        let entries = self.shards[Self::shard(key_hash)].get_mut(&key_hash)?;
         if let Some(pos) = entries.iter().position(|(o, _)| o == owner) {
             return Some(entries.swap_remove(pos).1);
         }
@@ -430,12 +437,14 @@ impl EntityDynMap {
 
     #[inline]
     pub fn get_hash_entries(&self, key_hash: i32) -> Option<&[(String, f64)]> {
-        self.by_hash.get(&key_hash).map(|entries| entries.as_slice())
+        self.shards[Self::shard(key_hash)]
+            .get(&key_hash)
+            .map(|entries| entries.as_slice())
     }
 
     #[inline]
     pub fn get(&self, (owner, key_hash): &(String, i32)) -> Option<&f64> {
-        let entries = self.by_hash.get(key_hash)?;
+        let entries = self.get_hash_entries(*key_hash)?;
         for (o, v) in entries {
             if o == owner {
                 return Some(v);
@@ -450,7 +459,7 @@ impl EntityDynMap {
     }
 
     pub fn entries_iter(&self) -> impl Iterator<Item = (&str, i32, f64)> {
-        self.by_hash.iter().flat_map(|(&h, entries)| {
+        self.shards.iter().flatten().flat_map(|(&h, entries)| {
             entries.iter().map(move |(o, v)| (o.as_str(), h, *v))
         })
     }
@@ -482,6 +491,7 @@ fn fork_detaches_dynamic_rows_only_for_the_written_hash() {
     root.entity_dynamics.insert_str("A", 7, 1.0);
     root.entity_dynamics.insert_str("B", 7, 2.0);
     root.entity_dynamics.insert_str("A", 8, 3.0);
+    root.entity_dynamics.insert_str("C", -9, 4.0);
     root.set_equip_dynamic("A".into(), "X".into(), 7, 4.0);
     root.set_equip_dynamic("A".into(), "Y".into(), 7, 5.0);
     root.set_equip_dynamic("A".into(), "X".into(), 8, 6.0);
@@ -490,6 +500,16 @@ fn fork_detaches_dynamic_rows_only_for_the_written_hash() {
         &root.equip_dynamics.0,
         &fork.equip_dynamics.0
     ));
+    let mut ctx = ExecutionContext::new("A", "X");
+    let rule = serde_json::Map::new();
+    fork.write_dynamic_to_target(&rule, &mut ctx, Some("A"), 7, 4.0).unwrap();
+    fork.write_dynamic_to_target(&rule, &mut ctx, Some("B"), 7, 9.0).unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &root.equip_dynamics.0,
+        &fork.equip_dynamics.0
+    ));
+    assert_eq!(fork.entity_dynamics.get_str("B", 7), Some(9.0));
+    let mut fork = root.clone();
     let rows = |world: &BattleWorld, key| {
         world.entity_dynamics.get_hash_entries(key).unwrap().as_ptr()
     };
@@ -501,6 +521,14 @@ fn fork_detaches_dynamic_rows_only_for_the_written_hash() {
     assert_eq!(fork.entity_dynamics.get_str("A", 7), None);
     assert_eq!(fork.entity_dynamics.get_str("B", 7), Some(9.0));
     assert_eq!(rows(&root, 8), rows(&fork, 8));
+    let shard = EntityDynMap::shard(-9);
+    assert!(std::sync::Arc::ptr_eq(
+        &root.entity_dynamics.shards[shard].0,
+        &fork.entity_dynamics.shards[shard].0
+    ));
+    assert_eq!(fork.entity_dynamics.insert_str("C", -9, 5.0), Some(4.0));
+    assert_eq!(root.entity_dynamics[&("C".into(), -9)], 4.0);
+    assert_eq!(fork.entity_dynamics.entries_iter().count(), 3);
     fork.set_equip_dynamic("A".into(), "Y".into(), 7, 10.0);
     assert_eq!(root.get_equip_dynamic("A", "Y", 7), Some(5.0));
     assert_eq!(fork.get_equip_dynamic("A", "Y", 7), Some(10.0));
@@ -734,7 +762,7 @@ pub struct BattleWorld {
     pub avatar_skill_level_dynamics: Shared<FxHashMap<(String, String), (i64, Vec<(i64, Vec<(i32, f64)>)>)>>,
 
     pub static_crazy_ai_behaviors: Shared<FxHashMap<String, Vec<(String, Vec<String>)>>>,
-    pub damage_log: Vec<DamageEventRecord>,
+    pub damage_log: crate::vm::history::History<DamageEventRecord>,
     /// Fast search-only mode: skips allocating/pushing `DamageEventRecord` & `TurnEventRecord`
     /// while updating aggregate score accumulators identically.
     pub score_only: bool,
@@ -763,7 +791,7 @@ pub struct BattleWorld {
     pub continuous_skill_count_baseline: Option<i32>,
     /// `None` retains the legacy unseeded execution path.
     pub free_run_rng_seed: Option<u64>,
-    pub(crate) random: std::cell::RefCell<crate::vm::random::RandomState>,
+    pub(crate) random: std::cell::RefCell<Shared<crate::vm::random::RandomState>>,
     pub track_action_tags: bool,
     pub action_template_tags: Vec<String>,
 }
@@ -998,7 +1026,7 @@ impl BattleWorld {
             skill_param_dyn_bindings: Shared::default(),
             avatar_skill_level_dynamics: Shared::default(),
             static_crazy_ai_behaviors: Shared::default(),
-            damage_log: Vec::new(),
+            damage_log: Default::default(),
             score_only: false,
             score_total_damage: 0.0,
             score_total_hits: 0,

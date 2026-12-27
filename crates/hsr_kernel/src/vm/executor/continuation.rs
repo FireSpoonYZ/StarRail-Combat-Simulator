@@ -39,7 +39,7 @@ enum Frame {
     Compiled(Arc<[CompiledTask]>, usize),
     EndAbility,
     AfterAttack(Box<AfterAttack>),
-    Parent(Box<ExecutionContext>),
+    Parent(Arc<ExecutionContext>),
     EndTemplate(Box<TemplateScope>),
     TargetList(Box<TargetListTail>),
     Listener(Box<ListenerTail>),
@@ -250,7 +250,7 @@ impl AbilityContinuation {
 
     pub(in crate::vm) fn push_parent(&mut self, ctx: &mut ExecutionContext) {
         self.rest
-            .push_back(Frame::Parent(Box::new(std::mem::take(ctx))));
+            .push_back(Frame::Parent(Arc::new(std::mem::take(ctx))));
     }
 
     fn from_result(result: RunResult) -> Result<Option<Self>, String> {
@@ -400,7 +400,7 @@ impl BattleWorld {
                 break;
             }
             match current.rest.pop_front().unwrap() {
-                Frame::Parent(ctx) => current.ctx = ctx,
+                Frame::Parent(ctx) => *current.ctx = Arc::unwrap_or_clone(ctx),
                 Frame::EndAbility => result = self.finish_ability(result, true),
                 Frame::AfterAttack(tail) => {
                     result = self.finish_after_attack(*tail, &mut current.ctx, result)

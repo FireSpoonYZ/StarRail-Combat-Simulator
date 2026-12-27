@@ -78,6 +78,7 @@ fn reject_reused_seeds_and_keep_each_unresolved_run() {
             panic!("{row:?}")
         };
         assert_eq!((row.seed, row.consumed, gap.seed), (seed, 0, seed));
+        assert_eq!(row, &replay_axis(&config, &mut loader, &[], seed).0);
         assert!(gap.prefix.is_empty() && gap.attempted.is_none());
         assert_eq!(gap.config, &config);
         assert!(gap.detail.contains("elationDamage"));
@@ -104,6 +105,68 @@ fn cast(d: &Decision, kind: ActionKind) -> Step {
 }
 
 #[test]
+fn new_compact_keeps_early_setup_gap_sources() {
+    let mut config = input();
+    config.elation_damage = false;
+    let mut loader = GameDataLoader::new_memory();
+    let index = Arc::get_mut(loader.ability_index.as_mut().unwrap()).unwrap();
+    index.symbol_sources.insert("elationDamage".into(), "source".into());
+    let ordinary = Session::new(&config, &mut loader, 71).err().unwrap();
+    let compact = Session::new_compact(&config, loader, 71).err().unwrap();
+    assert_eq!(ordinary, compact);
+    assert_eq!(compact.data_sources["elationDamage"], "source");
+}
+
+#[test]
+#[ignore = "requires the fixed 4.8.0 battle data and a large Rust test stack"]
+fn new_compact_keeps_entry_lookups_and_unregistered_gap_sources() {
+    let data = std::env::var_os("HSR_AXIS_DATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tbg-480"));
+    let mut index = AbilityIndex::load_with_cache(&data, None).unwrap();
+    let insert = "BattleEventAbility_ChallengePeakBattle_CountDown_Insert";
+    assert!(index.get_ability(insert).is_none());
+    index.ingest_json_value("first", &json!({"AbilityList": [{
+        "Name": insert, "Modifiers": {"UnregisteredInner": {}},
+        "DynamicValues": {"Floats": {"-222333444": {
+            "ReadInfo": {"Type": "BattleEvent", "Index": 1}
+        }}}
+    }]}));
+    index.ingest_json_value("second", &json!({"AbilityList": [{"Name":insert}]}));
+    let mut loader = GameDataLoader {
+        tables: hsr_data::ExcelTables::compact(data),
+        ability_index: Some(index.into()),
+    };
+    let config = input();
+    let mut ordinary = Session::new(&config, &mut loader, 71).unwrap();
+    let keys = |s: &Session<'_>| {
+        let bundle = &s.sim.world.bundle;
+        (
+            bundle.abilities.keys().cloned().collect::<Vec<_>>(),
+            bundle.global_modifiers.keys().cloned().collect::<Vec<_>>(),
+            bundle.global_templates.keys().cloned().collect::<Vec<_>>(),
+        )
+    };
+    let registered = keys(&ordinary);
+    let window = ordinary.advance();
+    let expected = observation(&ordinary);
+    drop(ordinary);
+    let mut compact = Session::new_compact(&config, loader, 71).unwrap();
+    assert_eq!(keys(&compact), registered);
+    assert_eq!(compact.index.abilities.len(), registered.0.len());
+    assert!(!compact.index.abilities.contains_key(insert));
+    assert_eq!(
+        compact.sim.world.get_equip_dynamic("BattleEvent_30504", insert, -222333444),
+        Some(3.0)
+    );
+    let gap = compact.gap("test", format!("{insert} UnregisteredInner"), None);
+    assert_eq!(gap.data_sources[insert], "first");
+    assert_eq!(gap.data_sources["UnregisteredInner"], "first");
+    assert_eq!(compact.advance(), window);
+    assert_eq!(observation(&compact), expected);
+}
+
+#[test]
 #[ignore = "requires the fixed 4.8.0 battle data and a large Rust test stack"]
 fn strict_axis_fork_batch_and_replay() {
     let data = std::env::var_os("HSR_AXIS_DATA")
@@ -115,7 +178,8 @@ fn strict_axis_fork_batch_and_replay() {
     let mut root = Session::new(&config, &mut loader, 71).unwrap();
     let first = root.advance();
     let before = observation(&root);
-    let mut automatic = Session::new(&config, &mut loader, 71).unwrap();
+    let prepared = config.prepare(&mut loader).unwrap();
+    let mut automatic = Session::from_prepared(&prepared, 71).unwrap();
     automatic.pause_bounces(true).unwrap();
     automatic.pause_crits(true).unwrap();
     automatic.pause_enemy_targets(true).unwrap();
@@ -221,6 +285,10 @@ fn strict_axis_fork_batch_and_replay() {
     assert_eq!(observation(&root), before);
     let mut legacy = steps[0].clone();
     assert!(legacy.anchor.source.take().is_some());
+    assert!(prepared
+        .verify_axis(std::slice::from_ref(&legacy), &[71], &[99])
+        .unwrap_err()
+        .contains("missing source"));
     assert_eq!(root.submit(&legacy), Err(Reject::WrongAnchor));
     let (diagnosis, migrated) =
         diagnose_legacy_axis(&config, &mut loader, std::slice::from_ref(&legacy), 71);
@@ -291,8 +359,16 @@ fn strict_axis_fork_batch_and_replay() {
         serial.release();
     }
     assert_eq!(observation(&root), before);
-    let seeds = [11, 3301];
+    let seeds = [11, 3301, u64::MAX, 0];
+    assert!(prepared.verify_axis(&steps[..1], &[71], &[11, 71]).is_err());
     let reviews = verify_axis(&config, &mut loader, &steps[..1], &[71, 99], &seeds).unwrap();
+    assert_eq!(reviews.len(), seeds.len());
+    assert_eq!(
+        reviews,
+        prepared
+            .verify_axis(&steps[..1], &[71, 99], &seeds)
+            .unwrap()
+    );
     for (row, seed) in reviews.into_iter().zip(seeds) {
         assert_eq!(row, replay_axis(&config, &mut loader, &steps[..1], seed).0);
     }
@@ -490,11 +566,26 @@ fn check_input_receipts(mut s: Session<'_>) {
     assert_eq!(start, turns[0].dmg_log_end);
 
     let mut direct = s.fork();
+    assert!(Arc::ptr_eq(&direct.bp.0, &s.bp.0));
+    let before = s.trace().bp.to_vec();
     direct.submit(&axis[17]).unwrap();
+    assert!(!Arc::ptr_eq(&direct.bp.0, &s.bp.0));
+    assert_eq!(s.trace().bp, before);
     let next = direct.advance();
+    let mut failed = s.fork();
+    failed.set_random_script(Vec::new()).unwrap();
+    assert!(matches!(failed.submit(&axis[17]), Err(Reject::Gap(_))));
+    let paid = failed.trace().bp.to_vec();
+    assert_eq!(paid.len(), before.len() + 1);
+    assert_eq!(paid.last().unwrap().change, -1);
+    assert!(matches!(failed.advance(), Boundary::Unknown(_)));
+    assert!(failed.submit(&axis[17]).is_err());
+    assert_eq!(failed.trace().bp, paid);
+
     s.pause_random_chances(true).unwrap();
     s.pause_random_configs(true).unwrap();
     let mut receipt = s.submit(&axis[17]).unwrap();
+    assert_eq!(s.trace().bp, paid);
     for phase in [
         ReceiptPhase::BeforeSkill,
         ReceiptPhase::InSkill,
@@ -511,7 +602,10 @@ fn check_input_receipts(mut s: Session<'_>) {
             let Boundary::Chance(point) = s.advance() else {
                 panic!("missing listener or prize draw")
             };
-            receipt = s.resolve_random(&point.id, None).unwrap().unwrap();
+            let paused = s.fork();
+            let resumed = s.resolve_random(&point.id, None).unwrap().unwrap();
+            assert_eq!(paused.trace().receipts.last(), Some(&receipt));
+            receipt = resumed;
         }
     }
     assert_eq!(s.advance(), next);

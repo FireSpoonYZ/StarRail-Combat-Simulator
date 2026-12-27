@@ -403,22 +403,52 @@ pub fn is_prunable_type(t: &str) -> bool {
 }
 
 pub fn prune_task_list(tasks: &[Value]) -> Vec<Value> {
+    pruned_tasks(tasks.to_vec())
+}
+
+fn prune_hook(obj: &mut Map<String, Value>, key: &str) {
+    if let Some(Value::Array(tasks)) = obj.get_mut(key) {
+        *tasks = pruned_tasks(std::mem::take(tasks));
+    }
+}
+
+fn retain_objects(
+    obj: &mut Map<String, Value>,
+    key: &str,
+    mut prune: impl FnMut(&mut Map<String, Value>),
+) {
+    if let Some(Value::Array(items)) = obj.get_mut(key) {
+        items.retain_mut(|item| {
+            let Some(entry) = item.as_object_mut() else {
+                return false;
+            };
+            prune(entry);
+            true
+        });
+    }
+}
+
+pub(crate) fn pruned_tasks(tasks: Vec<Value>) -> Vec<Value> {
     let mut out = Vec::new();
-    for item in tasks {
-        let Some(obj) = item.as_object() else {
+    for mut item in tasks {
+        let Some(obj) = item.as_object_mut() else {
             continue;
         };
         let t = obj.get("$type").and_then(Value::as_str).unwrap_or("");
         if t == "RPG.GameCore.TriggerAnimStateWithMove" {
-            if let Some(Value::Array(events)) = obj.get("EventList") {
-                let mut sorted: Vec<(f64, &Map<String, Value>)> = events
-                    .iter()
-                    .filter_map(|ev| ev.as_object())
+            if let Some(Value::Array(events)) = obj.get_mut("EventList") {
+                let mut sorted: Vec<_> = events
+                    .iter_mut()
+                    .filter_map(Value::as_object_mut)
                     .map(|ev_obj| {
                         let nt_val = ev_obj
                             .get("NormalizedTime")
                             .and_then(|nt| nt.as_object())
-                            .filter(|nt| !nt.get("IsDynamic").and_then(Value::as_bool).unwrap_or(false))
+                            .filter(|nt| {
+                                !nt.get("IsDynamic")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false)
+                            })
                             .and_then(|nt| nt.get("FixedValue"))
                             .and_then(|fv| fv.get("Value"))
                             .and_then(Value::as_f64)
@@ -428,8 +458,8 @@ pub fn prune_task_list(tasks: &[Value]) -> Vec<Value> {
                     .collect();
                 sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
                 for (_, ev_obj) in sorted {
-                    if let Some(Value::Array(tl)) = ev_obj.get("TaskList") {
-                        out.extend(prune_task_list(tl));
+                    if let Some(Value::Array(tl)) = ev_obj.remove("TaskList") {
+                        out.extend(pruned_tasks(tl));
                     }
                 }
             }
@@ -438,7 +468,6 @@ pub fn prune_task_list(tasks: &[Value]) -> Vec<Value> {
         if is_prunable_type(t) {
             continue;
         }
-        let mut cloned = obj.clone();
         for key in [
             "TaskList",
             "SuccessTaskList",
@@ -452,138 +481,68 @@ pub fn prune_task_list(tasks: &[Value]) -> Vec<Value> {
             "OnSuccess",
             "OnFail",
         ] {
-            if let Some(Value::Array(arr)) = cloned.get(key) {
-                let pruned = prune_task_list(arr);
-                cloned.insert(key.to_string(), Value::Array(pruned));
-            }
+            prune_hook(obj, key);
         }
-        for ckey in ["CaseList", "CaseTaskList"] {
-            if let Some(Value::Array(cases)) = cloned.get(ckey) {
-                let new_cases: Vec<Value> = cases
-                    .iter()
-                    .filter_map(|c| {
-                        let c_obj = c.as_object()?;
-                        let mut nc = c_obj.clone();
-                        if let Some(Value::Array(tl)) = nc.get("TaskList") {
-                            nc.insert("TaskList".to_string(), Value::Array(prune_task_list(tl)));
-                        }
-                        Some(Value::Object(nc))
-                    })
-                    .collect();
-                cloned.insert(ckey.to_string(), Value::Array(new_cases));
-            }
+        for key in ["CaseList", "CaseTaskList"] {
+            retain_objects(obj, key, |entry| prune_hook(entry, "TaskList"));
         }
-        out.push(Value::Object(cloned));
+        out.push(item);
     }
     out
 }
 
-pub fn prune_modifier_value(mod_val: &Value) -> Value {
-    let Some(obj) = mod_val.as_object() else {
-        return mod_val.clone();
-    };
-    let mut cloned = obj.clone();
-    if let Some(Value::Array(cbs)) = cloned.get("_CallbackList") {
-        let new_cbs: Vec<Value> = cbs
-            .iter()
-            .filter_map(|entry| {
-                let e_obj = entry.as_object()?;
-                let mut ne = e_obj.clone();
-                let cc = ne
-                    .get("CallbackConfig")
-                    .and_then(Value::as_array)
-                    .map(|a| prune_task_list(a))
-                    .unwrap_or_default();
-                ne.insert("CallbackConfig".to_string(), Value::Array(cc));
-                Some(Value::Object(ne))
-            })
-            .collect();
-        cloned.insert("_CallbackList".to_string(), Value::Array(new_cbs));
-    }
-    if let Some(Value::Array(tpls)) = cloned.get("TaskListTemplate") {
-        let new_tpls: Vec<Value> = tpls
-            .iter()
-            .filter_map(|tpl| {
-                let t_obj = tpl.as_object()?;
-                let mut nt = t_obj.clone();
-                let tl = nt
-                    .get("TaskList")
-                    .and_then(Value::as_array)
-                    .map(|a| prune_task_list(a))
-                    .unwrap_or_default();
-                nt.insert("TaskList".to_string(), Value::Array(tl));
-                Some(Value::Object(nt))
-            })
-            .collect();
-        cloned.insert("TaskListTemplate".to_string(), Value::Array(new_tpls));
-    }
-    for prop_key in ["OnAbilityPropertyChange", "OnDynamicValueChange"] {
-        if let Some(Value::Array(apc_list)) = cloned.get(prop_key) {
-            let new_list: Vec<Value> = apc_list
-                .iter()
-                .filter_map(|apc| {
-                    let a_obj = apc.as_object()?;
-                    let mut na = a_obj.clone();
-                    if let Some(Value::Array(ranges)) = na.get("Ranges") {
-                        let new_ranges: Vec<Value> = ranges
-                            .iter()
-                            .filter_map(|rng| {
-                                let r_obj = rng.as_object()?;
-                                let mut nr = r_obj.clone();
-                                for hook in ["OnEnterRange", "OnExitRange", "OnChange"] {
-                                    if let Some(Value::Array(arr)) = nr.get(hook) {
-                                        nr.insert(hook.to_string(), Value::Array(prune_task_list(arr)));
-                                    }
-                                }
-                                Some(Value::Object(nr))
-                            })
-                            .collect();
-                        na.insert("Ranges".to_string(), Value::Array(new_ranges));
-                    }
-                    Some(Value::Object(na))
-                })
-                .collect();
-            cloned.insert(prop_key.to_string(), Value::Array(new_list));
+// Unlike optional hooks, template and callback entries always have a task array.
+fn prune_entries(obj: &mut Map<String, Value>, key: &str, hook: &str) {
+    retain_objects(obj, key, |entry| {
+        if let Some(Value::Array(tasks)) = entry.get_mut(hook) {
+            *tasks = pruned_tasks(std::mem::take(tasks));
+        } else {
+            entry.insert(hook.into(), Value::Array(Vec::new()));
         }
+    });
+}
+
+pub fn prune_modifier_value(mod_val: &Value) -> Value {
+    let mut result = mod_val.clone();
+    prune_modifier(&mut result);
+    result
+}
+
+pub(crate) fn prune_modifier(value: &mut Value) {
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    prune_entries(obj, "_CallbackList", "CallbackConfig");
+    prune_entries(obj, "TaskListTemplate", "TaskList");
+    for key in ["OnAbilityPropertyChange", "OnDynamicValueChange"] {
+        retain_objects(obj, key, |entry| {
+            retain_objects(entry, "Ranges", |range| {
+                for hook in ["OnEnterRange", "OnExitRange", "OnChange"] {
+                    prune_hook(range, hook);
+                }
+            });
+        });
     }
-    Value::Object(cloned)
 }
 
 pub fn prune_ability_value(ab_val: &Value) -> Value {
-    let Some(obj) = ab_val.as_object() else {
-        return ab_val.clone();
+    let mut result = ab_val.clone();
+    prune_ability(&mut result);
+    result
+}
+
+pub(crate) fn prune_ability(value: &mut Value) {
+    let Some(obj) = value.as_object_mut() else {
+        return;
     };
-    let mut cloned = obj.clone();
     for hook in ["OnStart", "OnAdd"] {
-        if let Some(Value::Array(arr)) = cloned.get(hook) {
-            cloned.insert(hook.to_string(), Value::Array(prune_task_list(arr)));
-        }
+        prune_hook(obj, hook);
     }
-    if let Some(Value::Array(tpls)) = cloned.get("TaskListTemplate") {
-        let new_tpls: Vec<Value> = tpls
-            .iter()
-            .filter_map(|tpl| {
-                let t_obj = tpl.as_object()?;
-                let mut nt = t_obj.clone();
-                let tl = nt
-                    .get("TaskList")
-                    .and_then(Value::as_array)
-                    .map(|a| prune_task_list(a))
-                    .unwrap_or_default();
-                nt.insert("TaskList".to_string(), Value::Array(tl));
-                Some(Value::Object(nt))
-            })
-            .collect();
-        cloned.insert("TaskListTemplate".to_string(), Value::Array(new_tpls));
+    prune_entries(obj, "TaskListTemplate", "TaskList");
+    if let Some(Value::Object(mods)) = obj.get_mut("Modifiers") {
+        mods.retain(|_, modifier| {
+            prune_modifier(modifier);
+            modifier.is_object()
+        });
     }
-    if let Some(Value::Object(mods)) = cloned.get("Modifiers") {
-        let mut new_mods = Map::with_capacity(mods.len());
-        for (name, m) in mods {
-            if m.is_object() {
-                new_mods.insert(name.clone(), prune_modifier_value(m));
-            }
-        }
-        cloned.insert("Modifiers".to_string(), Value::Object(new_mods));
-    }
-    Value::Object(cloned)
 }

@@ -1,14 +1,15 @@
 //! Pre-compiled IR for official `ConfigAbility` & `Modifiers` JSON definitions.
 //!
 //! Decodes all `PostfixExpr` bytecodes, `DynamicKey` hashes, `Stacking` enums,
-//! `_CallbackList` priority indices, and range-watcher configs ONCE at load time
-//! so the battle loop performs zero JSON parsing or base64 decoding.
+//! `_CallbackList` priority indices, and range-watcher configs once per definition.
+//! Indexed battles defer that work until a definition is actually used.
 
 use crate::expr::{dotnet_hash, eval_compiled_expr, CompiledPostfixExpr};
+use hsr_data::AbilityIndex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, RwLock};
 
 /// Pre-compiled representation of an official `DynamicFloat` / `FixedValue` / `PostfixExpr`.
 #[derive(Debug, Clone)]
@@ -2052,26 +2053,143 @@ pub fn compile_task_list(tasks: &[Value]) -> Arc<[CompiledTask]> {
     Arc::from(compiled)
 }
 
+// A name and numeric ID can reference the same immutable slot. Lazy callbacks only
+// compile data, never execute tasks or perform recursive lookups into the bundle.
+type Definition<T> = Arc<LazyLock<Arc<T>, Box<dyn FnOnce() -> Arc<T> + Send + Sync>>>;
+
+fn deferred<T>(load: impl FnOnce() -> Arc<T> + Send + Sync + 'static) -> Definition<T> {
+    Arc::new(LazyLock::new(Box::new(load)))
+}
+
+fn ready<T: Send + Sync + 'static>(value: T) -> Definition<T> {
+    let slot = deferred(move || Arc::new(value));
+    LazyLock::force(&slot);
+    slot
+}
+
+#[inline]
+fn resolve<T>(slot: &Definition<T>) -> &T {
+    slot
+}
+
+/// Name index for battle definitions. Key queries never trigger compilation.
+#[derive(Debug, Clone, Default)]
+pub struct DefinitionMap<T> {
+    slots: FxHashMap<String, Definition<T>>,
+}
+
+impl<T> DefinitionMap<T> {
+    #[inline]
+    pub fn get(&self, name: &str) -> Option<&T> {
+        self.slots.get(name).map(resolve)
+    }
+
+    pub fn contains_key(&self, name: &str) -> bool {
+        self.slots.contains_key(name)
+    }
+
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    pub fn keys(&self) -> impl ExactSizeIterator<Item = &String> {
+        self.slots.keys()
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&String, &T)> {
+        self.slots.iter().map(|(name, slot)| (name, resolve(slot)))
+    }
+
+    pub fn values(&self) -> impl ExactSizeIterator<Item = &T> {
+        self.slots.values().map(resolve)
+    }
+}
+
+impl<'a, T> IntoIterator for &'a DefinitionMap<T> {
+    type Item = (&'a String, &'a T);
+    type IntoIter = Box<dyn Iterator<Item = Self::Item> + 'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        Box::new(self.iter())
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> DefinitionMap<T> {
+    pub fn insert(&mut self, name: String, value: T) -> Option<T> {
+        self.slots
+            .insert(name, ready(value))
+            .map(|d| resolve(&d).clone())
+    }
+
+    pub fn remove(&mut self, name: &str) -> Option<T> {
+        self.slots.remove(name).map(|d| resolve(&d).clone())
+    }
+}
+
+impl<T> std::ops::Index<&str> for DefinitionMap<T> {
+    type Output = T;
+    fn index(&self, name: &str) -> &T {
+        &self.slots[name]
+    }
+}
+
+#[derive(Debug, Default)]
+struct DeferredPostfix {
+    entries: FxHashMap<usize, Arc<CompiledPostfixExpr>>,
+    // Pin only indexed allocations from the original slots. Even after an explicit
+    // override, no address can be reused for a different expression in a cloned bundle.
+    owners: Vec<Arc<dyn std::fmt::Debug + Send + Sync>>,
+}
+
+fn indexed<T: std::fmt::Debug + Send + Sync + 'static>(
+    cache: &Arc<RwLock<DeferredPostfix>>,
+    load: impl FnOnce() -> T + Send + Sync + 'static,
+    index: fn(&T, &mut FxHashMap<usize, CompiledPostfixExpr>),
+) -> Definition<T> {
+    let cache = cache.clone();
+    deferred(move || {
+        let owner = Arc::new(load());
+        let mut compiled = FxHashMap::default();
+        index(&owner, &mut compiled);
+        if !compiled.is_empty() {
+            let mut cache = cache.write().unwrap();
+            cache.owners.push(owner.clone());
+            cache
+                .entries
+                .extend(compiled.into_iter().map(|(k, v)| (k, Arc::new(v))));
+        }
+        owner
+    })
+}
+
 /// Registry of all compiled abilities, global modifiers, and global templates for a battle simulation.
 #[derive(Debug, Default)]
 pub struct CompiledAbilityBundle {
-    pub abilities: FxHashMap<String, AbilityDef>,
-    pub global_modifiers: FxHashMap<String, ModifierDef>,
-    pub global_templates: FxHashMap<String, Arc<[Value]>>,
-    pub compiled_global_templates: FxHashMap<String, Arc<[CompiledTask]>>,
+    pub abilities: DefinitionMap<AbilityDef>,
+    pub global_modifiers: DefinitionMap<ModifierDef>,
+    pub global_templates: DefinitionMap<Arc<[Value]>>,
+    pub compiled_global_templates: DefinitionMap<Arc<[CompiledTask]>>,
     pub global_target_aliases: FxHashMap<String, Value>,
     pub global_alias_shadows_atomic: bool,
     pub modifier_status_types: FxHashMap<String, String>,
     pub modifier_can_dispel: FxHashMap<String, bool>,
     modifier_index: FxHashMap<String, String>,
-    modifier_flat: FxHashMap<String, Option<(u32, Arc<ModifierDef>)>>,
-    modifier_defs_by_id: Vec<Arc<ModifierDef>>,
+    modifier_flat: FxHashMap<String, Option<(u32, Definition<ModifierDef>)>>,
+    modifier_defs_by_id: Vec<Definition<ModifierDef>>,
     modifier_id_by_ab_mod: FxHashMap<(String, String), u32>,
     global_modifier_ids: FxHashMap<String, u32>,
     flat_ability_count: usize,
     flat_global_count: usize,
     template_index: FxHashMap<String, String>,
     pub postfix_cache: FxHashMap<usize, CompiledPostfixExpr>,
+    // Direct edits to a public map bypass load_*; keep every cached address valid
+    // until the next rebuild even when a caller has removed its original slot.
+    postfix_owners: Vec<Arc<dyn std::fmt::Debug + Send + Sync>>,
+    deferred_postfix: Arc<RwLock<DeferredPostfix>>,
 }
 
 impl Clone for CompiledAbilityBundle {
@@ -2094,9 +2212,30 @@ impl Clone for CompiledAbilityBundle {
             flat_global_count: self.flat_global_count,
             template_index: self.template_index.clone(),
             postfix_cache: FxHashMap::default(),
+            postfix_owners: Vec::new(),
+            deferred_postfix: self.deferred_postfix.clone(),
         };
-        cloned.rebuild_ptr_caches();
+        cloned.rebuild_loaded_caches(false);
         cloned
+    }
+}
+
+fn cache_slot<T: std::fmt::Debug + Send + Sync + 'static>(
+    slot: &Definition<T>,
+    force: bool,
+    cache: &mut FxHashMap<usize, CompiledPostfixExpr>,
+    owners: &mut Vec<Arc<dyn std::fmt::Debug + Send + Sync>>,
+    index: fn(&T, &mut FxHashMap<usize, CompiledPostfixExpr>),
+) {
+    if force {
+        LazyLock::force(slot);
+    }
+    if let Some(owner) = LazyLock::get(slot) {
+        let before = cache.len();
+        index(owner, cache);
+        if cache.len() != before {
+            owners.push(owner.clone());
+        }
     }
 }
 
@@ -2242,42 +2381,159 @@ fn index_modifier_caches(
     }
 }
 
+fn index_ability_caches(def: &AbilityDef, cache: &mut FxHashMap<usize, CompiledPostfixExpr>) {
+    index_slice_postfix(&def.on_start, cache);
+    index_slice_postfix(&def.on_add, cache);
+    index_slice_postfix(&def.on_insert_abort, cache);
+    index_compiled_slice_postfix(&def.compiled_on_start, cache);
+    index_compiled_slice_postfix(&def.compiled_on_add, cache);
+    index_compiled_slice_postfix(&def.compiled_on_insert_abort, cache);
+    for t in def.task_list_templates.values() {
+        index_slice_postfix(t, cache);
+    }
+    for t in def.compiled_templates.values() {
+        index_compiled_slice_postfix(t, cache);
+    }
+    for mdef in def.modifiers.values() {
+        index_modifier_caches(mdef, cache);
+    }
+}
+
 impl CompiledAbilityBundle {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Rebuild all pointer-keyed caches from live `Arc<[Value]>` / `Arc<[CompiledTask]>` / `Box<ModifierDef>` storage.
+    /// Register the exact closure and the first owner's templates before any worker can
+    /// request a definition. All slots hold the immutable index from this build only.
+    pub(crate) fn load_index(&mut self, index: &Arc<AbilityIndex>, names: &[String]) {
+        for name in names {
+            let Some(json) = index.get_ability(name) else {
+                continue;
+            };
+            let source = index.clone();
+            let ability_name = name.clone();
+            let ability = indexed(
+                &self.deferred_postfix,
+                move || AbilityDef::from_json(&ability_name, &source.abilities[&ability_name]),
+                index_ability_caches,
+            );
+            if let Some(mods) = json.get("Modifiers").and_then(Value::as_object) {
+                // Match AbilityDef::from_json's hash insertion/iteration order for numeric IDs.
+                let mut keys = FxHashSet::default();
+                for key in mods.keys() {
+                    keys.insert(key);
+                }
+                for key in keys {
+                    let source = ability.clone();
+                    let mname = key.clone();
+                    let modifier = indexed(
+                        &self.deferred_postfix,
+                        move || source.modifiers[&mname].clone(),
+                        index_modifier_caches,
+                    );
+                    self.register_modifier(name, key, modifier);
+                }
+            }
+            if let Some(templates) = json.get("TaskListTemplate").and_then(Value::as_array) {
+                for tpl in templates {
+                    if let Some(key) = tpl
+                        .get("Name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.template_index
+                            .entry(key.to_owned())
+                            .or_insert_with(|| name.clone());
+                    }
+                }
+            }
+            self.abilities.slots.insert(name.clone(), ability);
+        }
+        self.flat_ability_count = self.abilities.len();
+        for key in index.global_templates.keys() {
+            let name = key.clone();
+            let source = index.clone();
+            let raw = indexed(
+                &self.deferred_postfix,
+                move || Arc::<[Value]>::from(source.global_templates[&name].as_slice()),
+                |tasks, cache| index_slice_postfix(tasks, cache),
+            );
+            self.global_templates.slots.insert(key.clone(), raw.clone());
+            let compiled = indexed(
+                &self.deferred_postfix,
+                move || compile_task_list(&raw),
+                |tasks, cache| index_compiled_slice_postfix(tasks, cache),
+            );
+            self.compiled_global_templates
+                .slots
+                .insert(key.clone(), compiled);
+        }
+        for (name, value) in &index.global_target_aliases {
+            self.load_global_target_alias_value(name, value);
+        }
+        for key in index.global_modifiers.keys() {
+            let name = key.clone();
+            let source = index.clone();
+            let slot = indexed(
+                &self.deferred_postfix,
+                move || ModifierDef::from_json(&name, &source.global_modifiers[&name]),
+                index_modifier_caches,
+            );
+            self.register_global_modifier(key, slot);
+        }
+    }
+
+    pub(crate) fn with_postfix<R>(
+        &self,
+        expr: &Value,
+        eval: impl FnOnce(&CompiledPostfixExpr) -> R,
+    ) -> Option<R> {
+        let ptr = expr as *const Value as usize;
+        if let Some(pe) = self.postfix_cache.get(&ptr) {
+            return Some(eval(pe));
+        }
+        // Never hold the read lock during evaluation: resolving a hash may load another slot.
+        let pe = self
+            .deferred_postfix
+            .read()
+            .unwrap()
+            .entries
+            .get(&ptr)?
+            .clone();
+        Some(eval(&pe))
+    }
+
+    /// Materialize all definitions and rebuild the public pointer cache from live storage.
     pub fn rebuild_ptr_caches(&mut self) {
+        self.rebuild_loaded_caches(true);
+    }
+
+    fn rebuild_loaded_caches(&mut self, force: bool) {
         self.postfix_cache.clear();
-        for ab in self.abilities.values() {
-            index_slice_postfix(&ab.on_start, &mut self.postfix_cache);
-            index_slice_postfix(&ab.on_add, &mut self.postfix_cache);
-            index_slice_postfix(&ab.on_insert_abort, &mut self.postfix_cache);
-            index_compiled_slice_postfix(&ab.compiled_on_start, &mut self.postfix_cache);
-            index_compiled_slice_postfix(&ab.compiled_on_add, &mut self.postfix_cache);
-            index_compiled_slice_postfix(&ab.compiled_on_insert_abort, &mut self.postfix_cache);
-            for t in ab.task_list_templates.values() {
-                index_slice_postfix(t, &mut self.postfix_cache);
-            }
-            for t in ab.compiled_templates.values() {
-                index_compiled_slice_postfix(t, &mut self.postfix_cache);
-            }
-            for mdef in ab.modifiers.values() {
-                index_modifier_caches(mdef, &mut self.postfix_cache);
-            }
+        self.postfix_owners.clear();
+        let cache = &mut self.postfix_cache;
+        let owners = &mut self.postfix_owners;
+        for slot in self.abilities.slots.values() {
+            cache_slot(slot, force, cache, owners, index_ability_caches);
         }
-        for mdef in self.global_modifiers.values() {
-            index_modifier_caches(mdef, &mut self.postfix_cache);
+        for slot in self
+            .global_modifiers
+            .slots
+            .values()
+            .chain(&self.modifier_defs_by_id)
+        {
+            cache_slot(slot, force, cache, owners, index_modifier_caches);
         }
-        for def in &self.modifier_defs_by_id {
-            index_modifier_caches(def, &mut self.postfix_cache);
+        for slot in self.global_templates.slots.values() {
+            cache_slot(slot, force, cache, owners, |tasks, cache| {
+                index_slice_postfix(tasks, cache)
+            });
         }
-        for tasks in self.global_templates.values() {
-            index_slice_postfix(tasks, &mut self.postfix_cache);
-        }
-        for tasks in self.compiled_global_templates.values() {
-            index_compiled_slice_postfix(tasks, &mut self.postfix_cache);
+        for slot in self.compiled_global_templates.slots.values() {
+            cache_slot(slot, force, cache, owners, |tasks, cache| {
+                index_compiled_slice_postfix(tasks, cache)
+            });
         }
     }
 
@@ -2289,22 +2545,7 @@ impl CompiledAbilityBundle {
     }
 
     pub fn load_ability_value(&mut self, name: &str, val: &Value) {
-        let def = AbilityDef::from_json(name, val);
-        index_slice_postfix(&def.on_start, &mut self.postfix_cache);
-        index_slice_postfix(&def.on_add, &mut self.postfix_cache);
-        index_slice_postfix(&def.on_insert_abort, &mut self.postfix_cache);
-        index_compiled_slice_postfix(&def.compiled_on_start, &mut self.postfix_cache);
-        index_compiled_slice_postfix(&def.compiled_on_add, &mut self.postfix_cache);
-        index_compiled_slice_postfix(&def.compiled_on_insert_abort, &mut self.postfix_cache);
-        for t in def.task_list_templates.values() {
-            index_slice_postfix(t, &mut self.postfix_cache);
-        }
-        for t in def.compiled_templates.values() {
-            index_compiled_slice_postfix(t, &mut self.postfix_cache);
-        }
-        for mdef in def.modifiers.values() {
-            index_modifier_caches(mdef, &mut self.postfix_cache);
-        }
+        let def = ready(AbilityDef::from_json(name, val));
         let is_new_ability = !self.abilities.contains_key(name);
         if let Some(prev_ab) = self.abilities.get(name) {
             for old_m in prev_ab.modifiers.keys() {
@@ -2316,53 +2557,76 @@ impl CompiledAbilityBundle {
             }
         }
         for (mname, mdef) in &def.modifiers {
-            let key = (name.to_string(), mname.clone());
-            let arc_def = Arc::new(mdef.clone());
-            index_modifier_caches(&arc_def, &mut self.postfix_cache);
-            let def_id = if let Some(&existing_id) = self.modifier_id_by_ab_mod.get(&key) {
-                if let Some(slot) = self.modifier_defs_by_id.get_mut(existing_id as usize) {
-                    *slot = Arc::clone(&arc_def);
-                }
-                existing_id
-            } else {
-                let id = self.modifier_defs_by_id.len() as u32;
-                self.modifier_defs_by_id.push(Arc::clone(&arc_def));
-                self.modifier_id_by_ab_mod.insert(key, id);
-                id
-            };
-            let prev_owner = self.modifier_index.get(mname).map(String::as_str);
-            match prev_owner {
-                None => {
-                    // Ability modifier shadows any global modifier with the same name.
-                    self.modifier_index.insert(mname.clone(), name.to_string());
-                    self.modifier_flat
-                        .insert(mname.clone(), Some((def_id, arc_def)));
-                }
-                Some(owner) if owner == name => {
-                    // Reloading the same ability: keep unique if not already marked ambiguous.
-                    if let Some(slot) = self.modifier_flat.get_mut(mname) {
-                        if slot.is_some() {
-                            *slot = Some((def_id, arc_def));
-                        }
-                    } else {
-                        self.modifier_flat
-                            .insert(mname.clone(), Some((def_id, arc_def)));
-                    }
-                }
-                Some(_) => {
-                    // Defined in multiple abilities: fall back to exact multi-step lookup.
-                    self.modifier_flat.insert(mname.clone(), None);
-                }
+            let arc_def = ready(mdef.clone());
+            if is_new_ability {
+                cache_slot(
+                    &arc_def,
+                    false,
+                    &mut self.postfix_cache,
+                    &mut self.postfix_owners,
+                    index_modifier_caches,
+                );
             }
+            self.register_modifier(name, mname, arc_def);
         }
         for tname in def.task_list_templates.keys() {
             self.template_index
                 .entry(tname.clone())
                 .or_insert_with(|| name.to_string());
         }
-        self.abilities.insert(name.to_string(), def);
         if is_new_ability {
+            cache_slot(
+                &def,
+                false,
+                &mut self.postfix_cache,
+                &mut self.postfix_owners,
+                index_ability_caches,
+            );
             self.flat_ability_count += 1;
+        }
+        self.abilities.slots.insert(name.to_string(), def);
+        if !is_new_ability {
+            self.rebuild_loaded_caches(false);
+        }
+    }
+
+    fn register_modifier(&mut self, name: &str, mname: &str, arc_def: Definition<ModifierDef>) {
+        let key = (name.to_string(), mname.to_owned());
+        let def_id = if let Some(&existing_id) = self.modifier_id_by_ab_mod.get(&key) {
+            if let Some(slot) = self.modifier_defs_by_id.get_mut(existing_id as usize) {
+                *slot = Arc::clone(&arc_def);
+            }
+            existing_id
+        } else {
+            let id = self.modifier_defs_by_id.len() as u32;
+            self.modifier_defs_by_id.push(Arc::clone(&arc_def));
+            self.modifier_id_by_ab_mod.insert(key, id);
+            id
+        };
+        let prev_owner = self.modifier_index.get(mname).map(String::as_str);
+        match prev_owner {
+            None => {
+                // Ability modifier shadows any global modifier with the same name.
+                self.modifier_index
+                    .insert(mname.to_owned(), name.to_string());
+                self.modifier_flat
+                    .insert(mname.to_owned(), Some((def_id, arc_def)));
+            }
+            Some(owner) if owner == name => {
+                // Reloading the same ability: keep unique if not already marked ambiguous.
+                if let Some(slot) = self.modifier_flat.get_mut(mname) {
+                    if slot.is_some() {
+                        *slot = Some((def_id, arc_def));
+                    }
+                } else {
+                    self.modifier_flat
+                        .insert(mname.to_owned(), Some((def_id, arc_def)));
+                }
+            }
+            Some(_) => {
+                // Defined in multiple abilities: fall back to exact multi-step lookup.
+                self.modifier_flat.insert(mname.to_owned(), None);
+            }
         }
     }
 
@@ -2374,11 +2638,25 @@ impl CompiledAbilityBundle {
     }
 
     pub fn load_global_modifier_value(&mut self, name: &str, val: &Value) {
-        let def = ModifierDef::from_json(name, val);
-        index_modifier_caches(&def, &mut self.postfix_cache);
+        let def = ready(ModifierDef::from_json(name, val));
+        let replacing = self.global_modifiers.contains_key(name);
+        if !replacing {
+            cache_slot(
+                &def,
+                false,
+                &mut self.postfix_cache,
+                &mut self.postfix_owners,
+                index_modifier_caches,
+            );
+        }
+        self.register_global_modifier(name, def);
+        if replacing {
+            self.rebuild_loaded_caches(false);
+        }
+    }
+
+    fn register_global_modifier(&mut self, name: &str, arc_def: Definition<ModifierDef>) {
         let is_new_global = !self.global_modifiers.contains_key(name);
-        let arc_def = Arc::new(def.clone());
-        index_modifier_caches(&arc_def, &mut self.postfix_cache);
         let def_id = if let Some(&existing_id) = self.global_modifier_ids.get(name) {
             if let Some(slot) = self.modifier_defs_by_id.get_mut(existing_id as usize) {
                 *slot = Arc::clone(&arc_def);
@@ -2392,9 +2670,11 @@ impl CompiledAbilityBundle {
         };
         if !self.modifier_index.contains_key(name) {
             self.modifier_flat
-                .insert(name.to_string(), Some((def_id, arc_def)));
+                .insert(name.to_string(), Some((def_id, arc_def.clone())));
         }
-        self.global_modifiers.insert(name.to_string(), def);
+        self.global_modifiers
+            .slots
+            .insert(name.to_string(), arc_def);
         if is_new_global {
             self.flat_global_count += 1;
         }
@@ -2408,30 +2688,46 @@ impl CompiledAbilityBundle {
     }
 
     pub fn load_global_template_slice(&mut self, name: &str, tasks: &[Value]) {
-        let tasks_arc: Arc<[Value]> = Arc::from(tasks);
-        let compiled = compile_task_list(&tasks_arc);
-        index_slice_postfix(&tasks_arc, &mut self.postfix_cache);
-        index_compiled_slice_postfix(&compiled, &mut self.postfix_cache);
+        let raw = ready(Arc::<[Value]>::from(tasks));
+        let compiled = ready(compile_task_list(&raw));
+        let replacing = self.global_templates.contains_key(name)
+            || self.compiled_global_templates.contains_key(name);
+        if !replacing {
+            cache_slot(
+                &raw,
+                false,
+                &mut self.postfix_cache,
+                &mut self.postfix_owners,
+                |tasks, cache| index_slice_postfix(tasks, cache),
+            );
+            cache_slot(
+                &compiled,
+                false,
+                &mut self.postfix_cache,
+                &mut self.postfix_owners,
+                |tasks, cache| index_compiled_slice_postfix(tasks, cache),
+            );
+        }
         self.compiled_global_templates
-            .insert(name.to_string(), compiled);
-        self.global_templates.insert(name.to_string(), tasks_arc);
+            .slots
+            .insert(name.to_owned(), compiled);
+        self.global_templates.slots.insert(name.to_owned(), raw);
+        if replacing {
+            self.rebuild_loaded_caches(false);
+        }
     }
 
     pub fn load_global_template_value(&mut self, name: &str, val: &Value) {
-        let tasks: Arc<[Value]> = match val {
-            Value::Array(arr) => Arc::from(arr.as_slice()),
+        let tasks = match val {
+            Value::Array(arr) => arr.as_slice(),
             Value::Object(m) => m
                 .get("TaskList")
                 .and_then(Value::as_array)
-                .map(|a| Arc::from(a.as_slice()))
-                .unwrap_or_else(|| Arc::from([])),
-            _ => Arc::from([]),
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+            _ => &[],
         };
-        let compiled = compile_task_list(&tasks);
-        index_slice_postfix(&tasks, &mut self.postfix_cache);
-        index_compiled_slice_postfix(&compiled, &mut self.postfix_cache);
-        self.compiled_global_templates.insert(name.to_string(), compiled);
-        self.global_templates.insert(name.to_string(), tasks);
+        self.load_global_template_slice(name, tasks);
     }
 
     pub fn load_global_target_alias_json(&mut self, name: &str, json_str: &str) -> Result<(), String> {
@@ -2542,7 +2838,7 @@ impl CompiledAbilityBundle {
     pub fn get_modifier_by_id(&self, def_id: u32) -> Option<&ModifierDef> {
         self.modifier_defs_by_id
             .get(def_id as usize)
-            .map(Arc::as_ref)
+            .map(resolve)
     }
 
     #[inline]
@@ -2722,6 +3018,116 @@ impl CompiledAbilityBundle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clone_and_overrides_only_reindex_live_definitions() {
+        let mut data = AbilityIndex::default();
+        data.abilities
+            .insert("untouched".into(), serde_json::json!({}));
+        let mut bundle = CompiledAbilityBundle::new();
+        bundle.load_index(&Arc::new(data), &["untouched".into()]);
+        let expr = serde_json::json!({"PostfixExpr": {"OpCodes": "AAAR", "FixedValues": [3]}});
+        bundle.load_global_template_slice("T", std::slice::from_ref(&expr));
+        let original = bundle.clone();
+        assert!(!original.postfix_cache.is_empty());
+        bundle.load_global_template_slice("T", &[]);
+        assert!(bundle.postfix_cache.is_empty());
+        assert!(bundle.clone().postfix_cache.is_empty());
+        let raw = &original.global_templates["T"][0]["PostfixExpr"];
+        assert_eq!(
+            original.with_postfix(raw, |pe| pe.fixed_values[0]),
+            Some(3.0)
+        );
+
+        bundle.load_global_template_slice("T", &[expr]);
+        bundle.global_templates.remove("T");
+        bundle.compiled_global_templates.remove("T");
+        assert!(bundle.clone().postfix_cache.is_empty());
+        assert!(LazyLock::get(&bundle.abilities.slots["untouched"]).is_none());
+    }
+
+    #[test]
+    fn indexed_definitions_preserve_registration_order_and_snapshot() {
+        use serde_json::json;
+        let mut data = AbilityIndex::default();
+        for name in ["B", "A", "outside"] {
+            data.abilities.insert(name.into(), json!({
+                "Modifiers": {"shared": {"StatusType": name}, "x": {}, "y": {}, "z": {}, "w": {}},
+                "TaskListTemplate": [{"Name": "local", "TaskList": [name]}]
+            }));
+        }
+        data.global_modifiers
+            .insert("shared".into(), json!({"StatusType": "global"}));
+        data.global_modifiers
+            .insert("other".into(), json!({"StatusType": "old"}));
+        data.global_templates.insert(
+            "global".into(),
+            vec![json!({
+                "PostfixExpr": {"OpCodes": "AAAR", "FixedValues": [3]}
+            })],
+        );
+        let mut index = Arc::new(data);
+        let names = ["B", "missing", "A"].map(str::to_owned);
+        let mut eager = CompiledAbilityBundle::new();
+        let mut bundle = CompiledAbilityBundle::new();
+        for name in &names {
+            if let Some(value) = index.get_ability(name) {
+                eager.load_ability_value(name, value);
+            }
+        }
+        for (name, value) in &index.global_modifiers {
+            eager.load_global_modifier_value(name, value);
+        }
+        bundle.load_index(&index, &names);
+        assert_eq!(bundle.modifier_id_by_ab_mod, eager.modifier_id_by_ab_mod);
+        assert_eq!(bundle.global_modifier_ids, eager.global_modifier_ids);
+        assert!(bundle.abilities.keys().eq(eager.abilities.keys()));
+        assert!(!bundle.abilities.contains_key("missing"));
+        assert!(!bundle.abilities.contains_key("outside"));
+        assert!(bundle
+            .abilities
+            .slots
+            .values()
+            .all(|slot| LazyLock::get(slot).is_none()));
+        assert_eq!(
+            bundle.lookup_modifier("shared", "A").unwrap().status_type,
+            "A"
+        );
+        assert_eq!(
+            bundle.lookup_modifier("shared", "").unwrap().status_type,
+            "B"
+        );
+        assert_eq!(bundle.find_template("local", "", None).unwrap()[0], "B");
+        let (raw, compiled) = bundle.find_compiled_template("global", "", None).unwrap();
+        assert_eq!(compiled.len(), 1);
+        assert_eq!(
+            bundle.with_postfix(&raw[0]["PostfixExpr"], |pe| pe.fixed_values[0]),
+            Some(3.0)
+        );
+
+        let mut branch = bundle.clone();
+        branch.load_global_modifier_value("other", &json!({"StatusType":"override"}));
+        assert_eq!(
+            branch.lookup_modifier("other", "").unwrap().status_type,
+            "override"
+        );
+        assert_eq!(
+            bundle.lookup_modifier("other", "").unwrap().status_type,
+            "old"
+        );
+        drop((branch, bundle));
+        Arc::get_mut(&mut index)
+            .unwrap()
+            .global_modifiers
+            .get_mut("other")
+            .unwrap()["StatusType"] = json!("new");
+        let mut rebuilt = CompiledAbilityBundle::new();
+        rebuilt.load_index(&index, &names);
+        assert_eq!(
+            rebuilt.lookup_modifier("other", "").unwrap().status_type,
+            "new"
+        );
+    }
 
     #[test]
     fn round_default_is_local_to_the_game_modifier() {

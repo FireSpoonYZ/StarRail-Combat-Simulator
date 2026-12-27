@@ -1,5 +1,5 @@
 use super::loadout::{require_ability, Avatar, Loadout, Relic};
-use crate::builder::{build_battle_inner, BattleSetupSpec};
+use crate::builder::{enter_battle, prepare_battle, BattleOpening, BattleSetupSpec};
 use crate::damage::CritMode;
 use crate::simulator::TurnSimulator;
 use crate::stage::modes::{
@@ -7,9 +7,11 @@ use crate::stage::modes::{
 };
 use crate::status::StatType;
 use hsr_data::stage::{load_challenge_rules, load_peak_rules, ChallengeMode, PeakTier};
-use hsr_data::{resolve_maze_buff_abilities, CompiledStageSpec, GameDataLoader};
+use hsr_data::{resolve_maze_buff_abilities, AbilityIndex, CompiledStageSpec, GameDataLoader};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -143,12 +145,34 @@ pub struct BuildSummary {
     pub members: Vec<MemberSummary>,
 }
 
-pub(crate) struct PreparedBattle<'a> {
-    pub seed: u64,
+pub(crate) struct AxisSetup<'a> {
     pub stage: CompiledStageSpec,
     pub moc_countdown: Option<(i64, u32)>,
-    pub loadouts: Vec<Loadout>,
+    pub loadouts: &'a [Loadout],
     pub avatars: &'a [Avatar],
+    pub setup_only: Option<&'a mut AbilityIndex>,
+}
+
+struct ResolvedSetup {
+    opening: BattleOpening,
+    spec: BattleSetupSpec,
+    judge: ModeJudge,
+    expected_limit: Option<u32>,
+    environment_buff_id: Option<i64>,
+    light_cone_skill_active: Vec<bool>,
+    trained: Vec<FxHashMap<i64, i64>>,
+    technique_ids: Vec<i64>,
+    attack_id: Option<i64>,
+}
+
+/// Validated input and data snapshot before any battle ability or RNG draw.
+/// Clone once per worker; immutable tables and compiled abilities remain shared.
+#[derive(Clone)]
+pub struct PreparedBattle<'cfg> {
+    pub(super) config: &'cfg BattleInput,
+    pub(super) index: Arc<AbilityIndex>,
+    sim: Box<TurnSimulator>,
+    setup: Arc<ResolvedSetup>,
 }
 
 impl BattleInput {
@@ -161,7 +185,8 @@ impl BattleInput {
         loader: &mut GameDataLoader,
         seed: u64,
     ) -> Result<(TurnSimulator, ModeJudge), String> {
-        self.build_resolved(loader, seed)
+        self.prepare(loader)?
+            .start(seed)
             .map(|(sim, judge, _)| (sim, judge))
     }
 
@@ -170,15 +195,32 @@ impl BattleInput {
         loader: &mut GameDataLoader,
         seed: u64,
     ) -> Result<(TurnSimulator, BuildSummary), String> {
-        self.build_resolved(loader, seed)
+        self.prepare(loader)?
+            .start(seed)
             .map(|(sim, _, summary)| (sim, summary))
     }
 
-    fn build_resolved(
+    /// Compile once for independent runs. Prepare again after changing the input or loader.
+    pub fn prepare(&self, loader: &mut GameDataLoader) -> Result<PreparedBattle<'_>, String> {
+        self.prepare_inner(loader, None)
+    }
+
+    pub(super) fn build_compact_with_judge(
         &self,
         loader: &mut GameDataLoader,
         seed: u64,
-    ) -> Result<(TurnSimulator, ModeJudge, BuildSummary), String> {
+        setup_only: &mut AbilityIndex,
+    ) -> Result<(TurnSimulator, ModeJudge), String> {
+        self.prepare_inner(loader, Some(setup_only))?
+            .start_with_sources(seed, Some(setup_only))
+            .map(|(sim, judge, _)| (sim, judge))
+    }
+
+    fn prepare_inner(
+        &self,
+        loader: &mut GameDataLoader,
+        setup_only: Option<&mut AbilityIndex>,
+    ) -> Result<PreparedBattle<'_>, String> {
         if !(1..=4).contains(&self.avatars.len())
             || !(0..=5).contains(&self.initial_bp)
             || self.max_turns == 0
@@ -259,7 +301,7 @@ impl BattleInput {
             }
         };
         judge.validate_lineup(loader, &self.avatars, &self.active_knights)?;
-        let first = stage
+        stage
             .waves
             .first()
             .ok_or_else(|| format!("stage {}: missing first wave", self.stage_id))?;
@@ -306,8 +348,7 @@ impl BattleInput {
             .map_err(|e| e.to_string())?;
             let skills = loader
                 .tables
-                .avatar_skills
-                .as_ref()
+                .skill_rows(false)
                 .ok_or("missing AvatarSkillConfig")?;
             let mut maze = BTreeMap::new();
             for (&id, &level) in &levels {
@@ -358,8 +399,7 @@ impl BattleInput {
             let level = trained[slot][&id];
             let skill = loader
                 .tables
-                .avatar_skills
-                .as_ref()
+                .skill_rows(false)
                 .and_then(|skills| skills.get(&(id, level)))
                 .ok_or_else(|| format!("MazeNormal: missing {id} level {level}"))?;
             let element = skill["StanceDamageType"]
@@ -377,20 +417,71 @@ impl BattleInput {
             spec.entry_toughness = Some(stance);
             attack_id = Some(id);
         }
-        let monster_ids = first.monster_ids.clone();
-        let elite_group = first.elite_group;
-        let prepared = PreparedBattle {
-            seed,
-            stage,
-            moc_countdown,
-            loadouts,
-            avatars: &self.avatars,
-        };
-        let sim = build_battle_inner(
+        let (sim, opening) = prepare_battle(
             loader,
             &spec,
+            Some(AxisSetup {
+                stage,
+                moc_countdown,
+                loadouts: &loadouts,
+                avatars: &self.avatars,
+                setup_only,
+            }),
+        )?;
+        Ok(PreparedBattle {
+            config: self,
+            index: loader
+                .ability_index
+                .clone()
+                .ok_or("missing ability index")?,
+            sim: Box::new(sim),
+            setup: Arc::new(ResolvedSetup {
+                opening,
+                spec,
+                judge,
+                expected_limit,
+                environment_buff_id,
+                light_cone_skill_active: loadouts
+                    .iter()
+                    .map(|l| l.light_cone_skill_active)
+                    .collect(),
+                trained,
+                technique_ids,
+                attack_id,
+            }),
+        })
+    }
+}
+
+impl PreparedBattle<'_> {
+    /// Enter battle from an untouched world, using this run's seed from the first callback.
+    pub fn build_with_judge(&self, seed: u64) -> Result<(TurnSimulator, ModeJudge), String> {
+        self.clone().start(seed).map(|(sim, judge, _)| (sim, judge))
+    }
+
+    fn start(self, seed: u64) -> Result<(TurnSimulator, ModeJudge, BuildSummary), String> {
+        self.start_with_sources(seed, None)
+    }
+
+    fn start_with_sources(
+        self,
+        seed: u64,
+        setup_only: Option<&AbilityIndex>,
+    ) -> Result<(TurnSimulator, ModeJudge, BuildSummary), String> {
+        let config = self.config;
+        let setup = &self.setup;
+        let judge = &setup.judge;
+        let expected_limit = setup.expected_limit;
+        let stage = &setup.opening.stage;
+        let first = &stage.waves[0];
+        let sim = enter_battle(
+            *self.sim,
+            &setup.opening,
+            &setup.spec,
+            &self.index,
+            setup_only,
+            Some(seed),
             None::<fn(&mut TurnSimulator)>,
-            Some(&prepared),
         )?;
         if let Some(gap) = sim.world.first_task_error() {
             return Err(gap.to_owned());
@@ -405,20 +496,22 @@ impl BattleInput {
         {
             return Err(format!(
                 "stage {}: expected countdown {:?}, limit {:?}, got {:?}",
-                self.stage_id,
+                config.stage_id,
                 judge.countdown_actor(),
                 expected_limit,
                 sim.world.challenge_turn_limit
             ));
         }
         let mut members = Vec::new();
-        for (slot, ((mut levels, avatar), setup)) in trained
-            .into_iter()
-            .zip(&self.avatars)
-            .zip(&spec.team)
+        for (slot, ((mut levels, avatar), member)) in setup
+            .trained
+            .iter()
+            .cloned()
+            .zip(&config.avatars)
+            .zip(&setup.spec.team)
             .enumerate()
         {
-            let name = &setup.name;
+            let name = &member.name;
             let e = sim
                 .world
                 .get_entity(name)
@@ -439,8 +532,8 @@ impl BattleInput {
                 id: avatar.id,
                 level: avatar.level,
                 rank: avatar.rank,
-                promotion: setup.promotion.ok_or("unresolved avatar promotion")?,
-                light_cone_promotion: setup
+                promotion: member.promotion.ok_or("unresolved avatar promotion")?,
+                light_cone_promotion: member
                     .light_cone_promotion
                     .ok_or("unresolved light cone promotion")?,
                 apply_trace_stat_bonuses: avatar.apply_trace_stat_bonuses,
@@ -449,11 +542,11 @@ impl BattleInput {
                 light_cone_instance_id: avatar.light_cone_instance_id.clone(),
                 light_cone_level: avatar.light_cone_level,
                 light_cone_rank: avatar.light_cone_rank,
-                light_cone_skill_active: prepared.loadouts[slot].light_cone_skill_active,
+                light_cone_skill_active: setup.light_cone_skill_active[slot],
                 relics: avatar.relics.len(),
                 sub_affixes: avatar.relics.iter().map(|r| r.subs.len()).sum(),
-                relic_sets: setup.relic_sets.clone(),
-                skill_tree: setup
+                relic_sets: member.relic_sets.clone(),
+                skill_tree: member
                     .skill_tree
                     .iter()
                     .map(|(&id, &level)| (id, level))
@@ -477,10 +570,10 @@ impl BattleInput {
             });
         }
         let summary = BuildSummary {
-            stage_id: prepared.stage.stage_id,
-            level: prepared.stage.level,
-            monster_ids,
-            elite_group,
+            stage_id: stage.stage_id,
+            level: stage.level,
+            monster_ids: first.monster_ids.clone(),
+            elite_group: first.elite_group,
             battle_event_ids: sim
                 .world
                 .entities
@@ -488,23 +581,23 @@ impl BattleInput {
                 .filter(|e| e.is_battle_event)
                 .map(|e| i64::from(e.avatar_id))
                 .collect(),
-            environment_buff_id,
+            environment_buff_id: setup.environment_buff_id,
             challenge_turn_limit: sim.world.challenge_turn_limit,
             active_knight_stars: judge.active_knight_stars(),
             history_gap: judge.history_gap().map(str::to_owned),
-            endgame: self.endgame.clone(),
-            training: self.training,
-            technique_ids,
-            attack_id,
-            initial_bp: self.initial_bp,
+            endgame: config.endgame.clone(),
+            training: config.training,
+            technique_ids: setup.technique_ids.clone(),
+            attack_id: setup.attack_id,
+            initial_bp: config.initial_bp,
             bp: sim.world.sp.current_sp,
             max_bp: sim.world.sp.max_sp,
-            max_turns: self.max_turns,
-            elation_damage: self.elation_damage,
+            max_turns: config.max_turns,
+            elation_damage: config.elation_damage,
             elation_points: sim.world.elation_points,
             members,
         };
-        Ok((sim, judge, summary))
+        Ok((sim, judge.clone(), summary))
     }
 }
 
@@ -827,6 +920,48 @@ mod tests {
             .candidates
             .iter()
             .all(|c| c.probability == 1.0 / 3.0));
+    }
+
+    #[test]
+    #[ignore = "requires fixed 4.8.0 battle data and a large test stack"]
+    fn prepared_restarts_use_fresh_rng_and_their_own_table_snapshot() {
+        let mut loader = loader();
+        let config = input(TRAINED);
+        let prepared = config.prepare(&mut loader).unwrap();
+        let mut first_draws = Vec::new();
+        for seed in [71, 99] {
+            let (mut original, summary) = config.build_with_summary(&mut loader, seed).unwrap();
+            let (mut run, _, actual) = prepared.clone().start(seed).unwrap();
+            assert_eq!(actual, summary);
+            assert_eq!(run.world.free_run_rng_seed, Some(seed));
+            run.world.require_natural_rng().unwrap();
+            original.world.require_natural_rng().unwrap();
+            assert_eq!(
+                run.advance_strict(config.max_turns),
+                original.advance_strict(config.max_turns)
+            );
+            let draws = run.world.random_events();
+            assert!(!draws.is_empty());
+            assert_eq!(draws, original.world.random_events());
+            first_draws.push(draws);
+        }
+        assert_ne!(first_draws[0], first_draws[1]);
+        loader
+            .tables
+            .avatar_promotions
+            .as_mut()
+            .unwrap()
+            .remove(&(1506, 6));
+        assert!(
+            matches!(config.prepare(&mut loader), Err(e) if e.contains("missing 1506 promotion 6"))
+        );
+        let (mut run, _) = prepared.build_with_judge(71).unwrap();
+        run.advance_strict(config.max_turns).unwrap();
+        assert_eq!(run.world.random_events(), first_draws[0]);
+        assert_eq!(prepared.sim.world.free_run_rng_seed, None);
+        assert_eq!(prepared.sim.world.random_cursor(), 0);
+        assert_eq!(prepared.sim.world.task_count, 0);
+        assert!(!prepared.sim.battle_started);
     }
 
     #[test]

@@ -13,6 +13,7 @@
 pub mod coverage;
 pub mod death;
 pub mod executor;
+pub mod history;
 pub mod ir;
 pub mod modifier_engine;
 pub mod ops;

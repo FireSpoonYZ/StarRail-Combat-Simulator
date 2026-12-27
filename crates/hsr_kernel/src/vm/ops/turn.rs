@@ -2602,7 +2602,7 @@ impl BattleWorld {
                             self.write_dynamic_scoped(&write_map, ctx, kh, val)?;
                         } else {
                             for tid in targets {
-                                self.write_dynamic_to_target(&write_map, ctx, &tid, kh, val)?;
+                                self.write_dynamic_to_target(&write_map, ctx, Some(&tid), kh, val)?;
                             }
                         }
                     }

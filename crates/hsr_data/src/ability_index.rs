@@ -1,13 +1,14 @@
 //! ConfigAbility / ConfigGlobalModifier / ConfigGlobalTaskListTemplate indexer
 //! with presentation pruning and zero-dependency binary disk cache.
 
-use crate::prunable::{prune_ability_value, prune_modifier_value, prune_task_list};
+use crate::prunable::{prune_ability, prune_modifier, pruned_tasks};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 const CACHE_MAGIC: &[u8; 8] = b"HSRABI01";
@@ -27,6 +28,90 @@ pub struct AbilityIndex {
     pub loaded_from_cache: bool,
 }
 
+enum Definition {
+    Ability(String, Value),
+    Modifier(String, Value),
+    Alias(String, Value),
+    Template(String, Vec<Value>),
+}
+
+fn template(definitions: &mut Vec<Definition>, value: &mut Value) {
+    let Some(name) = value
+        .get("Name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let name = name.to_owned();
+    let tasks = match value.get_mut("TaskList").map(Value::take) {
+        Some(Value::Array(tasks)) => pruned_tasks(tasks),
+        _ => Vec::new(),
+    };
+    definitions.push(Definition::Template(name, tasks));
+}
+
+// Keep the original within-file order: the first definition and source of each name win.
+fn definitions(mut value: Value) -> Vec<Definition> {
+    let mut result = Vec::new();
+    let Some(data) = value.as_object_mut() else {
+        return result;
+    };
+    if let Some(Value::Array(list)) = data.remove("AbilityList") {
+        for mut ability in list {
+            if let Some(name) = ability
+                .get("Name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let name = name.to_owned();
+                prune_ability(&mut ability);
+                result.push(Definition::Ability(name, ability));
+            }
+        }
+    }
+    let modifiers = |result: &mut Vec<Definition>, map: Option<Value>| {
+        if let Some(Value::Object(map)) = map {
+            for (name, mut modifier) in map {
+                if !name.is_empty() && modifier.is_object() {
+                    prune_modifier(&mut modifier);
+                    result.push(Definition::Modifier(name, modifier));
+                }
+            }
+        }
+    };
+    modifiers(&mut result, data.remove("GlobalModifiers"));
+    if let Some(Value::Object(aliases)) = data.remove("GlobalTargetAlias") {
+        for (name, alias) in aliases {
+            if !name.is_empty() && alias.is_object() {
+                result.push(Definition::Alias(name, alias));
+            }
+        }
+    }
+    if let Some(Value::Array(list)) = data.get_mut("GlobalTemplates") {
+        for entry in list {
+            template(&mut result, entry);
+        }
+    }
+    if value.get("TaskList").is_some_and(Value::is_array) {
+        template(&mut result, &mut value);
+    }
+    if let Some(Value::Array(list)) = value.get_mut("TaskListTemplate") {
+        for entry in list {
+            template(&mut result, entry);
+        }
+    }
+    modifiers(&mut result, value.get_mut("ModifierMap").map(Value::take));
+    result
+}
+
+// As before, malformed JSON contributes nothing; I/O and UTF-8 errors still propagate.
+fn parse_definitions(raw: &str) -> Vec<Definition> {
+    serde_json::from_str(raw)
+        .map(definitions)
+        .unwrap_or_default()
+}
+
 impl AbilityIndex {
     /// Load from binary cache if valid (matching file_count & max_mtime_ns),
     /// otherwise scan & prune all Config JSON files and write the cache atomically.
@@ -42,7 +127,8 @@ impl AbilityIndex {
 
         if let Some(cp) = cache_path {
             if cp.is_file() {
-                if let Ok(mut idx) = read_binary_cache(cp, &abs_root_str, file_count, max_mtime_ns) {
+                if let Ok(mut idx) = read_binary_cache(cp, &abs_root_str, file_count, max_mtime_ns)
+                {
                     idx.files_scanned = files.len();
                     idx.loaded_from_cache = true;
                     return Ok(idx);
@@ -50,159 +136,104 @@ impl AbilityIndex {
             }
         }
 
-        let mut idx = Self::default();
-        for (rel_path, path) in &files {
-            idx.ingest_file(rel_path, path)?;
-            idx.files_scanned += 1;
-        }
-
+        let idx = Self::load_files(&files)?;
         if let Some(cp) = cache_path {
             let _ = write_binary_cache_atomic(cp, &abs_root_str, file_count, max_mtime_ns, &idx);
         }
         Ok(idx)
     }
 
-    fn ingest_file(&mut self, rel_path: &str, path: &Path) -> io::Result<()> {
-        let raw = fs::read_to_string(path)?;
-        self.ingest_json_str(rel_path, &raw)
+    fn load_files(files: &[(String, PathBuf)]) -> io::Result<Self> {
+        let workers = if cfg!(target_arch = "wasm32") {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(8)
+                .min(files.len())
+        };
+        let mut parsed: Vec<_> = files.iter().map(|_| Ok(Vec::new())).collect();
+        let work = Mutex::new(files.iter().zip(&mut parsed));
+        let read = || loop {
+            let Some(((_, path), output)) = work.lock().unwrap().next() else {
+                break;
+            };
+            *output = fs::read_to_string(path).map(|raw| parse_definitions(&raw));
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..workers {
+                if std::thread::Builder::new()
+                    .spawn_scoped(scope, read)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            read();
+        });
+        // Install and propagate read errors in path order, independent of worker completion.
+        let mut idx = Self::default();
+        for ((rel_path, _), result) in files.iter().zip(parsed) {
+            idx.install(rel_path, result?);
+            idx.files_scanned += 1;
+        }
+        Ok(idx)
     }
 
     /// Parse a raw ConfigAbility / GlobalModifier / GlobalTemplate JSON string and ingest it.
     pub fn ingest_json_str(&mut self, rel_path: &str, raw: &str) -> io::Result<()> {
-        let Ok(val) = serde_json::from_str::<Value>(raw) else {
-            return Ok(());
-        };
-        self.ingest_json_value(rel_path, &val);
+        self.install(rel_path, parse_definitions(raw));
         Ok(())
     }
 
     /// Ingest an already-parsed ConfigAbility / GlobalModifier / GlobalTemplate JSON value
     /// (performing presentation pruning).
     pub fn ingest_json_value(&mut self, rel_path: &str, val: &Value) {
-        let Some(data) = val.as_object() else {
-            return;
-        };
+        self.install(rel_path, definitions(val.clone()));
+    }
 
-        if let Some(Value::Array(list)) = data.get("AbilityList") {
-            for ab in list {
-                let Some(name) = ab.get("Name").and_then(Value::as_str) else {
-                    continue;
-                };
-                if name.is_empty() || self.abilities.contains_key(name) {
-                    continue;
-                }
-                let pruned = prune_ability_value(ab);
-                if let Some(Value::Object(mods)) = pruned.get("Modifiers") {
-                    for inner_name in mods.keys() {
-                        if !inner_name.is_empty()
-                            && !self.ability_modifier_sources.contains_key(inner_name)
-                        {
-                            self.ability_modifier_sources.insert(
-                                inner_name.clone(),
-                                (name.to_string(), rel_path.to_string()),
-                            );
+    fn install(&mut self, rel_path: &str, definitions: Vec<Definition>) {
+        for definition in definitions {
+            let name = match definition {
+                Definition::Ability(name, ability) => {
+                    if self.abilities.contains_key(&name) {
+                        continue;
+                    }
+                    if let Some(Value::Object(mods)) = ability.get("Modifiers") {
+                        for inner in mods.keys().filter(|s| !s.is_empty()) {
+                            self.ability_modifier_sources
+                                .entry(inner.clone())
+                                .or_insert_with(|| (name.to_owned(), rel_path.to_owned()));
                         }
                     }
+                    self.abilities.insert(name.clone(), ability);
+                    name
                 }
-                self.abilities.insert(name.to_string(), pruned);
-                self.symbol_sources
-                    .entry(name.to_string())
-                    .or_insert_with(|| rel_path.to_string());
-            }
-        }
-
-        if let Some(Value::Object(gmods)) = data.get("GlobalModifiers") {
-            for (mname, mval) in gmods {
-                if !mname.is_empty()
-                    && mval.is_object()
-                    && !self.global_modifiers.contains_key(mname)
-                {
-                    self.global_modifiers
-                        .insert(mname.clone(), prune_modifier_value(mval));
-                    self.symbol_sources
-                        .entry(mname.clone())
-                        .or_insert_with(|| rel_path.to_string());
-                }
-            }
-        }
-
-        if let Some(Value::Object(aliases)) = data.get("GlobalTargetAlias") {
-            for (aname, aval) in aliases {
-                if !aname.is_empty()
-                    && aval.is_object()
-                    && !self.global_target_aliases.contains_key(aname)
-                {
-                    self.global_target_aliases
-                        .insert(aname.clone(), aval.clone());
-                    self.symbol_sources
-                        .entry(aname.clone())
-                        .or_insert_with(|| rel_path.to_string());
-                }
-            }
-        }
-
-        if let Some(Value::Array(tpls)) = data.get("GlobalTemplates") {
-            for tpl in tpls {
-                if let Some(tname) = tpl.get("Name").and_then(Value::as_str) {
-                    if !tname.is_empty() && !self.global_templates.contains_key(tname) {
-                        let tasks = tpl
-                            .get("TaskList")
-                            .and_then(Value::as_array)
-                            .map(|a| prune_task_list(a))
-                            .unwrap_or_default();
-                        self.global_templates.insert(tname.to_string(), tasks);
-                        self.symbol_sources
-                            .entry(tname.to_string())
-                            .or_insert_with(|| rel_path.to_string());
+                Definition::Modifier(name, modifier) => {
+                    if self.global_modifiers.contains_key(&name) {
+                        continue;
                     }
+                    self.global_modifiers.insert(name.clone(), modifier);
+                    name
                 }
-            }
-        }
-
-        if let (Some(tname), Some(Value::Array(tasks))) = (
-            data.get("Name").and_then(Value::as_str),
-            data.get("TaskList"),
-        ) {
-            if !tname.is_empty() && !self.global_templates.contains_key(tname) {
-                self.global_templates
-                    .insert(tname.to_string(), prune_task_list(tasks));
-                self.symbol_sources
-                    .entry(tname.to_string())
-                    .or_insert_with(|| rel_path.to_string());
-            }
-        }
-
-        if let Some(Value::Array(tpls)) = data.get("TaskListTemplate") {
-            for tpl in tpls {
-                if let Some(tname) = tpl.get("Name").and_then(Value::as_str) {
-                    if !tname.is_empty() && !self.global_templates.contains_key(tname) {
-                        let tasks = tpl
-                            .get("TaskList")
-                            .and_then(Value::as_array)
-                            .map(|a| prune_task_list(a))
-                            .unwrap_or_default();
-                        self.global_templates.insert(tname.to_string(), tasks);
-                        self.symbol_sources
-                            .entry(tname.to_string())
-                            .or_insert_with(|| rel_path.to_string());
+                Definition::Alias(name, alias) => {
+                    if self.global_target_aliases.contains_key(&name) {
+                        continue;
                     }
+                    self.global_target_aliases.insert(name.clone(), alias);
+                    name
                 }
-            }
-        }
-
-        if let Some(Value::Object(mmap)) = data.get("ModifierMap") {
-            for (mname, mval) in mmap {
-                if !mname.is_empty()
-                    && mval.is_object()
-                    && !self.global_modifiers.contains_key(mname)
-                {
-                    self.global_modifiers
-                        .insert(mname.clone(), prune_modifier_value(mval));
-                    self.symbol_sources
-                        .entry(mname.clone())
-                        .or_insert_with(|| rel_path.to_string());
+                Definition::Template(name, tasks) => {
+                    if self.global_templates.contains_key(&name) {
+                        continue;
+                    }
+                    self.global_templates.insert(name.clone(), tasks);
+                    name
                 }
-            }
+            };
+            self.symbol_sources
+                .entry(name)
+                .or_insert_with(|| rel_path.to_owned());
         }
     }
 
@@ -326,164 +357,178 @@ impl AbilityIndex {
         &'a self,
         seeds: impl IntoIterator<Item = &'a str>,
     ) -> (Vec<String>, bool, FxHashSet<i64>) {
-        let mut loaded: FxHashSet<String> = FxHashSet::default();
-        let mut order: Vec<String> = Vec::new();
-        let mut queue: VecDeque<String> = seeds
+        self.traversal().collect(seeds, |_, _| {})
+    }
+
+    /// Reuse direct references when event/character discovery adds another set of roots.
+    /// Both passes borrow this exact index; no derived state survives a data change.
+    pub fn traversal(&self) -> AbilityTraversal<'_> {
+        AbilityTraversal {
+            index: self,
+            references: FxHashMap::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Reference<'a> {
+    Ability(&'a str),
+    Template(&'a str),
+    Modifier(&'a str),
+    AvatarChange(Option<i64>),
+}
+
+pub struct AbilityTraversal<'a> {
+    index: &'a AbilityIndex,
+    references: FxHashMap<Reference<'a>, Vec<Reference<'a>>>,
+}
+
+impl<'a> AbilityTraversal<'a> {
+    /// Preserve breadth-first ability order and inline expansion of global templates/modifiers.
+    /// `visit` sees local tasks once, in JSON order, on the first scan of each ability.
+    pub fn collect<'s>(
+        &mut self,
+        seeds: impl IntoIterator<Item = &'s str>,
+        mut visit: impl FnMut(&str, &Value),
+    ) -> (Vec<String>, bool, FxHashSet<i64>) {
+        let index = self.index;
+        let mut queue: VecDeque<_> = seeds
             .into_iter()
             .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
+            .filter_map(|s| index.abilities.get_key_value(s))
             .collect();
-        let mut scanned_gtpls: FxHashSet<String> = FxHashSet::default();
-        let mut scanned_gmods: FxHashSet<String> = FxHashSet::default();
+        let mut loaded = FxHashSet::default();
+        let mut order = Vec::new();
+        let mut scanned_globals = FxHashSet::default();
         let mut has_avatar_change = false;
         let mut avatar_change_ids = FxHashSet::default();
-
-        while let Some(ab_name) = queue.pop_front() {
-            if ab_name.is_empty() || loaded.contains(&ab_name) {
+        let mut stack = Vec::new();
+        while let Some((name, doc)) = queue.pop_front() {
+            if !loaded.insert(name.as_str()) {
                 continue;
             }
-            let Some(ab_obj) = self.abilities.get(&ab_name) else {
-                continue;
-            };
-            loaded.insert(ab_name.clone());
-            order.push(ab_name);
-            self.collect_refs_in_value(
-                ab_obj,
-                &loaded,
-                &mut queue,
-                &mut scanned_gtpls,
-                &mut scanned_gmods,
-                &mut has_avatar_change,
-                &mut avatar_change_ids,
-            );
+            order.push(name.clone());
+            let refs = self
+                .references
+                .entry(Reference::Ability(name))
+                .or_insert_with(|| {
+                    let mut refs = Vec::new();
+                    visit_tasks(doc, &mut |kind, task| {
+                        visit(kind, task);
+                        collect_reference(kind, task, &mut refs);
+                    });
+                    refs
+                });
+            stack.extend(refs.iter().rev().copied());
+            while let Some(reference) = stack.pop() {
+                let docs = match reference {
+                    Reference::Ability(name) => {
+                        if !loaded.contains(name) {
+                            if let Some(entry) = index.abilities.get_key_value(name) {
+                                queue.push_back(entry);
+                            }
+                        }
+                        continue;
+                    }
+                    Reference::AvatarChange(id) => {
+                        has_avatar_change = true;
+                        if let Some(id) = id.filter(|&id| id > 0) {
+                            avatar_change_ids.insert(id);
+                        }
+                        continue;
+                    }
+                    Reference::Template(name) => index.get_global_template(name),
+                    Reference::Modifier(name) => {
+                        index.get_global_modifier(name).map(std::slice::from_ref)
+                    }
+                };
+                if let Some(docs) = docs {
+                    if scanned_globals.insert(reference) {
+                        let refs = self.references.entry(reference).or_insert_with(|| {
+                            let mut refs = Vec::new();
+                            for doc in docs {
+                                visit_tasks(doc, &mut |kind, task| {
+                                    collect_reference(kind, task, &mut refs)
+                                });
+                            }
+                            refs
+                        });
+                        stack.extend(refs.iter().rev().copied());
+                    }
+                }
+            }
         }
         (order, has_avatar_change, avatar_change_ids)
     }
+}
 
-    fn collect_refs_in_value(
-        &self,
-        node: &Value,
-        loaded: &FxHashSet<String>,
-        queue: &mut VecDeque<String>,
-        scanned_gtpls: &mut FxHashSet<String>,
-        scanned_gmods: &mut FxHashSet<String>,
-        has_avatar_change: &mut bool,
-        avatar_change_ids: &mut FxHashSet<i64>,
-    ) {
-        match node {
-            Value::Object(obj) => {
-                let nt = obj.get("$type").and_then(Value::as_str).unwrap_or("");
-                match nt {
-                    "RPG.GameCore.TriggerAbility"
-                    | "RPG.GameCore.TurnInsertAbility"
-                    | "RPG.GameCore.TurnInsertAction"
-                    | "RPG.GameCore.OwnerEntityAddAbility"
-                    | "RPG.GameCore.AddStageAbilityByName" => {
-                        if let Some(aval) = extract_str_or_value(obj.get("AbilityName")) {
-                            if !loaded.contains(aval) {
-                                queue.push_back(aval.to_string());
-                            }
-                        }
-                        if let Some(Value::Array(arr)) = obj.get("AbilityNameList") {
-                            for item in arr {
-                                if let Some(iv) = extract_str_or_value(Some(item)) {
-                                    if !loaded.contains(iv) {
-                                        queue.push_back(iv.to_string());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    "RPG.GameCore.TriggerParallelAbility" => {
-                        if let Some(Value::Array(arr)) = obj.get("ParallelAbilityList") {
-                            for p_ent in arr {
-                                if let Some(aval) = extract_str_or_value(p_ent.get("AbilityName")) {
-                                    if !loaded.contains(aval) {
-                                        queue.push_back(aval.to_string());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    "RPG.GameCore.IncludeTaskListTemplate" => {
-                        if let Some(tval) = extract_str_or_value(obj.get("Name")) {
-                            if scanned_gtpls.insert(tval.to_string()) {
-                                if let Some(tasks) = self.global_templates.get(tval) {
-                                    for t in tasks {
-                                        self.collect_refs_in_value(
-                                            t,
-                                            loaded,
-                                            queue,
-                                            scanned_gtpls,
-                                            scanned_gmods,
-                                            has_avatar_change,
-                                            avatar_change_ids,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    "RPG.GameCore.AddModifier" => {
-                        if let Some(mval) = extract_str_or_value(obj.get("ModifierName")) {
-                            if scanned_gmods.insert(mval.to_string()) {
-                                if let Some(gmod) = self.global_modifiers.get(mval) {
-                                    self.collect_refs_in_value(
-                                        gmod,
-                                        loaded,
-                                        queue,
-                                        scanned_gtpls,
-                                        scanned_gmods,
-                                        has_avatar_change,
-                                        avatar_change_ids,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    "RPG.GameCore.AttachAvatarChange" => {
-                        *has_avatar_change = true;
-                        if let Some(nid) = obj.get("NewAvatarID") {
-                            if let Some(iv) = extract_fixed_i64(nid) {
-                                if iv > 0 {
-                                    avatar_change_ids.insert(iv);
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                for v in obj.values() {
-                    if v.is_object() || v.is_array() {
-                        self.collect_refs_in_value(
-                            v,
-                            loaded,
-                            queue,
-                            scanned_gtpls,
-                            scanned_gmods,
-                            has_avatar_change,
-                            avatar_change_ids,
-                        );
+fn collect_reference<'a>(kind: &str, task: &'a Value, refs: &mut Vec<Reference<'a>>) {
+    match kind {
+        "RPG.GameCore.TriggerAbility"
+        | "RPG.GameCore.TurnInsertAbility"
+        | "RPG.GameCore.TurnInsertAction"
+        | "RPG.GameCore.OwnerEntityAddAbility"
+        | "RPG.GameCore.AddStageAbilityByName" => {
+            if let Some(name) = extract_str_or_value(task.get("AbilityName")) {
+                refs.push(Reference::Ability(name));
+            }
+            if let Some(Value::Array(items)) = task.get("AbilityNameList") {
+                for item in items {
+                    if let Some(name) = extract_str_or_value(Some(item)) {
+                        refs.push(Reference::Ability(name));
                     }
                 }
             }
-            Value::Array(arr) => {
-                for item in arr {
-                    if item.is_object() || item.is_array() {
-                        self.collect_refs_in_value(
-                            item,
-                            loaded,
-                            queue,
-                            scanned_gtpls,
-                            scanned_gmods,
-                            has_avatar_change,
-                            avatar_change_ids,
-                        );
-                    }
-                }
-            }
-            _ => {}
         }
+        "RPG.GameCore.TriggerParallelAbility" => {
+            if let Some(Value::Array(items)) = task.get("ParallelAbilityList") {
+                for item in items {
+                    if let Some(name) = extract_str_or_value(item.get("AbilityName")) {
+                        refs.push(Reference::Ability(name));
+                    }
+                }
+            }
+        }
+        "RPG.GameCore.IncludeTaskListTemplate" => {
+            if let Some(name) = extract_str_or_value(task.get("Name")) {
+                refs.push(Reference::Template(name));
+            }
+        }
+        "RPG.GameCore.AddModifier" => {
+            if let Some(name) = extract_str_or_value(task.get("ModifierName")) {
+                refs.push(Reference::Modifier(name));
+            }
+        }
+        "RPG.GameCore.AttachAvatarChange" => {
+            refs.push(Reference::AvatarChange(
+                task.get("NewAvatarID").and_then(extract_fixed_i64),
+            ));
+        }
+        _ => {}
+    }
+}
+
+/// Visit typed nodes in the same pre-order as the dependency walk.
+pub fn visit_tasks<'a>(value: &'a Value, visit: &mut impl FnMut(&'a str, &'a Value)) {
+    match value {
+        Value::Object(obj) => {
+            if let Some(kind) = obj.get("$type").and_then(Value::as_str) {
+                visit(kind, value);
+            }
+            for child in obj.values() {
+                if child.is_object() || child.is_array() {
+                    visit_tasks(child, visit);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                if child.is_object() || child.is_array() {
+                    visit_tasks(child, visit);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -796,4 +841,115 @@ fn read_binary_cache(
     let file = File::open(cache_path)?;
     let mut r = BufReader::with_capacity(256 * 1024, file);
     read_index_payload(&mut r, Some((expected_root, expected_count, expected_mtime)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn config_order_pruning_and_read_errors_survive_parallel_loading() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("config-index-{}", std::process::id()));
+        let folder = root.join("Config/ConfigAbility");
+        fs::create_dir_all(&folder).unwrap();
+        let first = json!({
+            "AbilityList":[{"Name":"a", "Modifiers":{"x":{}, "bad":false},
+                "OnStart":[{"$type":"RPG.GameCore.TriggerAnimStateWithMove", "EventList":[
+                    {"NormalizedTime":{"FixedValue":{"Value":0.125}}, "TaskList":[{"Id":3}]},
+                    {"NormalizedTime":{"IsDynamic":true, "FixedValue":{"Value":4}}, "TaskList":[{"Id":1}]},
+                    {"TaskList":[{"$type":"RPG.GameCore.PlayVideo"},{"Id":2}]}
+                ]}]}],
+            "GlobalModifiers":{"m":{"_CallbackList":[null,{}, {"CallbackConfig":false}]}},
+            "ModifierMap":{"m":{"wrong":true}},
+            "GlobalTemplates":[{"Name":"t", "TaskList":[{"Id":1}]}],
+            "Name":"t", "TaskList":[{"Id":2}],
+            "TaskListTemplate":[{"Name":"t", "TaskList":[{"Id":3}]}]
+        });
+        let second = json!({
+            "AbilityList":[{"Name":"a", "Modifiers":{"shadowed":{}}}, {"Name":"b", "Modifiers":{"x":{},"y":{}}}],
+            "GlobalTargetAlias":{"a":{"v":1}}, "GlobalModifiers":{"m":{"wrong":true}}
+        });
+        fs::write(folder.join("z.json"), second.to_string()).unwrap();
+        fs::write(folder.join("a.json"), first.to_string()).unwrap();
+        fs::write(folder.join("b.json"), "not JSON").unwrap();
+        fs::write(folder.join("skip.layout.json"), [255]).unwrap();
+        let index = AbilityIndex::load_with_cache(&root, None).unwrap();
+        assert_eq!(index.files_scanned, 3);
+        assert_eq!(
+            index.abilities["a"]["OnStart"],
+            json!([{"Id":1},{"Id":2},{"Id":3}])
+        );
+        assert_eq!(
+            index.global_modifiers["m"]["_CallbackList"],
+            json!([{"CallbackConfig":[]},{"CallbackConfig":[]}])
+        );
+        assert_eq!(index.global_templates["t"], [json!({"Id":1})]);
+        assert_eq!(index.global_target_aliases["a"]["v"], 1);
+        assert_eq!(index.symbol_sources["a"], "Config/ConfigAbility/a.json");
+        assert_eq!(index.ability_modifier_sources.len(), 2);
+        assert_eq!(index.ability_modifier_sources["x"].0, "a");
+        assert_eq!(index.ability_modifier_sources["y"].0, "b");
+        let mut memory = AbilityIndex::default();
+        memory.ingest_json_value("Config/ConfigAbility/a.json", &first);
+        memory
+            .ingest_json_str("Config/ConfigAbility/z.json", &second.to_string())
+            .unwrap();
+        assert_eq!(index.to_bytes().unwrap(), memory.to_bytes().unwrap());
+
+        let invalid = folder.join("b.json");
+        fs::write(&invalid, [255]).unwrap();
+        let missing = folder.join("missing");
+        for (paths, kind) in [
+            ([&missing, &invalid], io::ErrorKind::NotFound),
+            ([&invalid, &missing], io::ErrorKind::InvalidData),
+        ] {
+            let files = paths.map(|p| (String::new(), p.clone()));
+            assert_eq!(AbilityIndex::load_files(&files).unwrap_err().kind(), kind);
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn expanding_roots_replays_reference_order_without_rescanning_abilities() {
+        let mut index = AbilityIndex::default();
+        index.abilities.insert(
+            "a".into(),
+            json!([
+                {"$type":"RPG.GameCore.IncludeTaskListTemplate", "Name":"shared"},
+                {"$type":"RPG.GameCore.TriggerAbility", "AbilityNameList":["d", "missing"]}
+            ]),
+        );
+        index.abilities.insert("b".into(), json!([
+            {"$type":"RPG.GameCore.TriggerParallelAbility", "ParallelAbilityList":[{"AbilityName":{"Value":"e"}}]},
+            {"$type":"RPG.GameCore.AddModifier", "ModifierName":"shared"}
+        ]));
+        for name in ["c", "d", "e"] {
+            index.abilities.insert(name.into(), json!([]));
+        }
+        index.global_templates.insert(
+            "shared".into(),
+            vec![json!({"$type":"RPG.GameCore.AddModifier", "ModifierName":"shared"})],
+        );
+        index.global_modifiers.insert(
+            "shared".into(),
+            json!([
+                {"$type":"RPG.GameCore.IncludeTaskListTemplate", "Name":"shared"},
+                {"$type":"RPG.GameCore.TriggerAbility", "AbilityName":"c"},
+                {"$type":"RPG.GameCore.AttachAvatarChange", "NewAvatarID":{"FixedValue": 17}}
+            ]),
+        );
+        let mut walk = index.traversal();
+        let mut tasks = 0;
+        let (names, change, ids) = walk.collect(["a", "a"], |_, _| tasks += 1);
+        assert_eq!(names, ["a", "c", "d"]);
+        assert!(change && ids.contains(&17));
+        assert_eq!(tasks, 2);
+        let second = walk.collect(["b", "a"], |_, _| tasks += 1);
+        assert_eq!(second.0, ["b", "a", "e", "c", "d"]);
+        assert_eq!(second, index.collect_transitive_abilities(["b", "a"]));
+        assert_eq!(tasks, 4);
+    }
 }

@@ -499,12 +499,13 @@ impl BattleWorld {
                         _ => {}
                     }
                 }
+                let cached = |expr| self.bundle.with_postfix(expr, |pe| {
+                    eval_compiled_expr(pe, &mut |h| self.resolve_hash_value(h, ctx)).unwrap_or(default)
+                });
                 if is_dyn {
                     if let Some(pe_v) = pe_val {
-                        let ptr = pe_v as *const Value as usize;
-                        if let Some(pe) = self.bundle.postfix_cache.get(&ptr) {
-                            return eval_compiled_expr(pe, &mut |h| self.resolve_hash_value(h, ctx))
-                                .unwrap_or(default);
+                        if let Some(value) = cached(pe_v) {
+                            return value;
                         }
                         if let Ok(pe) = parse_postfix_expr(pe_v) {
                             return eval_compiled_expr(&pe, &mut |h| self.resolve_hash_value(h, ctx))
@@ -527,12 +528,8 @@ impl BattleWorld {
                         return f;
                     }
                 }
-                if let Some(pe_v) = pe_val {
-                    let ptr = pe_v as *const Value as usize;
-                    if let Some(pe) = self.bundle.postfix_cache.get(&ptr) {
-                        return eval_compiled_expr(pe, &mut |h| self.resolve_hash_value(h, ctx))
-                            .unwrap_or(default);
-                    }
+                if let Some(value) = pe_val.and_then(cached) {
+                    return value;
                 }
                 let parsed = DynamicFloatSpec::from_json(v, default);
                 parsed.eval(|h| self.resolve_hash_value(h, ctx), default)
@@ -588,10 +585,11 @@ impl BattleWorld {
         &mut self,
         map: &serde_json::Map<String, Value>,
         ctx: &mut ExecutionContext,
-        target_id: &str,
+        target_id: Option<&str>,
         kh: i32,
         val: f64,
     ) -> Result<(), String> {
+        let target_id = target_id.unwrap_or(&ctx.caster_id);
         if target_id.is_empty() {
             return Ok(());
         }
@@ -623,51 +621,40 @@ impl BattleWorld {
             ctx.local_dynamics.insert(kh, val);
         }
         if let Some(uid) = mod_target {
-            let old_val = self
-                .modifier_engine
-                .get_modifier(uid)
-                .and_then(|m| m.dynamic_values.get(&kh).copied())
-                .unwrap_or(0.0);
-            if let Some(m) = self.modifier_engine.get_modifier_mut_preserving_flags(uid) {
-                m.dynamic_values.insert(kh, val);
-            }
+            let (old_val, _) = self.modifier_engine.update_dynamic_value(uid, kh, |_| val);
             self.check_dynamic_value_changes(None, Some(uid), kh, old_val, val)
         } else {
             let eff_ab = if !ctx.ability_name.is_empty() {
-                ctx.ability_name.clone()
+                ctx.ability_name.as_str()
             } else if let Some(uid) = ctx.modifier_uid {
                 self.modifier_engine
                     .get_modifier(uid)
-                    .map(|m| m.ability_name.clone())
+                    .map(|m| m.ability_name.as_str())
                     .unwrap_or_default()
             } else {
-                String::new()
+                ""
             };
             if scope == "ContextAbility" && !eff_ab.is_empty() {
                 let old_val = self
-                    .get_equip_dynamic(target_id, &eff_ab, kh)
+                    .get_equip_dynamic(target_id, eff_ab, kh)
                     .or_else(|| self.entity_dynamics.get_str(target_id, kh))
                     .unwrap_or(0.0);
-                self.set_equip_dynamic(target_id.to_string(), eff_ab, kh, val);
+                self.set_equip_dynamic(target_id.to_string(), eff_ab.to_owned(), kh, val);
                 return self.check_dynamic_value_changes(Some(target_id), None, kh, old_val, val);
             }
             if !eff_ab.is_empty() {
-                if let Some(entries) = self.equip_dynamics.get_mut(&kh) {
-                    if let Some((_, _, eq_val)) =
-                        entries.iter_mut().find(|(o, a, _)| o == target_id && a == &eff_ab)
-                    {
-                        if target_id == "__LEVEL__" {
-                            let old_val = *eq_val;
-                            *eq_val = val;
-                            return self.check_dynamic_value_changes(
-                                Some(target_id),
-                                None,
-                                kh,
-                                old_val,
-                                val,
-                            );
-                        }
-                        *eq_val = val;
+                // Probe immutably: even a failed get_mut would detach the fork's whole index.
+                let slot = self.equip_dynamics.get(&kh).and_then(|entries| {
+                    entries.iter().enumerate().find_map(|(i, (o, a, old))| {
+                        (o == target_id && a == eff_ab).then_some((i, *old))
+                    })
+                });
+                if let Some((i, old_val)) = slot {
+                    if old_val.to_bits() != val.to_bits() {
+                        self.equip_dynamics.get_mut(&kh).unwrap()[i].2 = val;
+                    }
+                    if target_id == "__LEVEL__" {
+                        return self.check_dynamic_value_changes(Some(target_id), None, kh, old_val, val);
                     }
                 }
             }
@@ -698,9 +685,12 @@ impl BattleWorld {
             }
             return Ok(());
         }
+        if scope.is_empty() && !map.contains_key("TargetType") {
+            return self.write_dynamic_to_target(map, ctx, None, kh, val);
+        }
         let targets = self.dyn_scope_entities(map, ctx);
         for tid in targets {
-            self.write_dynamic_to_target(map, ctx, &tid, kh, val)?;
+            self.write_dynamic_to_target(map, ctx, Some(&tid), kh, val)?;
         }
         Ok(())
     }
@@ -804,7 +794,7 @@ impl BattleWorld {
                 if let Some(max_v) = hi {
                     nxt = nxt.min(max_v);
                 }
-                self.write_dynamic_to_target(map, ctx, &tid, kh, nxt)?;
+                self.write_dynamic_to_target(map, ctx, Some(&tid), kh, nxt)?;
             }
         }
         Ok(())
@@ -1324,7 +1314,7 @@ impl BattleWorld {
             } else {
                 let wtargets = resolve_target_type(self, map.get("WriteTargetType"), ctx);
                 for wt in wtargets {
-                    self.write_dynamic_to_target(map, ctx, &wt, kh, count as f64)?;
+                    self.write_dynamic_to_target(map, ctx, Some(&wt), kh, count as f64)?;
                 }
             }
         } else {

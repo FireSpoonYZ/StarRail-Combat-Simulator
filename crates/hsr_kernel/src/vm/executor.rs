@@ -199,10 +199,10 @@ impl BattleWorld {
         result: RunResult,
     ) -> RunResult {
         let result = result.and_then(|()| {
-            self.dispatch_event_with_p1("OnListenAfterAttack", None, ctx, Some(tail.attacker.clone()))?;
+            self.dispatch_event_with_p1("OnListenAfterAttack", None, ctx, &tail.attacker)?;
             for tid in &tail.targets {
                 self.dispatch_event_with_p1(
-                    "OnAfterBeingAttacked", Some(tid), ctx, Some(tail.attacker.clone()),
+                    "OnAfterBeingAttacked", Some(tid), ctx, &tail.attacker,
                 )?;
             }
             let mut finalized_dead = Vec::new();
@@ -210,10 +210,10 @@ impl BattleWorld {
             self.flush_pending_limbo()?;
             for tid in &tail.targets {
                 self.dispatch_event_with_p1(
-                    "OnAfterBeingAttackedEnd", Some(tid), ctx, Some(tail.attacker.clone()),
+                    "OnAfterBeingAttackedEnd", Some(tid), ctx, &tail.attacker,
                 )?;
             }
-            self.dispatch_event_with_p1("OnListenAfterAttackEnd", None, ctx, Some(tail.attacker))?;
+            self.dispatch_event_with_p1("OnListenAfterAttackEnd", None, ctx, &tail.attacker)?;
             self.drain_dying_entities(&mut finalized_dead)?;
             self.flush_pending_limbo()?;
             self.finalize_attack_deaths(finalized_dead)?;
@@ -309,31 +309,38 @@ impl BattleWorld {
         self.dispatch_event_ex(event_name, owner_id, None, ctx)
     }
 
+    // Attack hooks only: check each event after the preceding callbacks, before copying IDs.
     #[inline]
-    pub(crate) fn dispatch_event_with_p1(
+    pub(in crate::vm) fn dispatch_event_with_p1(
         &mut self,
         event_name: &str,
         owner_id: Option<&str>,
         ctx: &mut ExecutionContext,
-        p1: Option<String>,
+        p1: &str,
     ) -> Result<(), String> {
-        let prev_p1 = std::mem::replace(&mut ctx.param_entity_id, p1);
+        if !self.modifier_engine.has_event_listeners(event_name, owner_id) {
+            return Ok(());
+        }
+        let prev_p1 = ctx.param_entity_id.replace(p1.to_owned());
         let res = self.dispatch_event(event_name, owner_id, ctx);
         ctx.param_entity_id = prev_p1;
         res
     }
 
     #[inline]
-    pub(crate) fn dispatch_event_with_p12(
+    pub(in crate::vm) fn dispatch_event_with_p12(
         &mut self,
         event_name: &str,
         owner_id: Option<&str>,
         ctx: &mut ExecutionContext,
-        p1: Option<String>,
-        p2: Option<String>,
+        p1: &str,
+        p2: Option<&str>,
     ) -> Result<(), String> {
-        let prev_p1 = std::mem::replace(&mut ctx.param_entity_id, p1);
-        let prev_p2 = std::mem::replace(&mut ctx.param_entity2_id, p2);
+        if !self.modifier_engine.has_event_listeners(event_name, owner_id) {
+            return Ok(());
+        }
+        let prev_p1 = ctx.param_entity_id.replace(p1.to_owned());
+        let prev_p2 = std::mem::replace(&mut ctx.param_entity2_id, p2.map(str::to_owned));
         let res = self.dispatch_event(event_name, owner_id, ctx);
         ctx.param_entity_id = prev_p1;
         ctx.param_entity2_id = prev_p2;
@@ -620,7 +627,7 @@ impl BattleWorld {
                         if let Some(mv) = hi {
                             nxt = nxt.min(mv);
                         }
-                        self.write_dynamic_to_target(map, ctx, &tid, kh, nxt)?;
+                        self.write_dynamic_to_target(map, ctx, Some(&tid), kh, nxt)?;
                     }
                 }
                 Ok(())
@@ -993,7 +1000,7 @@ impl BattleWorld {
                 if let Some(mv) = hi {
                     nxt = nxt.min(mv);
                 }
-                self.write_dynamic_to_target(map, ctx, &tid, kh, nxt)?;
+                self.write_dynamic_to_target(map, ctx, Some(&tid), kh, nxt)?;
             }
         }
         Ok(())
@@ -1431,7 +1438,7 @@ impl BattleWorld {
                         if let Some(mv) = hi {
                             nxt = nxt.min(mv);
                         }
-                        self.write_dynamic_to_target(map, ctx, &tid, kh, nxt)?;
+                        self.write_dynamic_to_target(map, ctx, Some(&tid), kh, nxt)?;
                     }
                 }
                 return Ok(());
@@ -4681,11 +4688,9 @@ impl BattleWorld {
         let pred = map.get("Predicate");
         let mut matched = Vec::with_capacity(candidates.len());
         for cid in candidates {
-            let prev_p1 = std::mem::replace(&mut ctx.param_entity_id, Some(cid.clone()));
-            ctx.param_entity_stack.push(prev_p1.clone());
+            ctx.param_entity_stack.push(ctx.param_entity_id.replace(cid.clone()));
             let r = eval_predicate(self, pred, ctx);
-            ctx.param_entity_stack.pop();
-            ctx.param_entity_id = prev_p1;
+            ctx.param_entity_id = ctx.param_entity_stack.pop().unwrap();
             if r? {
                 matched.push(cid);
             }

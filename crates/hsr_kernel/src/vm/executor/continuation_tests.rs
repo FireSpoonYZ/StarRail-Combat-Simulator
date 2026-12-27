@@ -769,6 +769,74 @@ fn sparxie_480_skill_forks_after_taunt_before_prize() {
 }
 
 #[test]
+fn modifier_callbacks_and_children_share_locals_without_changing_the_caller() {
+    for with_callbacks in [false, true] {
+        let mut world = actor();
+        world.add_entity(Entity::new(EntityId(2), "target", 100., 1000., true));
+        let hooks = if with_callbacks {
+            json!([
+                {"Event":"OnCreate", "CallbackConfig":[local(4)]},
+                {"Event":"OnRefresh", "CallbackConfig":[local(7)]},
+                {"Event":"OnStack", "CallbackConfig":[copy_local(1)]}
+            ])
+        } else {
+            json!([])
+        };
+        world.bundle_mut().load_ability_value("cast", &json!({"Modifiers":{
+            "parent":{"Stacking":"Replace", "_CallbackList":hooks,
+                "AdditionConfig":{"SubModifierList":[{"Name":"child",
+                    "TargetType":{"Alias":"ModifierOwnerEntity"},
+                    "DynamicValues":{"8":{"IsDynamic":true,"DynamicKey":{"Hash":77}}}}]}},
+            "child":{"Stacking":"Replace"}
+        }}));
+        let mut ctx = ExecutionContext::new("actor", "cast");
+        ctx.param_entity_id = Some("target".into());
+        ctx.local_dynamics.insert(77, 19.);
+        let attach = json!({"$type":"RPG.GameCore.AddModifier", "ModifierName":"parent",
+            "TargetType":{"Alias":"ParamEntity"}});
+        for value in [4., 7.] {
+            world.execute_task(&attach, &mut ctx).unwrap();
+            let uid = world.modifier_engine.owner_modifier_uids_slice("target", Some("child"))[0];
+            let child = world.modifier_engine.get_modifier(uid).unwrap();
+            assert_eq!(child.dynamic_values[&8], if with_callbacks { value } else { 19. });
+            assert_eq!(fields(&world)[0], with_callbacks.then_some(value));
+            assert_eq!(ctx.local_dynamics[&77], 19.);
+            assert!(ctx.modifier_uid.is_none() && ctx.modifier_owner_id.is_none());
+        }
+    }
+}
+
+#[test]
+fn listener_siblings_inherit_parent_locals_but_share_hit_changes_even_on_error() {
+    let mut world = actor();
+    let change = json!({"$type":"RPG.GameCore.ModifyDamageData", "DamageValue":3});
+    for (name, tasks) in [
+        ("first", json!([local(7), change])),
+        ("second", json!([copy_local(1), local(4), change])),
+        ("last", json!([copy_local(2), {"$type":"BadListenerTask"}])),
+    ] {
+        world.bundle_mut().load_global_modifier_value(
+            name,
+            &json!({"_CallbackList":[{"Event":"OnBeforeHitAll", "CallbackConfig":tasks}]}),
+        );
+        world.grant_modifier_simple("actor", "actor", name).unwrap().unwrap();
+    }
+    let mut ctx = ExecutionContext::new("caster", "hit");
+    ctx.modifier_owner_id = Some("parent".into());
+    ctx.local_dynamics.insert(77, 19.);
+    ctx.damage_data = Some(FxHashMap::default());
+    let err = world.dispatch_event("OnBeforeHitAll", Some("actor"), &mut ctx).unwrap_err();
+    assert!(err.contains("BadListenerTask") && err.contains("modifier=last"));
+    assert_eq!(fields(&world)[..2], [Some(19.), Some(19.)]);
+    assert_eq!(ctx.local_dynamics[&77], 19.);
+    assert_eq!(ctx.damage_data.unwrap()["DamageValue"], 6.);
+    assert_eq!((ctx.caster_id.as_str(), ctx.ability_name.as_str()), ("caster", "hit"));
+    assert_eq!(ctx.modifier_owner_id.as_deref(), Some("parent"));
+    assert!(ctx.modifier_uid.is_none() && ctx.listener_site.is_none());
+    assert!(world.task_path.is_empty());
+}
+
+#[test]
 fn listener_snapshot_and_lifecycle_continue_in_order_and_unwind_on_failure() {
     let mut world = actor();
     let attach = |name| json!({"$type":"RPG.GameCore.AddModifier", "TargetType":{"Alias":"Caster"}, "ModifierName":name});
@@ -779,8 +847,8 @@ fn listener_snapshot_and_lifecycle_continue_in_order_and_unwind_on_failure() {
     let callback = |event, tasks| json!({"Event":event, "CallbackConfig":[when(tasks)]});
     let choose = json!({"$type":"RPG.GameCore.RandomConfig", "OddsList":[1,1],
         "TaskList":[[attach("late"), add(2,1)], {"$type":"BadListenerTask"}]});
-    let first = callback("OnModifierAdd", json!([add(1, 1), choose]));
-    let next = callback("OnModifierAdd", json!([add(3, 1), draw()]));
+    let first = callback("OnModifierAdd", json!([add(1, 1), local(99), choose]));
+    let next = callback("OnModifierAdd", json!([copy_local(7), add(3, 1), draw()]));
     let listen = callback("OnListenModifierAdd", json!([add(4, 1), draw()]));
     let added = callback("OnAddModifierSuc", json!([add(5, 1)]));
     let late = callback("OnModifierAdd", json!([add(3, 10)]));
@@ -847,6 +915,7 @@ fn listener_snapshot_and_lifecycle_continue_in_order_and_unwind_on_failure() {
     assert!(world.active_listener_events.is_empty());
     assert!(world.modifier_engine.has_modifier("actor", "late", None));
     assert_eq!(fields(&world), [1., 1., 1., 1., 1., 19.].map(Some));
+    assert_eq!(world.entity_dynamics.get_str("actor", 7), Some(0.));
     finished(&world);
 }
 

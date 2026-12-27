@@ -5,8 +5,8 @@ pub mod session;
 mod setup;
 
 pub use loadout::{Avatar, Relic, Roll};
-pub(crate) use setup::PreparedBattle;
+pub(crate) use setup::AxisSetup;
 pub use setup::{
     BattleInput, BuildSummary, ChallengeOptions, Endgame, MemberSummary, PeakOptions, PreBattle,
-    Tier, Training,
+    PreparedBattle, Tier, Training,
 };
