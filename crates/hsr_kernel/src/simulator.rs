@@ -53,6 +53,10 @@ pub struct ActorSkillSet {
     pub skill_ids_by_key: FxHashMap<String, i32>,
     /// Skill keys / entry abilities whose Excel `SkillEffect` deals damage.
     pub damaging_skill_keys: FxHashSet<String>,
+    /// Skill keys / entry abilities whose `TargetInfo.IsDynamicTarget` is true.
+    pub dynamic_target_skill_keys: FxHashSet<String>,
+    /// Skill keys / entry abilities marked `"IsSilence": true` in config.
+    pub silent_skill_keys: FxHashSet<String>,
 }
 
 impl ActorSkillSet {
@@ -78,6 +82,8 @@ impl ActorSkillSet {
             skill_child_lists: FxHashMap::default(),
             skill_ids_by_key: FxHashMap::default(),
             damaging_skill_keys: FxHashSet::default(),
+            dynamic_target_skill_keys: FxHashSet::default(),
+            silent_skill_keys: FxHashSet::default(),
         }
     }
 
@@ -558,6 +564,19 @@ impl TurnSimulator {
                         continue;
                     }
                 }
+                if let Some(ref owner_name) = e.body_part_owner {
+                    let owner_dead = self
+                        .world
+                        .entities
+                        .iter()
+                        .find(|l| &l.name == owner_name)
+                        .is_some_and(|l| {
+                            l.current_hp <= 0.0 && !l.is_infinite_hp && !l.vm_limbo_pending
+                        });
+                    if owner_dead {
+                        continue;
+                    }
+                }
                 if e.is_infinite_hp {
                     has_infinite = true;
                 } else {
@@ -927,7 +946,7 @@ impl TurnSimulator {
         sk_key: &str,
         targets: Vec<String>,
     ) -> Vec<String> {
-        if sk_key.is_empty() || targets.len() < 2 {
+        if sk_key.is_empty() {
             return targets;
         }
         let is_enemy = self
@@ -948,7 +967,16 @@ impl TurnSimulator {
             .get("TargetType")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if t_type != "EnemySelect" {
+        if matches!(
+            t_type,
+            "AllTeamMember" | "AllTeamMemberExceptSelf" | "AllLightMember" | "Caster"
+        ) && targets
+            .iter()
+            .any(|tid| self.world.get_entity(tid).is_some_and(|e| e.is_enemy))
+        {
+            return self.resolve_skill_targets(actor_name, sk_key, "", false, false);
+        }
+        if targets.len() < 2 || t_type != "EnemySelect" {
             return targets;
         }
         let picked_names: Vec<&str> = self
@@ -1285,6 +1313,16 @@ impl TurnSimulator {
             if val > 0.0 {
                 return max_ep.min(val);
             }
+        } else if let Some(be_skills) = self.world.battle_event_skills.get(actor_name) {
+            let meta = be_skills
+                .get(sk_key)
+                .or_else(|| be_skills.get("Skill03"))
+                .or_else(|| be_skills.values().find(|m| m.skill_type == "Ultra"));
+            if let Some(m) = meta {
+                if m.sp_need > 0.0 {
+                    return max_ep.min(m.sp_need);
+                }
+            }
         }
         max_ep
     }
@@ -1343,6 +1381,13 @@ impl TurnSimulator {
                 .get(ult_sk_key)
                 .is_some_and(|a| !a.is_empty())
                 || !s.ult_ability.is_empty()
+        }) || self.world.battle_event_skills.get(actor_name).is_some_and(|m| {
+            m.get(ult_sk_key)
+                .is_some_and(|sm| !sm.entry_ability.is_empty())
+                || m.get("Skill03")
+                    .is_some_and(|sm| !sm.entry_ability.is_empty())
+                || m.values()
+                    .any(|sm| sm.skill_type == "Ultra" && !sm.entry_ability.is_empty())
         });
         if !has_ult {
             return false;
@@ -1369,7 +1414,7 @@ impl TurnSimulator {
         self.world.get_entity(actor_name).is_some_and(|e| {
             !e.is_enemy
                 && !e.is_countdown
-                && !e.is_battle_event
+                && (!e.is_battle_event || e.battle_event_sub_type == "AssistEvent")
                 && (e.current_hp > 0.0 || e.is_infinite_hp)
                 && e.energy >= req - 1e-4
         })
@@ -1800,8 +1845,8 @@ impl TurnSimulator {
                 eff_targets = ov_tgts;
             }
         } else if self.replay_plan.is_some() {
-            if action.emit_insert_events
-                || (is_memosprite_actor && action.category != ActionScheduleCategory::AutoSkill)
+            if action.category != ActionScheduleCategory::AutoSkill
+                && (action.emit_insert_events || is_memosprite_actor)
             {
                 if let Some((dec_kind, dec_tgts)) =
                     self.pop_replay_actor_decision(&action.actor_id, true)
@@ -1814,7 +1859,6 @@ impl TurnSimulator {
                     && !is_memosprite_actor
                     && action.emit_insert_events
                     && action.override_ability.is_none()
-                    && action.category != ActionScheduleCategory::AutoSkill
                     && self.replay_plan.as_ref().is_some_and(|p| {
                         p.actor_queues
                             .get(&action.actor_id)
@@ -1829,7 +1873,12 @@ impl TurnSimulator {
                     return Ok(executed);
                 }
             } else if action.category == ActionScheduleCategory::AutoSkill {
-                self.replay_on_auto_chained_skill(&action.actor_id, 0);
+                let want_kind = match action.action_kind {
+                    ActionKind::Skill => Some("skill"),
+                    ActionKind::Basic => Some("basic"),
+                    _ => None,
+                };
+                self.replay_on_auto_chained_skill_kind(&action.actor_id, 0, want_kind);
             }
         } else if !is_enemy
             && !is_memosprite_actor
@@ -2078,6 +2127,15 @@ impl TurnSimulator {
         })();
         self.world.in_insert_action = prev_ins;
         exec_res?;
+        let is_off_bar_memosprite = self
+            .world
+            .get_entity(&action.actor_id)
+            .is_some_and(|e| e.is_memosprite && !e.have_action_delay);
+        if executed > 0 && is_off_bar_memosprite && action.override_ability.is_none() {
+            self.world.status_mgr.tick_on_turn_end(&action.actor_id);
+            self.world
+                .tick_life_step_with_lifecycle("TurnEnd", &action.actor_id)?;
+        }
         if action.emit_insert_events {
             let mut ev_ctx = ExecutionContext::new(action.actor_id.clone(), String::new());
             ev_ctx.param_entity_id = Some(action.actor_id.clone());
@@ -3712,6 +3770,15 @@ mod tests {
                             }]
                         },
                         {
+                            "Event": "OnListenBeforeSkillUse",
+                            "CallbackConfig": [{
+                                "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                                "TargetType": {"Alias": "ModifierOwnerEntity"},
+                                "Key": {"Value": "BeforeSkillCnt"},
+                                "AddValue": {"FixedValue": {"Value": 1.0}}
+                            }]
+                        },
+                        {
                             "Event": "OnListenAfterSkillUse",
                             "CallbackConfig": [{
                                 "$type": "RPG.GameCore.SetDynamicValueByAddValue",
@@ -3756,7 +3823,7 @@ mod tests {
             Some(1.0)
         );
 
-        // 2) During continuous_action_hold, execute_skill_frame suppresses OnListenAfterSkillUse
+        // 2) During continuous_action_hold, execute_skill_frame suppresses OnListenBeforeSkillUse & OnListenAfterSkillUse
         sim.world.scheduler.acquire_continuous_action_hold();
         sim.execute_skill_frame(
             "DPS",
@@ -3768,6 +3835,12 @@ mod tests {
             false,
         )
         .unwrap();
+        assert_eq!(
+            sim.world
+                .entity_dynamics
+                .get_str("DPS", crate::expr::dotnet_hash("BeforeSkillCnt")),
+            None
+        );
         assert_eq!(
             sim.world
                 .entity_dynamics
@@ -3790,8 +3863,64 @@ mod tests {
         assert_eq!(
             sim.world
                 .entity_dynamics
+                .get_str("DPS", crate::expr::dotnet_hash("BeforeSkillCnt")),
+            Some(1.0)
+        );
+        assert_eq!(
+            sim.world
+                .entity_dynamics
                 .get_str("DPS", crate::expr::dotnet_hash("AfterSkillCnt")),
             Some(1.0)
         );
+    }
+
+    #[test]
+    fn test_has_living_side_ignores_body_parts_of_dead_owner() {
+        let boss = Entity::new(EntityId(10), "Boss", 100.0, 1000.0, true);
+        let mut part = Entity::new(EntityId(11), "Boss_Part", 100.0, 500.0, true);
+        part.is_body_part = true;
+        part.body_part_owner = Some("Boss".to_string());
+        let ally = Entity::new(EntityId(1), "Ally", 100.0, 1000.0, false);
+
+        let mut sim = TurnSimulator::new();
+        sim.world.entities.extend([ally, boss, part]);
+
+        assert!(sim.has_living_side(true));
+
+        // Kill boss while body part still has HP > 0.
+        sim.world.get_entity_mut("Boss").unwrap().current_hp = 0.0;
+        sim.world.get_entity_mut("Boss").unwrap().vm_limbo_pending = false;
+        assert!(!sim.has_living_side(true));
+
+        // If owner is in limbo waiting for phase transition, side is still alive.
+        sim.world.get_entity_mut("Boss").unwrap().vm_limbo_pending = true;
+        assert!(sim.has_living_side(true));
+
+        // An unrelated living finite enemy keeps the side alive even when boss is dead.
+        sim.world.get_entity_mut("Boss").unwrap().vm_limbo_pending = false;
+        sim.world.entities.push(Entity::new(EntityId(12), "Add", 100.0, 200.0, true));
+        assert!(sim.has_living_side(true));
+    }
+
+    #[test]
+    fn test_owner_death_tears_down_body_parts() {
+        let mut boss = Entity::new(EntityId(10), "Boss", 100.0, 1000.0, true);
+        boss.current_hp = 0.0;
+        let mut part = Entity::new(EntityId(11), "Boss_Part", 100.0, 500.0, true);
+        part.is_body_part = true;
+        part.body_part_owner = Some("Boss".to_string());
+        let ally = Entity::new(EntityId(1), "Ally", 100.0, 1000.0, false);
+
+        let mut sim = TurnSimulator::new();
+        sim.world.entities.extend([ally, boss, part]);
+        sim.world.ready_queue.push("Boss_Part".to_string());
+
+        sim.world.dispatch_listen_die_once("Boss", "Ally").unwrap();
+
+        let part_ent = sim.world.get_entity("Boss_Part").unwrap();
+        assert_eq!(part_ent.current_hp, 0.0);
+        assert!(part_ent.is_unselectable);
+        assert!(!sim.world.ready_queue.iter().any(|n| n == "Boss_Part"));
+        assert!(!sim.has_living_side(true));
     }
 }

@@ -257,6 +257,118 @@ fn accumulate_stat_entry(
     }
 }
 
+/// Official Break/Elation family members are not independent additive stat
+/// contributors: writing Base or Convert refreshes `plain = Base + Convert`
+/// via RefreshPropertyWithBaseConvert -> ModifyProperty(plain), which applies
+/// the plain property's adsorption config. The legacy map keeps raw Base and
+/// Convert slots, so stat aggregation derives the effective plain value here.
+/// This preserves the raw property map for existing direct readers.
+fn family_raw_contributions(
+    props: &FxHashMap<String, f64>,
+    zero_props: Option<&FxHashSet<String>>,
+) -> [(StatType, Option<f64>); 2] {
+    let mut out = [(StatType::BreakEffect, None), (StatType::Elation, None)];
+    for (slot, source) in ["BreakDamageAddedRatio", "ElationDamageAddedRatio"]
+        .into_iter()
+        .enumerate()
+    {
+        let Some(link) = crate::vm::verified_dynamic::official_base_convert_link(source) else {
+            continue;
+        };
+        let fetch = |name: &str| -> Option<f64> {
+            if zero_props.is_some_and(|zp| zp.contains(name)) {
+                None
+            } else {
+                props.get(name).copied()
+            }
+        };
+        let base = fetch(link.base_property);
+        let convert = fetch(link.convert_property);
+        let plain = fetch(link.final_property);
+        let raw = if base.is_some() || convert.is_some() {
+            base.unwrap_or(0.0) + convert.unwrap_or(0.0)
+        } else if let Some(v) = plain {
+            v
+        } else {
+            continue;
+        };
+        out[slot].1 = Some(raw);
+    }
+    out
+}
+
+/// Applies the official plain-property adsorption for BreakEffect / Elation
+/// once to a combined raw total (`Base + Convert` or direct-plain). Unsupported
+/// non-finite values keep their raw value rather than silently snapping.
+pub(crate) fn adsorb_family_stat_value(stat_type: StatType, raw: f64) -> f64 {
+    let source = match stat_type {
+        StatType::BreakEffect => "BreakDamageAddedRatio",
+        StatType::Elation => "ElationDamageAddedRatio",
+        _ => return raw,
+    };
+    let adsorbed = match crate::vm::verified_dynamic::official_property_adsorption(source, raw) {
+        Some(Ok(value)) => value,
+        _ => raw,
+    };
+    if adsorbed.is_finite() && adsorbed.abs() < 1e-12 {
+        0.0
+    } else {
+        adsorbed
+    }
+}
+
+#[cfg(test)]
+fn adsorb_family_raw_totals(totals: [Option<f64>; 2]) -> [(StatType, f64); 2] {
+    let mut out = [(StatType::BreakEffect, 0.0), (StatType::Elation, 0.0)];
+    for slot in 0..2 {
+        if let Some(raw) = totals[slot] {
+            let stat = if slot == 0 {
+                StatType::BreakEffect
+            } else {
+                StatType::Elation
+            };
+            out[slot].1 = adsorb_family_stat_value(stat, raw);
+        }
+    }
+    out
+}
+
+/// Sum raw Base+Convert / direct-plain candidates across modifiers first,
+/// then apply plain adsorption once to the total — matching official
+/// `RefreshPropertyWithBaseConvert` (Base+Convert summed before plain Set).
+#[cfg(test)]
+pub(crate) fn adsorbed_family_total_first_values<'a, I>(
+    modifier_props: I,
+    zero_props: Option<&FxHashSet<String>>,
+) -> [(StatType, f64); 2]
+where
+    I: IntoIterator<Item = &'a FxHashMap<String, f64>>,
+{
+    let mut totals = [None::<f64>; 2];
+    for props in modifier_props {
+        let raw = family_raw_contributions(props, zero_props);
+        for slot in 0..2 {
+            if let Some(value) = raw[slot].1 {
+                totals[slot] = Some(totals[slot].unwrap_or(0.0) + value);
+            }
+        }
+    }
+    adsorb_family_raw_totals(totals)
+}
+
+fn is_adsorbed_family_property(prop_name: &str) -> bool {
+    matches!(
+        prop_name,
+        "BreakDamageAddedRatio"
+            | "BreakDamageAddedRatioBase"
+            | "BreakDamageAddedRatioConvert"
+            | "ElationDamageAddedRatio"
+            | "ElationDamageAddedRatioBase"
+            | "ElationDamageAddedRatioConvert"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compute_stat_table_into(
     out: &mut [(f64, f64); STAT_TYPE_COUNT],
     uids: &[u64],
@@ -279,6 +391,7 @@ fn compute_stat_table_into(
     };
     let check_deferred = !deferred_prev_props_by_uid.is_empty();
     let needs_filter = exclude_transfers || category.is_some();
+    let mut family_raw_totals = [None::<f64>; 2];
 
     if !needs_filter {
         for &uid in uids {
@@ -305,6 +418,9 @@ fn compute_stat_table_into(
                 if zero_props.is_some_and(|zp| zp.contains(prop_name)) {
                     continue;
                 }
+                if is_adsorbed_family_property(prop_name) {
+                    continue;
+                }
                 if is_enemy && prop_name == "DefenceAddedRatio" {
                     accumulate_stat_entry(out, StatType::DefShred, ModifierOp::Add, -fval);
                     continue;
@@ -313,6 +429,24 @@ fn compute_stat_table_into(
                     continue;
                 };
                 accumulate_stat_entry(out, st, op, fval);
+            }
+            for (slot, (_, raw)) in
+                family_raw_contributions(props, zero_props).into_iter().enumerate()
+            {
+                if let Some(value) = raw {
+                    family_raw_totals[slot] =
+                        Some(family_raw_totals[slot].unwrap_or(0.0) + value);
+                }
+            }
+        }
+        for (slot, raw_opt) in family_raw_totals.into_iter().enumerate() {
+            if let Some(raw) = raw_opt {
+                let stat = if slot == 0 {
+                    StatType::BreakEffect
+                } else {
+                    StatType::Elation
+                };
+                accumulate_stat_entry(out, stat, ModifierOp::Add, raw);
             }
         }
         return;
@@ -351,6 +485,12 @@ fn compute_stat_table_into(
             if zero_props.is_some_and(|zp| zp.contains(prop_name)) {
                 continue;
             }
+            if is_adsorbed_family_property(prop_name) {
+                if prop_name.ends_with("Convert") {
+                    has_convert = true;
+                }
+                continue;
+            }
             let mapped_item = if is_enemy && prop_name == "DefenceAddedRatio" {
                 if category == Some(StatusCategory::Buff) {
                     continue;
@@ -379,7 +519,9 @@ fn compute_stat_table_into(
             }
         }
 
-        if stack_len == 0 {
+        let family_raw = family_raw_contributions(props, zero_props);
+        let has_family_raw = family_raw.iter().any(|(_, value)| value.is_some());
+        if stack_len == 0 && !has_family_raw {
             continue;
         }
         if has_convert && exclude_transfers {
@@ -405,6 +547,21 @@ fn compute_stat_table_into(
         }
         for &(mod_stat, mod_op, mod_val) in &overflow {
             accumulate_stat_entry(out, mod_stat, mod_op, mod_val);
+        }
+        for (slot, (_, value)) in family_raw.into_iter().enumerate() {
+            if let Some(v) = value {
+                family_raw_totals[slot] = Some(family_raw_totals[slot].unwrap_or(0.0) + v);
+            }
+        }
+    }
+    for (slot, raw_opt) in family_raw_totals.into_iter().enumerate() {
+        if let Some(raw) = raw_opt {
+            let stat = if slot == 0 {
+                StatType::BreakEffect
+            } else {
+                StatType::Elation
+            };
+            accumulate_stat_entry(out, stat, ModifierOp::Add, raw);
         }
     }
 }
@@ -497,6 +654,7 @@ pub struct VmModifierInstance {
     pub team_block_rate: f64,
     pub team_block_max: f64,
     pub team_block_cur: f64,
+    pub boost_point_dirty: i32,
     pub team_block_predicate: Option<serde_json::Value>,
     pub single_block_max: f64,
     pub single_block_cur: f64,
@@ -557,6 +715,7 @@ pub struct AddModifierParams<'a> {
     pub ability_name: &'a str,
     pub reference_mod_name: &'a str,
     pub life_time: Option<f64>,
+    pub life_step_immediately: bool,
     pub count: Option<i32>,
     pub max_layer: Option<i32>,
     pub halo_parent_uid: Option<u64>,
@@ -819,6 +978,7 @@ pub struct ModifierEngine {
     owner_flags_dirty: FxHashSet<String>,
     pub team_block_count: usize,
     pub team_block_uids: Vec<u64>,
+    pub boost_point_dirty_uids: Vec<u64>,
     owner_prop_uids: Vec<Vec<u64>>,
     bind_value_deltas: Vec<ModifierBindValueDelta>,
 }
@@ -872,6 +1032,7 @@ impl ModifierEngine {
         }
     }
 
+
     #[inline]
     pub fn record_team_block_uid(&mut self, uid: u64) {
         if !self.team_block_uids.contains(&uid) {
@@ -886,6 +1047,46 @@ impl ModifierEngine {
             self.team_block_uids.swap_remove(pos);
             self.team_block_count = self.team_block_uids.len();
         }
+    }
+
+    pub fn set_boost_point_dirty(&mut self, uid: u64, count: i32) {
+        let clamped = count.max(0);
+        let Some(m) = self.by_uid.get_mut(&uid) else {
+            return;
+        };
+        m.boost_point_dirty = clamped;
+        if clamped > 0 {
+            if !self.boost_point_dirty_uids.contains(&uid) {
+                self.boost_point_dirty_uids.push(uid);
+            }
+        } else {
+            self.remove_boost_point_dirty_uid(uid);
+        }
+    }
+
+    #[inline]
+    pub fn remove_boost_point_dirty_uid(&mut self, uid: u64) {
+        if !self.boost_point_dirty_uids.is_empty() {
+            if let Some(pos) = self.boost_point_dirty_uids.iter().position(|&u| u == uid) {
+                self.boost_point_dirty_uids.swap_remove(pos);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn total_boost_point_dirty(&self) -> i32 {
+        if self.boost_point_dirty_uids.is_empty() {
+            return 0;
+        }
+        let mut total = 0i32;
+        for &uid in &self.boost_point_dirty_uids {
+            if let Some(m) = self.by_uid.get(&uid) {
+                if !m.destroyed && !m.stats_detached && m.boost_point_dirty > 0 {
+                    total = total.saturating_add(m.boost_point_dirty);
+                }
+            }
+        }
+        total
     }
 
     #[inline]
@@ -1897,7 +2098,17 @@ impl ModifierEngine {
             self.next_order += 1;
 
             let init_layer = if params.is_layer_add && params.count.is_some() {
-                params.count.unwrap().max(0).min(eff_max_layer)
+                let c = params.count.unwrap();
+                if c == 0 {
+                    def.layer_add_when_stack
+                        .as_ref()
+                        .map(|la| la.eval(&mut hash_resolver, 1.0).round_ties_even() as i32)
+                        .unwrap_or(0)
+                        .max(0)
+                        .min(eff_max_layer)
+                } else {
+                    c.max(0).min(eff_max_layer)
+                }
             } else {
                 init_count_val.unwrap_or(1).max(1).min(eff_max_layer)
             };
@@ -1961,6 +2172,7 @@ impl ModifierEngine {
                 team_block_rate: 1.0,
                 team_block_max: 0.0,
                 team_block_cur: 0.0,
+                boost_point_dirty: 0,
                 team_block_predicate: None,
                 single_block_max: 0.0,
                 single_block_cur: 0.0,
@@ -2118,6 +2330,8 @@ impl ModifierEngine {
         if let Some(m) = self.by_uid.get(&uid) {
             if m.life_time.is_some()
                 && m.life_step_moment == "TurnEnd"
+                && !params.life_step_immediately
+                && !def.life_step_immediately
                 && (is_new
                     || !matches!(
                         stacking,
@@ -2426,8 +2640,7 @@ impl ModifierEngine {
         total
     }
 
-    /// Cached `(flat_sum, pct_sum)` aggregation with 1-to-1 parity to `ModifierEngine.get_stat_sums`.
-    pub fn get_stat_sums(
+    fn get_stat_sums_raw(
         &mut self,
         entity_name: &str,
         stat_type: StatType,
@@ -2471,7 +2684,7 @@ impl ModifierEngine {
         owner_cache.tables[idx][bucket]
     }
 
-    pub fn get_stat_sums_ref(
+    fn get_stat_sums_raw_ref(
         &self,
         entity_name: &str,
         stat_type: StatType,
@@ -2505,6 +2718,93 @@ impl ModifierEngine {
         );
         table[bucket]
     }
+
+    /// Cached unadsorbed VM contribution for BreakEffect / Elation family stats,
+    /// so `BattleWorld` can sum `base + StatusManager + VM` in raw space and apply
+    /// official plain adsorption once to the unified total.
+    #[inline]
+    pub(crate) fn get_family_raw_sum(
+        &mut self,
+        entity_name: &str,
+        stat_type: StatType,
+        exclude_transfers: bool,
+        category: Option<StatusCategory>,
+        is_enemy: bool,
+    ) -> f64 {
+        self.get_stat_sums_raw(entity_name, stat_type, exclude_transfers, category, is_enemy).0
+    }
+
+    #[inline]
+    pub(crate) fn get_family_raw_sum_ref(
+        &self,
+        entity_name: &str,
+        stat_type: StatType,
+        exclude_transfers: bool,
+        category: Option<StatusCategory>,
+        is_enemy: bool,
+    ) -> f64 {
+        self.get_stat_sums_raw_ref(entity_name, stat_type, exclude_transfers, category, is_enemy).0
+    }
+
+    #[inline]
+    fn finalize_stat_sums_pair(
+        stat_type: StatType,
+        exclude_transfers: bool,
+        raw_pair: (f64, f64),
+    ) -> (f64, f64) {
+        if matches!(stat_type, StatType::BreakEffect | StatType::Elation) {
+            if exclude_transfers {
+                let v = if raw_pair.0.is_finite() && raw_pair.0.abs() < 1e-12 {
+                    0.0
+                } else {
+                    raw_pair.0
+                };
+                (v, raw_pair.1)
+            } else {
+                (adsorb_family_stat_value(stat_type, raw_pair.0), raw_pair.1)
+            }
+        } else {
+            raw_pair
+        }
+    }
+
+    /// Cached `(flat_sum, pct_sum)` aggregation with 1-to-1 parity to `ModifierEngine.get_stat_sums`.
+    pub fn get_stat_sums(
+        &mut self,
+        entity_name: &str,
+        stat_type: StatType,
+        exclude_transfers: bool,
+        category: Option<StatusCategory>,
+        is_enemy: bool,
+    ) -> (f64, f64) {
+        let raw_pair = self.get_stat_sums_raw(
+            entity_name,
+            stat_type,
+            exclude_transfers,
+            category,
+            is_enemy,
+        );
+        Self::finalize_stat_sums_pair(stat_type, exclude_transfers, raw_pair)
+    }
+
+    pub fn get_stat_sums_ref(
+        &self,
+        entity_name: &str,
+        stat_type: StatType,
+        exclude_transfers: bool,
+        category: Option<StatusCategory>,
+        is_enemy: bool,
+    ) -> (f64, f64) {
+        let raw_pair = self.get_stat_sums_raw_ref(
+            entity_name,
+            stat_type,
+            exclude_transfers,
+            category,
+            is_enemy,
+        );
+        Self::finalize_stat_sums_pair(stat_type, exclude_transfers, raw_pair)
+    }
+
 
     /// Destroy a modifier and cascade-destroy its `sub_modifier_links` and `DependencyOnRemove` dependents.
     /// Returns the list of destroyed UIDs in destruction order.
@@ -2563,6 +2863,7 @@ impl ModifierEngine {
         {
             self.remove_team_block_uid(uid);
         }
+        self.remove_boost_point_dirty_uid(uid);
         if mod_name == "OneMorePerTurn" && !owner_id.is_empty() {
             self.one_more_per_turn_owners.insert(owner_id.clone());
         }
@@ -4061,6 +4362,7 @@ mod tests {
             team_block_rate: 1.0,
             team_block_max: 0.0,
             team_block_cur: 0.0,
+            boost_point_dirty: 0,
             team_block_predicate: None,
             single_block_max: 0.0,
             single_block_cur: 0.0,
@@ -4316,6 +4618,7 @@ mod tests {
             team_block_rate: 1.0,
             team_block_max: 0.0,
             team_block_cur: 0.0,
+            boost_point_dirty: 0,
             team_block_predicate: None,
             single_block_max: 0.0,
             single_block_cur: 0.0,
@@ -4718,5 +5021,252 @@ mod tests {
         map.clear();
         assert!(map.is_empty());
         assert!(map.get(&3).is_none());
+    }
+
+    #[test]
+    fn adsorbed_family_matches_official_probe_base_only_samples() {
+        // Runtime base-only property samples show plain == Base at 4-decimal
+        // display precision and no non-zero Convert entry. `plain = adsorp(Base + Convert)` with missing Convert
+        // treated as zero must preserve those samples.
+        let samples = [0.2, 0.3685, 0.1685, 0.3102, 0.1102, 1.1348, 0.9348];
+        let mut props = FxHashMap::default();
+        for value in samples {
+            props.clear();
+            props.insert("BreakDamageAddedRatioBase".to_string(), value);
+            let effective = adsorbed_family_total_first_values([&props], None);
+            assert_eq!(effective[0].0, StatType::BreakEffect);
+            assert!(
+                (effective[0].1 - value).abs() < 1e-12,
+                "runtime sample {value} became {}",
+                effective[0].1
+            );
+            assert_eq!(effective[1], (StatType::Elation, 0.0));
+        }
+        // Boundary example in the same model: Convert is present, so the plain
+        // final falls on the 1e-3 grid within tolerance.
+        props.clear();
+        props.insert("BreakDamageAddedRatioBase".to_string(), 0.5);
+        props.insert("BreakDamageAddedRatioConvert".to_string(), 0.73410000003);
+        let effective = adsorbed_family_total_first_values([&props], None);
+        assert!((effective[0].1 - 1.234).abs() < 1e-12);
+    }
+
+    #[test]
+    fn adsorbed_family_elation_and_zeroed_sources_follow_official_links() {
+        let mut props = FxHashMap::default();
+        // Elation uses the same Base+Convert -> plain refresh chain and digits=3 config.
+        props.insert("ElationDamageAddedRatioBase".to_string(), 0.5);
+        props.insert(
+            "ElationDamageAddedRatioConvert".to_string(),
+            0.73410000003,
+        );
+        let effective = adsorbed_family_total_first_values([&props], None);
+        assert_eq!(effective[0], (StatType::BreakEffect, 0.0));
+        assert_eq!(effective[1].0, StatType::Elation);
+        assert!((effective[1].1 - 1.234).abs() < 1e-12);
+
+        // A reinit-zero set removes the Convert contribution before aggregation.
+        let mut zeroed = FxHashSet::default();
+        zeroed.insert("ElationDamageAddedRatioConvert".to_string());
+        let effective = adsorbed_family_total_first_values([&props], Some(&zeroed));
+        assert!((effective[1].1 - 0.5).abs() < 1e-12);
+
+        // Direct plain writes are adsorbed by the plain catalog entry.
+        props.clear();
+        props.insert("BreakDamageAddedRatio".to_string(), 1.23410000003);
+        let effective = adsorbed_family_total_first_values([&props], None);
+        assert!((effective[0].1 - 1.234).abs() < 1e-12);
+
+        // Non-finite input keeps its raw value instead of silently snapping.
+        props.clear();
+        props.insert("BreakDamageAddedRatioBase".to_string(), f64::NAN);
+        let effective = adsorbed_family_total_first_values([&props], None);
+        assert!(effective[0].1.is_nan());
+    }
+
+    #[test]
+    fn family_total_first_sums_raw_contributions_before_single_adsorption() {
+        // Two modifiers each contribute a Break Convert of 0.00006. Summing raw
+        // contributions first gives 0.00012 (> 0.00010000006 snap threshold),
+        // which must remain 0.00012 rather than collapsing to 0.0.
+        let mut first = FxHashMap::default();
+        first.insert("BreakDamageAddedRatioConvert".to_string(), 0.00006);
+        let second = first.clone();
+        let total_first = adsorbed_family_total_first_values([&first, &second], None);
+        assert!((total_first[0].1 - 0.00012).abs() <= 1e-12);
+
+        // Single modifier with Base + Convert snaps on the combined total.
+        let mut single = FxHashMap::default();
+        single.insert("BreakDamageAddedRatioBase".to_string(), 0.5);
+        single.insert("BreakDamageAddedRatioConvert".to_string(), 0.73410000003);
+        let total = adsorbed_family_total_first_values([&single], None)[0].1;
+        assert!((total - 1.234).abs() <= 1e-12);
+    }
+
+
+    #[test]
+    fn compute_stat_table_total_first_covers_counterexample_filters_deferred_and_zero_props() {
+        let mut eng = ModifierEngine::new();
+        let mut bundle = CompiledAbilityBundle::new();
+        bundle
+            .load_ability_json(
+                "Ab_FamMode",
+                r#"{"Modifiers":{"M_A":{},"M_B":{},"M_Debuff":{},"M_Elation":{}}}"#,
+            )
+            .unwrap();
+        let add = |eng: &mut ModifierEngine, owner: &str, name: &str| {
+            eng.add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: owner,
+                    caster_id: owner,
+                    mod_name: name,
+                    ability_name: "Ab_FamMode",
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap()
+            .uid
+        };
+
+        // 1) Counterexample: two Buff modifiers each with BreakConvert=0.00006,
+        // plus one non-family stat (SpeedDelta=12.0) and one Debuff modifier
+        // with BreakBase=0.2.
+        let uid_a = add(&mut eng, "Owner", "M_A");
+        let uid_b = add(&mut eng, "Owner", "M_B");
+        let uid_debuff = add(&mut eng, "Owner", "M_Debuff");
+        eng.by_uid
+            .get_mut(&uid_a)
+            .unwrap()
+            .properties
+            .insert("BreakDamageAddedRatioConvert".to_string(), 0.00006);
+        eng.by_uid
+            .get_mut(&uid_a)
+            .unwrap()
+            .properties
+            .insert("SpeedDelta".to_string(), 12.0);
+        eng.by_uid
+            .get_mut(&uid_b)
+            .unwrap()
+            .properties
+            .insert("BreakDamageAddedRatioConvert".to_string(), 0.00006);
+        {
+            let m_deb = eng.by_uid.get_mut(&uid_debuff).unwrap();
+            m_deb.status_type = "Debuff".to_string();
+            m_deb
+                .properties
+                .insert("BreakDamageAddedRatioBase".to_string(), 0.2);
+        }
+
+        // TotalFirst: raw total 0.2 + 0.00012 = 0.20012 (> 1e-4 from 0.200 grid -> stays 0.20012).
+        let (be_tot, _) = eng.get_stat_sums("Owner", StatType::BreakEffect, false, None, false);
+        assert!((be_tot - 0.20012).abs() <= 1e-12, "got {be_tot}");
+        let (be_tot_ref, _) =
+            eng.get_stat_sums_ref("Owner", StatType::BreakEffect, false, None, false);
+        assert!((be_tot_ref - 0.20012).abs() <= 1e-12);
+        // Buff-only filtered read: 0.00006 + 0.00006 = 0.00012.
+        let (buff_tot, _) = eng.get_stat_sums(
+            "Owner",
+            StatType::BreakEffect,
+            false,
+            Some(StatusCategory::Buff),
+            false,
+        );
+        assert!((buff_tot - 0.00012).abs() <= 1e-12, "got {buff_tot}");
+        // Debuff-only filtered read: 0.2.
+        let (deb_tot, _) = eng.get_stat_sums(
+            "Owner",
+            StatType::BreakEffect,
+            false,
+            Some(StatusCategory::Debuff),
+            false,
+        );
+        assert!((deb_tot - 0.2).abs() <= 1e-12);
+        // exclude_transfers=true excludes both Convert-bearing modifiers, leaving only M_Debuff (0.2).
+        let (excl_tot, _) = eng.get_stat_sums("Owner", StatType::BreakEffect, true, None, false);
+        assert!((excl_tot - 0.2).abs() <= 1e-12);
+        // Unrelated stat untouched.
+        assert_eq!(
+            eng.get_stat_sums("Owner", StatType::Speed, false, None, false),
+            (12.0, 0.0)
+        );
+
+        // 2) deferred_prev_props_by_uid: override M_B's Convert to 0.0 so Buff raw total
+        // drops to 0.00006 (<= 1e-4 -> snaps to 0.0).
+        let mut def_map = FxHashMap::default();
+        def_map.insert("BreakDamageAddedRatioConvert".to_string(), 0.0);
+        eng.deferred_prev_props_by_uid.insert(uid_b, def_map);
+        for c in &mut eng.stat_cache_by_owner {
+            c.valid_mask = 0;
+        }
+        let (buff_deferred, _) = eng.get_stat_sums(
+            "Owner",
+            StatType::BreakEffect,
+            false,
+            Some(StatusCategory::Buff),
+            false,
+        );
+        assert_eq!(buff_deferred, 0.0);
+        eng.deferred_prev_props_by_uid.clear();
+
+        // 3) reinit_zero_props_by_owner: zeroing BreakDamageAddedRatioConvert drops both
+        // Buff Convert contributions.
+        let mut zeroed = FxHashSet::default();
+        zeroed.insert("BreakDamageAddedRatioConvert".to_string());
+        eng.reinit_zero_props_by_owner
+            .insert("Owner".to_string(), zeroed);
+        for c in &mut eng.stat_cache_by_owner {
+            c.valid_mask = 0;
+        }
+        let (buff_zeroed, _) = eng.get_stat_sums(
+            "Owner",
+            StatType::BreakEffect,
+            false,
+            Some(StatusCategory::Buff),
+            false,
+        );
+        assert_eq!(buff_zeroed, 0.0);
+        let (all_zeroed, _) = eng.get_stat_sums("Owner", StatType::BreakEffect, false, None, false);
+        assert!((all_zeroed - 0.2).abs() <= 1e-12);
+        eng.reinit_zero_props_by_owner.clear();
+
+        // 4) Elation Base + Convert snaps on combined total.
+        let uid_el = add(&mut eng, "OwnerEl", "M_Elation");
+        {
+            let m_el = eng.by_uid.get_mut(&uid_el).unwrap();
+            m_el.properties
+                .insert("ElationDamageAddedRatioBase".to_string(), 0.5);
+            m_el.properties
+                .insert("ElationDamageAddedRatioConvert".to_string(), 0.73410000003);
+        }
+        let (el_tot, _) = eng.get_stat_sums("OwnerEl", StatType::Elation, false, None, false);
+        assert!((el_tot - 1.234).abs() <= 1e-12);
+    }
+
+    #[test]
+    fn adsorb_family_stat_value_matches_official_catalog_and_ignores_other_stats() {
+        // Official BreakDamageAddedRatio / ElationDamageAddedRatio catalog:
+        // digits=3, AdsorptionThresh=0.00010000006 with inclusive distance.
+        for stat in [StatType::BreakEffect, StatType::Elation] {
+            assert_eq!(adsorb_family_stat_value(stat, 1.23405), 1.234);
+            assert_eq!(adsorb_family_stat_value(stat, 1.2345), 1.2345);
+            assert_eq!(adsorb_family_stat_value(stat, 1.23410000003), 1.234);
+            assert_eq!(adsorb_family_stat_value(stat, 1.2341000002), 1.2341000002);
+            assert_eq!(adsorb_family_stat_value(stat, 1e-13), 0.0);
+            assert!(adsorb_family_stat_value(stat, f64::NAN).is_nan());
+            assert_eq!(adsorb_family_stat_value(stat, f64::INFINITY), f64::INFINITY);
+        }
+        // Non-family stats must pass through unchanged.
+        for stat in [
+            StatType::Speed,
+            StatType::AtkPercent,
+            StatType::CritRate,
+            StatType::CritDmg,
+            StatType::DmgBoost,
+            StatType::DefPercent,
+        ] {
+            assert_eq!(adsorb_family_stat_value(stat, 1.23405), 1.23405);
+        }
     }
 }

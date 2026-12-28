@@ -40,6 +40,10 @@ pub struct Entity {
     /// is a damaging effect.
     #[serde(default)]
     pub damaging_skill_keys: FxHashSet<String>,
+    /// Skill trigger keys / entry ability names whose official `TargetInfo.IsDynamicTarget`
+    /// is true.
+    #[serde(default)]
+    pub dynamic_target_skill_keys: FxHashSet<String>,
     pub eidolon: u8,
     pub level: i32,
     pub element: String,
@@ -98,6 +102,13 @@ pub struct Entity {
     // Identity & combat flags
     pub is_enemy: bool,
     pub is_memosprite: bool,
+    pub is_backup: bool,
+    #[serde(default)]
+    pub is_body_part: bool,
+    #[serde(default)]
+    pub body_part_owner: Option<String>,
+    #[serde(default)]
+    pub body_part_name: Option<String>,
     pub is_countdown: bool,
     pub is_battle_event: bool,
     pub battle_event_sub_type: String,
@@ -120,6 +131,8 @@ pub struct Entity {
     pub have_action_delay: bool,
     pub action_delay_locked: bool,
     pub action_delay_lock_whitelist: FxHashSet<String>,
+    pub action_delay_lock_allow_redirect_decrease: bool,
+    pub action_delay_lock_allow_redirect_increase: bool,
     pub barrier_guarded: bool,
     pub hp_lock_ratio: f64,
     pub initial_override_base_speed: f64,
@@ -198,6 +211,7 @@ impl Entity {
             avatar_base_type: String::new(),
             damaging_control_skills: FxHashSet::default(),
             damaging_skill_keys: FxHashSet::default(),
+            dynamic_target_skill_keys: FxHashSet::default(),
             eidolon: 0,
             level: 80,
             element: String::new(),
@@ -248,6 +262,10 @@ impl Entity {
             red_stance_active: false,
             is_enemy,
             is_memosprite: false,
+            is_backup: false,
+            is_body_part: false,
+            body_part_owner: None,
+            body_part_name: None,
             is_player_controlled: false,
             is_countdown: false,
             is_battle_event: false,
@@ -270,6 +288,8 @@ impl Entity {
             have_action_delay: true,
             action_delay_locked: false,
             action_delay_lock_whitelist: FxHashSet::default(),
+            action_delay_lock_allow_redirect_decrease: false,
+            action_delay_lock_allow_redirect_increase: false,
             barrier_guarded: false,
             hp_lock_ratio: 0.0,
             initial_override_base_speed: 0.0,
@@ -378,9 +398,12 @@ impl Entity {
 
     #[inline]
     pub fn effective_hp_cap(&self, max_hp: f64) -> f64 {
-        let cap_limit = if self.is_enemy { 1.0 } else { 0.50 };
-        let lock = self.hp_lock_ratio.clamp(0.0, cap_limit);
-        max_hp * (1.0 - lock)
+        let lock = self.hp_lock_ratio.clamp(0.0, 1.0);
+        if self.is_enemy {
+            max_hp * (1.0 - lock)
+        } else {
+            (max_hp * (1.0 - lock)).max(1.0)
+        }
     }
 
     #[inline]

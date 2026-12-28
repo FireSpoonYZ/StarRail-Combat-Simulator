@@ -147,30 +147,49 @@ impl TurnSimulator {
             self.consume_non_persistent_skill_overrides(actor_id, &sk_key);
             ("Skill".to_string(), ab, "BPSkill".to_string(), sk_key)
         } else {
-            let mapped = self
-                .world
-                .control_skill_mapping
-                .get(&(actor_id.to_string(), "ControlSkill01".to_string()))
-                .or_else(|| self.world.turn_control_skill_snapshot.get(actor_id))
-                .cloned();
-            let ab = mapped
-                .as_deref()
-                .and_then(|k| ss.skill_abilities_by_key.get(k))
-                .filter(|a| !a.is_empty())
-                .cloned()
-                .unwrap_or_else(|| ss.basic_ability.clone());
-            let sk_key = mapped.unwrap_or_else(|| "Skill01".to_string());
-            let eff_sp = self.resolve_sp_delta(actor_id, &sk_key, ss.basic_sp_delta);
-            if eff_sp > 0 {
-                let gained = self.world.sp.generate(eff_sp, actor_id, "Basic", self.world.current_av);
-                let _ = self.world.dispatch_listen_bp_change(actor_id, gained, eff_sp);
-            } else if eff_sp < 0 {
-                if self.world.consume_sp_with_boost(actor_id, -eff_sp, "Basic") {
-                    let _ = self.world.dispatch_listen_bp_change(actor_id, eff_sp, eff_sp);
+            let cancel_mapped = if self.has_disabled_skill_type(actor_id, "Normal") {
+                self.world
+                    .control_skill_mapping
+                    .get(&(actor_id.to_string(), "ControlSkill04".to_string()))
+                    .cloned()
+            } else {
+                None
+            };
+            if let Some(sk_key) = cancel_mapped {
+                let ab = ss
+                    .skill_abilities_by_key
+                    .get(&sk_key)
+                    .filter(|a| !a.is_empty())
+                    .cloned()
+                    .unwrap_or_default();
+                self.consume_non_persistent_skill_overrides(actor_id, &sk_key);
+                ("Skill".to_string(), ab, "BPSkill".to_string(), sk_key)
+            } else {
+                let mapped = self
+                    .world
+                    .control_skill_mapping
+                    .get(&(actor_id.to_string(), "ControlSkill01".to_string()))
+                    .or_else(|| self.world.turn_control_skill_snapshot.get(actor_id))
+                    .cloned();
+                let ab = mapped
+                    .as_deref()
+                    .and_then(|k| ss.skill_abilities_by_key.get(k))
+                    .filter(|a| !a.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| ss.basic_ability.clone());
+                let sk_key = mapped.unwrap_or_else(|| "Skill01".to_string());
+                let eff_sp = self.resolve_sp_delta(actor_id, &sk_key, ss.basic_sp_delta);
+                if eff_sp > 0 {
+                    let gained = self.world.sp.generate(eff_sp, actor_id, "Basic", self.world.current_av);
+                    let _ = self.world.dispatch_listen_bp_change(actor_id, gained, eff_sp);
+                } else if eff_sp < 0 {
+                    if self.world.consume_sp_with_boost(actor_id, -eff_sp, "Basic") {
+                        let _ = self.world.dispatch_listen_bp_change(actor_id, eff_sp, eff_sp);
+                    }
                 }
+                self.consume_non_persistent_skill_overrides(actor_id, &sk_key);
+                ("Basic".to_string(), ab, "Normal".to_string(), sk_key)
             }
-            self.consume_non_persistent_skill_overrides(actor_id, &sk_key);
-            ("Basic".to_string(), ab, "Normal".to_string(), sk_key)
         };
         if matches!(skill_type_str.as_str(), "BPSkill" | "Normal") {
             let hold_key = self
@@ -452,6 +471,19 @@ impl TurnSimulator {
         let targets = self.normalize_explicit_skill_targets(actor_name, skill_key, targets);
         let prev_turn_skill_targets =
             std::mem::replace(&mut self.world.current_turn_skill_targets, targets.clone());
+        let is_silence = self
+            .skill_sets
+            .get(actor_name)
+            .is_some_and(|ss| {
+                (!skill_key.is_empty() && ss.silent_skill_keys.contains(skill_key))
+                    || (!ability_name.is_empty() && ss.silent_skill_keys.contains(ability_name))
+            })
+            || self
+                .world
+                .common_skills
+                .get(&(actor_name.to_string(), skill_key.to_string()))
+                .is_some_and(|d| d.is_silence);
+        let already_in_hold = self.world.scheduler.continuous_action_hold();
         self.world.scheduler.action_frame_depth += 1;
         let res = (|| -> Result<(), String> {
             let mut frame_ctx =
@@ -462,22 +494,28 @@ impl TurnSimulator {
             frame_ctx.current_attack_type = attack_type.to_string();
             frame_ctx.param_entity_id = Some(actor_name.to_string());
 
-            if emit_ultra_prepare {
+            if !is_silence {
+                if emit_ultra_prepare {
+                    self.world
+                        .dispatch_event("OnUltraSkillPrepare", Some(actor_name), &mut frame_ctx)?;
+                    self.world
+                        .dispatch_event("OnListenUltraSkillPrepare", None, &mut frame_ctx)?;
+                }
                 self.world
-                    .dispatch_event("OnUltraSkillPrepare", Some(actor_name), &mut frame_ctx)?;
+                    .dispatch_event("OnBeforeAction", Some(actor_name), &mut frame_ctx)?;
                 self.world
-                    .dispatch_event("OnListenUltraSkillPrepare", None, &mut frame_ctx)?;
+                    .dispatch_event("OnBeforeSkillCost", Some(actor_name), &mut frame_ctx)?;
+                self.world
+                    .dispatch_event("OnBeforeSkillUse", Some(actor_name), &mut frame_ctx)?;
+                if !already_in_hold {
+                    self.world.dispatch_param_flag_callback(
+                        "CallBackBefore_OnListenBeforeSkillUse",
+                        &frame_ctx,
+                    )?;
+                    self.world
+                        .dispatch_event("OnListenBeforeSkillUse", None, &mut frame_ctx)?;
+                }
             }
-            self.world
-                .dispatch_event("OnBeforeAction", Some(actor_name), &mut frame_ctx)?;
-            self.world
-                .dispatch_event("OnBeforeSkillUse", Some(actor_name), &mut frame_ctx)?;
-            self.world.dispatch_param_flag_callback(
-                "CallBackBefore_OnListenBeforeSkillUse",
-                &frame_ctx,
-            )?;
-            self.world
-                .dispatch_event("OnListenBeforeSkillUse", None, &mut frame_ctx)?;
 
             if !ability_name.is_empty() {
                 let mut ab_ctx =
@@ -498,7 +536,7 @@ impl TurnSimulator {
             }
 
             let in_hold = self.world.scheduler.continuous_action_hold();
-            if !in_hold {
+            if !is_silence && !in_hold {
                 self.world
                     .dispatch_event("OnAfterSkillUse", Some(actor_name), &mut frame_ctx)?;
                 self.world
@@ -607,6 +645,26 @@ impl TurnSimulator {
                     .unwrap_or_else(|| s.ult_ability.clone())
             })
             .unwrap_or_default();
+        let ult_ab = if ult_ab.is_empty() {
+            let ult_sk_key = self
+                .world
+                .control_skill_mapping
+                .get(&(actor_name.to_string(), "ControlSkill03".to_string()))
+                .map(|s| s.as_str())
+                .unwrap_or("Skill03");
+            self.world
+                .battle_event_skills
+                .get(actor_name)
+                .and_then(|m| {
+                    m.get(ult_sk_key)
+                        .or_else(|| m.get("Skill03"))
+                        .or_else(|| m.values().find(|sm| sm.skill_type == "Ultra"))
+                })
+                .map(|sm| sm.entry_ability.clone())
+                .unwrap_or_default()
+        } else {
+            ult_ab
+        };
         if ult_ab.is_empty() {
             return Ok(false);
         }
@@ -636,6 +694,7 @@ impl TurnSimulator {
         let targets = target_ids.unwrap_or_else(|| {
             self.resolve_skill_targets(actor_name, &ult_sk_key, &ult_ab, false, false)
         });
+        let locked_ult_targets = targets.clone();
         let first_target = targets.first().cloned();
         let logged_targets = if self.world.score_only {
             Vec::new()
@@ -671,11 +730,12 @@ impl TurnSimulator {
                 .get_mut(actor_name)
                 .map(|q| q.remove(0))
                 .unwrap_or_else(|| ("ControlSkill03".to_string(), None));
-            let (def_key, sub_sk_type) = match ctrl_type.as_str() {
-                "ControlSkill02" => ("Skill02", "BPSkill"),
-                "ControlSkill03" => ("Skill03", "Ultra"),
-                _ => ("Skill01", "Normal"),
+            let def_key = match ctrl_type.as_str() {
+                "ControlSkill02" => "Skill02",
+                "ControlSkill03" => "Skill03",
+                _ => "Skill01",
             };
+            let sub_sk_type = "Ultra";
             let base_sk_key = self
                 .world
                 .control_skill_mapping
@@ -727,16 +787,38 @@ impl TurnSimulator {
             if sub_ab.is_empty() {
                 continue;
             }
+            let replay_sub_targets = self.replay_plan.as_ref().and_then(|plan| {
+                let front = plan.ult_queue.front()?;
+                if front.actor == actor_name && (front.av - self.world.current_av).abs() <= 0.25 {
+                    front.target_ids.clone()
+                } else {
+                    None
+                }
+            });
             if self.replay_plan.is_some() {
                 self.replay_on_auto_chained_skill(actor_name, 0);
             }
-            let sub_targets = self.resolve_skill_targets(
-                actor_name,
-                &sub_sk_key,
-                &sub_ab,
-                false,
-                false,
-            );
+            let sub_targets = if let Some(rt) = replay_sub_targets.filter(|v| {
+                !v.is_empty()
+                    && v.iter().any(|id| {
+                        self.world.get_entity(id).is_some_and(|e| {
+                            !e.removed_from_battle
+                                && (e.current_hp > 0.0 || e.is_infinite_hp || e.vm_limbo_pending)
+                        })
+                    })
+            }) {
+                rt
+            } else if !locked_ult_targets.is_empty()
+                && locked_ult_targets.iter().any(|id| {
+                    self.world
+                        .get_entity(id)
+                        .is_some_and(|e| !e.removed_from_battle && e.vm_limbo_pending)
+                })
+            {
+                locked_ult_targets.clone()
+            } else {
+                self.resolve_skill_targets(actor_name, &sub_sk_key, &sub_ab, false, false)
+            };
             self.execute_skill_frame(
                 actor_name,
                 &sub_ab,
@@ -1869,6 +1951,8 @@ impl TurnSimulator {
                     pre_ctx.skill_target_ids = eff_tgts.clone();
                     pre_ctx.param_skill_targets = eff_tgts.clone();
                     pre_ctx.current_skill_type = "Ultra".to_string();
+                    self.world
+                        .dispatch_event("OnBeforeSkillCost", Some(&tid), &mut pre_ctx)?;
                     self.world
                         .dispatch_event("OnBeforeSkillUse", Some(&tid), &mut pre_ctx)?;
                     let mut lpre_ctx = pre_ctx.clone();

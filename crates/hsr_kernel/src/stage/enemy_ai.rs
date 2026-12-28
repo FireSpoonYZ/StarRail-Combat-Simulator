@@ -642,13 +642,11 @@ impl TurnSimulator {
                     .unwrap_or("");
                 if dk == "AIFlag" {
                     let h = dotnet_hash("AIFlag");
-                    let nf = self
+                    if let Some(&nf) = self
                         .world
                         .entity_dynamics
                         .get(&(actor_name.to_string(), h))
-                        .copied()
-                        .unwrap_or(0.0);
-                    if nf > 0.0 {
+                    {
                         *ai_flag_out = nf.round() as i32;
                     }
                 }
@@ -817,13 +815,11 @@ impl TurnSimulator {
             state.ai_flag = 1;
         }
         let h_aiflag = dotnet_hash("AIFlag");
-        let vm_flag = self
+        if let Some(&vm_flag) = self
             .world
             .entity_dynamics
             .get(&(actor_name.to_string(), h_aiflag))
-            .copied()
-            .unwrap_or(0.0);
-        if vm_flag > 0.0 {
+        {
             state.ai_flag = vm_flag.round() as i32;
         }
         let has_vm_om = self
@@ -897,13 +893,11 @@ impl TurnSimulator {
                     }
                 }
 
-                let vm_flag2 = self
+                if let Some(&vm_flag2) = self
                     .world
                     .entity_dynamics
                     .get(&(actor_name.to_string(), h_aiflag))
-                    .copied()
-                    .unwrap_or(0.0);
-                if vm_flag2 > 0.0 {
+                {
                     state.ai_flag = vm_flag2.round() as i32;
                 } else {
                     self.world

@@ -64,13 +64,16 @@ pub fn ability_none_default(hash: i32) -> Option<f64> {
 }
 
 /// Character-level dynamic values with `ReadInfo.Type == None` are normally
-/// mutable counters initialized to zero. A few read-only scalar factors carry
-/// an implicit identity value; they are never written by any ability callback.
+/// mutable counters initialized to zero. A few read-only scalar factors and
+/// counters carry an implicit non-zero initial value omitted by `TurnBasedGameData`.
 pub fn avatar_none_default(hash: i32) -> Option<f64> {
     match hash {
         -892802453 => Some(1.0),
         1179583071 => Some(100.0), // Mydeimos Vendetta Charge threshold (ReadInfo: None, never written)
         -1111177341 => Some(100.0), // Mydeimos Trace 3 per-100-HP step divisor (ReadInfo: None, never written)
+        33837155 => Some(20.0), // DV_PursuedDamage_LimitCount initial count (TurnBasedGameData omits non-zero ReadInfo=None defaults; matches SkillP01 ParamList[3]=20)
+        -2132577860 => Some(2.0), // Skill02_AddATKCount: skill adds two Lightning Lord hits; ReadInfo=None omits the nonzero default
+        -1284454026 => Some(10.0), // Lightning Lord maximum hit count; ReadInfo=None omits the nonzero default
         _ => None,
     }
 }
@@ -1391,4 +1394,16 @@ pub fn get_relic_ability<'a>(
         pieces,
     )?;
     Ok(Some((ab_name, ab, dyn_map)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::excel::dotnet_hash;
+
+    #[test]
+    fn test_avatar_none_default_pursued_damage_limit_count() {
+        assert_eq!(dotnet_hash("DV_PursuedDamage_LimitCount"), 33837155);
+        assert_eq!(avatar_none_default(33837155), Some(20.0));
+    }
 }

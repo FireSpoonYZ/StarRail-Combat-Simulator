@@ -31,6 +31,43 @@ use crate::vm::target_alias::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 
+/// Emit per-key cleanup events when a template scope restores the whole
+/// `template_dynamics` map. Only differences between the live map and saved
+/// snapshot are reported, in deterministic key order.
+fn emit_template_map_restore(
+    trace: &crate::internal_trace::InternalTrace,
+    av: f64,
+    site: &str,
+    current: Option<&FxHashMap<i32, f64>>,
+    saved: Option<&FxHashMap<i32, f64>>,
+) {
+    if !trace.is_enabled() {
+        return;
+    }
+    let mut keys = std::collections::BTreeSet::new();
+    if let Some(map) = current {
+        keys.extend(map.keys().copied());
+    }
+    if let Some(map) = saved {
+        keys.extend(map.keys().copied());
+    }
+    for key_hash in keys {
+        let before = current.and_then(|map| map.get(&key_hash).copied());
+        let restored = saved.and_then(|map| map.get(&key_hash).copied());
+        if before != restored {
+            trace.record(
+                av,
+                crate::internal_trace::InternalEventKind::DynamicContextRestore {
+                    site: site.to_string(),
+                    key_hash,
+                    before,
+                    restored,
+                },
+            );
+        }
+    }
+}
+
 pub(crate) struct EnqueueSchedulerWorld {
     entities: Vec<SchedulerEntityInfo>,
     pending_deathrattle_together: i32,
@@ -310,14 +347,37 @@ impl BattleWorld {
                     .get_or_insert_with(|| std::sync::Arc::new(FxHashMap::default())),
             );
             if is_super_break {
-                td.entry(-949434255).or_insert(-1.0);
+                if !td.contains_key(&-949434255) {
+                    td.insert(-949434255, -1.0);
+                    self.trace_context_dynamic_write(
+                        "world.build_template_sub_ctx.superbreak_default",
+                        "ContextTaskTemplate",
+                        -949434255,
+                        None,
+                        -1.0,
+                    );
+                }
             }
             if let Some(dmap) = dyn_map {
                 for (dk, dv) in dmap {
                     let v = self.eval_dynamic_value(Some(dv), ctx, 0.0);
                     let h = dotnet_hash(dk);
-                    sub.local_dynamics.insert(h, v);
-                    td.insert(h, v);
+                    let previous_local = sub.local_dynamics.insert(h, v);
+                    let previous_template = td.insert(h, v);
+                    self.trace_context_dynamic_write(
+                        "world.build_template_sub_ctx.local",
+                        "local_dynamic",
+                        h,
+                        previous_local,
+                        v,
+                    );
+                    self.trace_context_dynamic_write(
+                        "world.build_template_sub_ctx.template_dynamic",
+                        "ContextTaskTemplate",
+                        h,
+                        previous_template,
+                        v,
+                    );
                 }
             }
         }
@@ -437,14 +497,37 @@ impl BattleWorld {
                     .get_or_insert_with(|| std::sync::Arc::new(FxHashMap::default())),
             );
             if is_super_break {
-                td.entry(-949434255).or_insert(-1.0);
+                if !td.contains_key(&-949434255) {
+                    td.insert(-949434255, -1.0);
+                    self.trace_context_dynamic_write(
+                        "world.exec_include_template.superbreak_default",
+                        "ContextTaskTemplate",
+                        -949434255,
+                        None,
+                        -1.0,
+                    );
+                }
             }
             for (h, v) in eval_dyns {
                 let prev = ctx.local_dynamics.insert(h, v);
                 if !shadowed_ld.iter().any(|(k, _)| *k == h) {
                     shadowed_ld.push((h, prev));
                 }
-                td.insert(h, v);
+                let prev_template = td.insert(h, v);
+                self.trace_context_dynamic_write(
+                    "world.run_task_template.local",
+                    "local_dynamic",
+                    h,
+                    prev,
+                    v,
+                );
+                self.trace_context_dynamic_write(
+                    "world.run_task_template.template_dynamic",
+                    "ContextTaskTemplate",
+                    h,
+                    prev_template,
+                    v,
+                );
             }
         }
         for (sk, sv) in eval_strs {
@@ -479,12 +562,38 @@ impl BattleWorld {
             self.execute_compiled_tasks(&ctasks, ctx)
         };
 
+        emit_template_map_restore(
+            &self.internal_trace,
+            self.current_av,
+            "world.exec_include_template.template_restore",
+            ctx.template_dynamics.as_deref(),
+            saved_td.as_deref(),
+        );
+        emit_template_map_restore(
+            &self.internal_trace,
+            self.current_av,
+            "world.exec_compiled_include_template.template_restore",
+            ctx.template_dynamics.as_deref(),
+            saved_td.as_deref(),
+        );
         ctx.template_dynamics = saved_td;
         for (h, prev) in shadowed_ld.into_iter().rev() {
+            let before = ctx.local_dynamics.get(&h).copied();
             if let Some(pv) = prev {
                 ctx.local_dynamics.insert(h, pv);
             } else {
                 ctx.local_dynamics.remove(&h);
+            }
+            if self.internal_trace.is_enabled() {
+                self.internal_trace.record(
+                    self.current_av,
+                    crate::internal_trace::InternalEventKind::DynamicContextRestore {
+                        site: "world.exec_include_template.local_restore".to_string(),
+                        key_hash: h,
+                        before,
+                        restored: prev,
+                    },
+                );
             }
         }
         if let Some(p) = saved_cs {
@@ -545,16 +654,39 @@ impl BattleWorld {
                 let td = std::sync::Arc::make_mut(
                 ctx.template_dynamics
                     .get_or_insert_with(|| std::sync::Arc::new(FxHashMap::default())),
-            );
+                );
                 if tpl.is_super_break {
-                    td.entry(-949434255).or_insert(-1.0);
+                    if !td.contains_key(&-949434255) {
+                        td.insert(-949434255, -1.0);
+                        self.trace_context_dynamic_write(
+                            "world.exec_compiled_include_template.superbreak_default",
+                            "ContextTaskTemplate",
+                            -949434255,
+                            None,
+                            -1.0,
+                        );
+                    }
                 }
                 for &(h, v) in &stack_buf[..n_dyns] {
                     let prev = ctx.local_dynamics.insert(h, v);
                     if !shadowed_ld.iter().any(|(k, _)| *k == h) {
                         shadowed_ld.push((h, prev));
                     }
-                    td.insert(h, v);
+                    let prev_template = td.insert(h, v);
+                    self.trace_context_dynamic_write(
+                        "world.run_task_template.local",
+                        "local_dynamic",
+                        h,
+                        prev,
+                        v,
+                    );
+                    self.trace_context_dynamic_write(
+                        "world.run_task_template.template_dynamic",
+                        "ContextTaskTemplate",
+                        h,
+                        prev_template,
+                        v,
+                    );
                 }
             } else {
                 let eval_dyns: Vec<(i32, f64)> = tpl
@@ -569,11 +701,34 @@ impl BattleWorld {
                     .get_or_insert_with(|| std::sync::Arc::new(FxHashMap::default())),
             );
                 if tpl.is_super_break {
-                    td.entry(-949434255).or_insert(-1.0);
+                    if !td.contains_key(&-949434255) {
+                        td.insert(-949434255, -1.0);
+                        self.trace_context_dynamic_write(
+                            "world.exec_compiled_include_template.superbreak_default",
+                            "ContextTaskTemplate",
+                            -949434255,
+                            None,
+                            -1.0,
+                        );
+                    }
                 }
                 for (h, v) in eval_dyns {
-                    ctx.local_dynamics.insert(h, v);
-                    td.insert(h, v);
+                    let prev = ctx.local_dynamics.insert(h, v);
+                    let prev_template = td.insert(h, v);
+                    self.trace_context_dynamic_write(
+                        "world.run_task_template.local",
+                        "local_dynamic",
+                        h,
+                        prev,
+                        v,
+                    );
+                    self.trace_context_dynamic_write(
+                        "world.run_task_template.template_dynamic",
+                        "ContextTaskTemplate",
+                        h,
+                        prev_template,
+                        v,
+                    );
                 }
             }
         }
@@ -587,10 +742,22 @@ impl BattleWorld {
 
         ctx.template_dynamics = saved_td;
         for (h, prev) in shadowed_ld.into_iter().rev() {
+            let before = ctx.local_dynamics.get(&h).copied();
             if let Some(pv) = prev {
                 ctx.local_dynamics.insert(h, pv);
             } else {
                 ctx.local_dynamics.remove(&h);
+            }
+            if self.internal_trace.is_enabled() {
+                self.internal_trace.record(
+                    self.current_av,
+                    crate::internal_trace::InternalEventKind::DynamicContextRestore {
+                        site: "world.exec_compiled_include_template.local_restore".to_string(),
+                        key_hash: h,
+                        before,
+                        restored: prev,
+                    },
+                );
             }
         }
         if let Some(p) = saved_cs {
@@ -1277,7 +1444,16 @@ impl BattleWorld {
                         for (&kh, &val) in &init_dyn {
                             self.set_equip_dynamic(tid.clone(), ab_name.clone(), kh, val);
                             if tid != "__LEVEL__" {
-                                self.entity_dynamics.insert((tid.clone(), kh), val);
+                                let previous = self
+                                    .entity_dynamics
+                                    .insert((tid.clone(), kh), val);
+                                self.trace_direct_entity_dynamic_write(
+                                    "world.exec_turn_task.ability_init_dynamic_direct",
+                                    &tid,
+                                    kh,
+                                    previous,
+                                    val,
+                                );
                             }
                         }
                         if !on_add.is_empty() {
@@ -1757,7 +1933,17 @@ impl BattleWorld {
                                 .get(idx)
                                 .and_then(|el| weak_bitmask(el))
                                 .unwrap_or(0) as f64;
-                            self.entity_dynamics.insert((caster_id.clone(), dotnet_hash(rk)), val);
+                            let key_hash = dotnet_hash(rk);
+                            let previous = self
+                                .entity_dynamics
+                                .insert((caster_id.clone(), key_hash), val);
+                            self.trace_direct_entity_dynamic_write(
+                                "world.exec_turn_task.weakness_ret_keys_direct",
+                                &caster_id,
+                                key_hash,
+                                previous,
+                                val,
+                            );
                         }
                     }
                     if chosen.is_empty() {
@@ -2284,11 +2470,26 @@ impl BattleWorld {
         match ttype {
             "RPG.GameCore.SetDynamicValueByRandom" => {
                 self.sync_views_fast();
-                if let Some(kh) = map.get("DynamicKey").and_then(parse_hash_from_value) {
+                let dk_val = map.get("DynamicKey");
+                if let Some(kh) = dk_val.and_then(parse_hash_from_value) {
+                    let dk_str = dk_val
+                        .and_then(|v| {
+                            v.as_str()
+                                .or_else(|| v.get("Value").and_then(Value::as_str))
+                        })
+                        .unwrap_or("");
                     let lo = self.eval_dynamic_value(map.get("Min"), ctx, 0.0);
                     let hi = self.eval_dynamic_value(map.get("Max"), ctx, lo);
                     let is_int = map.get("IsInt").and_then(Value::as_bool).unwrap_or(false);
-                    let val = if is_int {
+                    let val = if let Some(ov) = self.pick_random_value_oracle(&ctx.caster_id, dk_str)
+                    {
+                        if is_int {
+                            let max_int = (hi - 1.0).max(lo);
+                            ov.clamp(lo, max_int).round_ties_even()
+                        } else {
+                            ov.clamp(lo, hi.max(lo))
+                        }
+                    } else if is_int {
                         (lo as i64) as f64
                     } else {
                         (lo + hi) * 0.5
@@ -2615,11 +2816,28 @@ impl BattleWorld {
                         .unwrap_or("");
                     let val = 1.0f64;
                     if scope == "ContextTaskTemplate" {
-                        if let Some(td) = ctx.template_dynamics.as_mut().map(std::sync::Arc::make_mut) {
+                        let (previous, used_template) = if let Some(td) =
+                            ctx.template_dynamics.as_mut().map(std::sync::Arc::make_mut)
+                        {
+                            let previous = td.get(&kh).copied();
                             td.insert(kh, val);
+                            (previous, true)
                         } else {
+                            let previous = ctx.local_dynamics.get(&kh).copied();
                             ctx.local_dynamics.insert(kh, val);
-                        }
+                            (previous, false)
+                        };
+                        self.trace_context_dynamic_write(
+                            if used_template {
+                                "world.exec_turn_task.LMJFLOFPDLL.template_dynamic"
+                            } else {
+                                "world.exec_turn_task.LMJFLOFPDLL.local"
+                            },
+                            scope,
+                            kh,
+                            previous,
+                            val,
+                        );
                     } else {
                         let target_spec = map.get("OLPAJJAEEHH").or_else(|| map.get("TargetType"));
                         let mut write_map = serde_json::Map::new();
@@ -2989,6 +3207,86 @@ impl BattleWorld {
                 }
             }
 
+            "RPG.GameCore.ModifySkillPropertyByType" => {
+                self.sync_views_fast();
+                let targets = self.resolve_targets_or_owner_fallback(map.get("TargetType"), ctx);
+                fn norm_skill_type(raw: &str) -> &str {
+                    match raw {
+                        "Skill" | "BPSkill" => "Skill",
+                        "Normal" | "Basic" => "Normal",
+                        "Ultra" | "Ultimate" => "Ultra",
+                        other => other,
+                    }
+                }
+                let skill_types: Vec<String> = map
+                    .get("SkillTypes")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| norm_skill_type(s).to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(Value::Array(props)) = map.get("Properties") {
+                    let eval_props: Vec<(String, String, f64)> = props
+                        .iter()
+                        .filter_map(|p| {
+                            let pm = p.as_object()?;
+                            let pt = str_val(pm.get("PropertyType"));
+                            let op = pm
+                                .get("OperatorType")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Set")
+                                .to_string();
+                            let v = if op == "Unset" {
+                                0.0
+                            } else {
+                                self.eval_dynamic_value(pm.get("Value"), ctx, 0.0)
+                            };
+                            Some((pt, op, v))
+                        })
+                        .collect();
+                    for tid in targets {
+                        let matched_keys: Vec<String> = if skill_types.is_empty() {
+                            vec![String::new()]
+                        } else {
+                            self.entity_skills_by_key
+                                .get(&tid)
+                                .map(|m| {
+                                    m.iter()
+                                        .filter(|(_, (_, st))| {
+                                            let nst = norm_skill_type(st);
+                                            skill_types.iter().any(|want| want == nst)
+                                        })
+                                        .map(|(sk_key, _)| sk_key.clone())
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        };
+                        let list = self.skill_property_overrides.entry(tid).or_default();
+                        for sn in &matched_keys {
+                            for (pt, op, v) in &eval_props {
+                                if op == "Unset" {
+                                    list.retain(|ov| {
+                                        !(ov.skill_name == *sn && ov.property_type == *pt)
+                                    });
+                                } else {
+                                    list.push(SkillPropertyOverride {
+                                        skill_name: sn.clone(),
+                                        property_type: pt.clone(),
+                                        operator_type: op.clone(),
+                                        value: *v,
+                                        persistent: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             "RPG.GameCore.AddBattleExtraPropertyAddition" => {
                 self.sync_views_fast();
                 if let Some(Value::Array(additions)) = map.get("PropertyAdditionList") {
@@ -3066,7 +3364,16 @@ impl BattleWorld {
                                     Vec::new()
                                 };
                                 for (dyn_hash, val) in updates {
-                                    self.entity_dynamics.insert((ename.clone(), dyn_hash), val);
+                                    let previous = self
+                                        .entity_dynamics
+                                        .insert((ename.clone(), dyn_hash), val);
+                                    self.trace_direct_entity_dynamic_write(
+                                        "world.exec_turn_task.skill_level_updates_direct",
+                                        &ename,
+                                        dyn_hash,
+                                        previous,
+                                        val,
+                                    );
                                 }
                             }
                         }
@@ -3086,29 +3393,6 @@ impl BattleWorld {
         ctx: &mut ExecutionContext,
     ) -> Result<(), String> {
         self.sync_views_fast();
-        let targets: Vec<String> = resolve_target_type(self, map.get("TargetType"), ctx)
-            .into_iter()
-            .map(|mut tid| {
-                for _ in 0..8 {
-                    if let Some(next) = self.action_delay_redirects.get(&tid) {
-                        if next == &tid || next.is_empty() {
-                            break;
-                        }
-                        tid = next.clone();
-                    } else {
-                        break;
-                    }
-                }
-                tid
-            })
-            .filter(|tid| {
-                !self.get_entity(tid).is_some_and(|e| {
-                    !e.action_state_false_keys.is_empty()
-                        || (e.action_delay_locked
-                            && !e.action_delay_lock_whitelist.contains(&ctx.caster_id))
-                })
-            })
-            .collect();
         let has_add_norm = map.get("AddNormalizedValue").is_some()
             || map.get("NormalizedValue").is_some();
         let has_add_val = !has_add_norm && map.get("AddValue").is_some();
@@ -3121,6 +3405,45 @@ impl BattleWorld {
             ctx,
             0.0,
         );
+        let targets: Vec<String> = resolve_target_type(self, map.get("TargetType"), ctx)
+            .into_iter()
+            .map(|mut tid| {
+                let mut redirected = false;
+                for _ in 0..8 {
+                    if let Some(next) = self.action_delay_redirects.get(&tid) {
+                        if next == &tid || next.is_empty() {
+                            break;
+                        }
+                        tid = next.clone();
+                        redirected = true;
+                    } else {
+                        break;
+                    }
+                }
+                (tid, redirected)
+            })
+            .filter(|(tid, redirected)| {
+                !self.get_entity(tid).is_some_and(|e| {
+                    if !e.action_state_false_keys.is_empty() {
+                        return true;
+                    }
+                    if !e.action_delay_locked {
+                        return false;
+                    }
+                    if e.action_delay_lock_whitelist.contains(&ctx.caster_id) {
+                        return false;
+                    }
+                    if *redirected
+                        && ((delta < 0.0 && e.action_delay_lock_allow_redirect_decrease)
+                            || (delta > 0.0 && e.action_delay_lock_allow_redirect_increase))
+                    {
+                        return false;
+                    }
+                    true
+                })
+            })
+            .map(|(tid, _)| tid)
+            .collect();
         let pre_rq_rank: FxHashMap<String, usize> = self
             .ready_queue
             .iter()
@@ -3349,6 +3672,7 @@ impl BattleWorld {
             .get("NearType")
             .and_then(Value::as_str)
             .unwrap_or("After");
+        let is_init = map.get("IsInit").and_then(Value::as_bool).unwrap_or(false);
         if let Some(rtid) = ref_tid {
             let ref_spd = self.calculate_entity_stat(&rtid, StatType::Speed, false, None);
             let (near_dist, ref_av) = self
@@ -3365,7 +3689,8 @@ impl BattleWorld {
                 }
                 let skip = self.get_entity(&tid).map_or(true, |e| {
                     !e.action_state_false_keys.is_empty()
-                        || (e.action_delay_locked
+                        || (!is_init
+                            && e.action_delay_locked
                             && !e.action_delay_lock_whitelist.contains(&ctx.caster_id))
                 });
                 if skip {
@@ -3413,6 +3738,71 @@ impl BattleWorld {
         Ok(())
     }
 
+    pub(crate) fn sync_action_delay_followers(
+        &mut self,
+        owner_id: &str,
+        followers: &[(String, i64)],
+    ) {
+        let ref_spd = self.calculate_entity_stat(owner_id, StatType::Speed, false, None);
+        let (near_dist, ref_av) = self
+            .get_entity(owner_id)
+            .map(|e| {
+                let d = e.distance_remaining;
+                let av = if ref_spd > 0.0 { d / ref_spd } else { 0.0 };
+                (d, av)
+            })
+            .unwrap_or((0.0, 0.0));
+        for (tid, order) in followers {
+            if tid.is_empty() || tid == owner_id {
+                continue;
+            }
+            let after = *order >= 0;
+            let skip = self
+                .get_entity(tid)
+                .map_or(true, |e| !e.action_state_false_keys.is_empty());
+            if skip {
+                continue;
+            }
+            let spd = self.calculate_entity_stat(tid, StatType::Speed, false, None);
+            if near_dist <= 1e-6 {
+                let alive = if let Some(e) = self.get_entity_mut(tid) {
+                    e.distance_remaining = 0.0;
+                    e.current_hp > 0.0 || e.is_infinite_hp
+                } else {
+                    false
+                };
+                if alive && self.current_turn_entity.as_deref() != Some(tid.as_str()) {
+                    self.ready_queue.retain(|n| n != tid);
+                    self.natural_due_names.remove(tid);
+                    if let Some(idx) = self.ready_queue.iter().position(|n| n == owner_id) {
+                        let insert_at = if after { idx + 1 } else { idx };
+                        self.ready_queue.insert(insert_at, tid.clone());
+                    } else {
+                        self.notify_entity_ready(tid, !after);
+                    }
+                }
+            } else {
+                let eps_av = if after { 1e-4 } else { -1e-4 };
+                let target_dist = if spd > 0.0 {
+                    ((ref_av + eps_av) * spd).max(0.0)
+                } else {
+                    (near_dist + if after { 1e-2 } else { -1e-2 }).max(0.0)
+                };
+                if let Some(e) = self.get_entity_mut(tid) {
+                    e.distance_remaining = target_dist;
+                }
+                if target_dist <= 1e-6 {
+                    if self.current_turn_entity.as_deref() != Some(tid.as_str()) {
+                        self.notify_entity_ready(tid, !after);
+                    }
+                } else {
+                    self.ready_queue.retain(|n| n != tid);
+                    self.natural_due_names.remove(tid);
+                }
+            }
+        }
+    }
+
     pub(crate) fn exec_arm_action_delay_link(
         &mut self,
         map: &serde_json::Map<String, Value>,
@@ -3425,81 +3815,41 @@ impl BattleWorld {
             .get("IsInit")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if is_force_sync || is_init {
-            let owner_id = resolve_target_type(self, map.get("LinkOwner"), ctx)
-                .into_iter()
-                .next();
-            let followers = resolve_target_type(self, map.get("Follower"), ctx);
-            let order = map
-                .get("OrderInLink")
-                .and_then(Value::as_i64)
-                .unwrap_or(1);
-            let after = order >= 0;
-            if let Some(rtid) = owner_id {
-                let ref_spd =
-                    self.calculate_entity_stat(&rtid, StatType::Speed, false, None);
-                let (near_dist, ref_av) = self
-                    .get_entity(&rtid)
-                    .map(|e| {
-                        let d = e.distance_remaining;
-                        let av = if ref_spd > 0.0 { d / ref_spd } else { 0.0 };
-                        (d, av)
-                    })
-                    .unwrap_or((0.0, 0.0));
-                for tid in followers {
-                    if tid.is_empty() || tid == rtid {
+        let owner_id = resolve_target_type(self, map.get("LinkOwner"), ctx)
+            .into_iter()
+            .next();
+        let followers = resolve_target_type(self, map.get("Follower"), ctx);
+        let order = map
+            .get("OrderInLink")
+            .and_then(Value::as_i64)
+            .unwrap_or(1);
+        if let Some(rtid) = owner_id {
+            if !is_force_sync {
+                let entry = self.action_delay_links.entry(rtid.clone()).or_default();
+                for tid in &followers {
+                    if tid.is_empty() || tid == &rtid {
                         continue;
                     }
-                    let skip = self.get_entity(&tid).map_or(true, |e| {
-                        !e.action_state_false_keys.is_empty()
-                            || (e.action_delay_locked
-                                && !e.action_delay_lock_whitelist.contains(&ctx.caster_id))
-                    });
-                    if skip {
-                        continue;
-                    }
-                    let spd =
-                        self.calculate_entity_stat(&tid, StatType::Speed, false, None);
-                    if near_dist <= 1e-6 {
-                        let alive = if let Some(e) = self.get_entity_mut(&tid) {
-                            e.distance_remaining = 0.0;
-                            e.current_hp > 0.0 || e.is_infinite_hp
-                        } else {
-                            false
-                        };
-                        if alive
-                            && self.current_turn_entity.as_deref() != Some(tid.as_str())
-                        {
-                            self.ready_queue.retain(|n| n != &tid);
-                            self.natural_due_names.remove(&tid);
-                            if let Some(idx) =
-                                self.ready_queue.iter().position(|n| n == &rtid)
-                            {
-                                let insert_at = if after { idx + 1 } else { idx };
-                                self.ready_queue.insert(insert_at, tid.clone());
-                            } else {
-                                self.notify_entity_ready(&tid, !after);
-                            }
-                        }
+                    if let Some(existing) = entry.iter_mut().find(|(id, _)| id == tid) {
+                        existing.1 = order;
                     } else {
-                        let eps_av = if after { 1e-4 } else { -1e-4 };
-                        let target_dist = if spd > 0.0 {
-                            ((ref_av + eps_av) * spd).max(0.0)
-                        } else {
-                            (near_dist + if after { 1e-2 } else { -1e-2 }).max(0.0)
-                        };
-                        if let Some(e) = self.get_entity_mut(&tid) {
-                            e.distance_remaining = target_dist;
-                        }
-                        if target_dist <= 1e-6 {
-                            if self.current_turn_entity.as_deref() != Some(tid.as_str()) {
-                                self.notify_entity_ready(&tid, !after);
-                            }
-                        } else {
-                            self.ready_queue.retain(|n| n != &tid);
-                            self.natural_due_names.remove(&tid);
-                        }
+                        entry.push((tid.clone(), order));
                     }
+                }
+            }
+            if is_force_sync || is_init {
+                let pairs: Vec<(String, i64)> = if !followers.is_empty() {
+                    followers.into_iter().map(|t| (t, order)).collect()
+                } else if is_force_sync {
+                    self.action_delay_links
+                        .get(&rtid)
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if !pairs.is_empty() {
+                    self.sync_action_delay_followers(&rtid, &pairs);
                 }
             }
         }
@@ -3524,11 +3874,21 @@ impl BattleWorld {
             .get("WhitelistSourceEntity")
             .map(|ws| resolve_target_type(self, Some(ws), ctx).into_iter().collect())
             .unwrap_or_default();
+        let wrct = map
+            .get("WhitelistRedirectChangeType")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let allow_redir_dec =
+            matches!(wrct, "Bit_Decrease" | "Bit_All" | "Decrease" | "All") || wrct.contains("Decrease");
+        let allow_redir_inc =
+            matches!(wrct, "Bit_Increase" | "Bit_All" | "Increase" | "All") || wrct.contains("Increase");
         for tid in targets {
             if is_lock {
                 if let Some(e) = self.get_entity_mut(&tid) {
                     e.action_delay_locked = true;
                     e.action_delay_lock_whitelist = wl_ids.clone();
+                    e.action_delay_lock_allow_redirect_decrease = allow_redir_dec;
+                    e.action_delay_lock_allow_redirect_increase = allow_redir_inc;
                 }
                 if let Some(muid) = ctx.modifier_uid {
                     if let Some(m) = self.modifier_engine.get_modifier_mut_preserving_flags(muid) {
@@ -3551,6 +3911,8 @@ impl BattleWorld {
                     if let Some(e) = self.get_entity_mut(&tid) {
                         e.action_delay_locked = false;
                         e.action_delay_lock_whitelist.clear();
+                        e.action_delay_lock_allow_redirect_decrease = false;
+                        e.action_delay_lock_allow_redirect_increase = false;
                     }
                 }
             }
@@ -3571,6 +3933,8 @@ impl BattleWorld {
                 e.action_delay_locked = lock;
                 if !lock {
                     e.action_delay_lock_whitelist.clear();
+                    e.action_delay_lock_allow_redirect_decrease = false;
+                    e.action_delay_lock_allow_redirect_increase = false;
                 }
             }
         }
@@ -4451,6 +4815,11 @@ impl BattleWorld {
                 }
                 self.ready_queue.retain(|n| n != &tid);
                 self.natural_due_names.remove(&tid);
+            }
+            if let Some(links) = self.action_delay_links.get(&tid).cloned() {
+                if !links.is_empty() {
+                    self.sync_action_delay_followers(&tid, &links);
+                }
             }
         }
         Ok(())

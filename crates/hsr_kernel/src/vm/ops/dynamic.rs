@@ -340,13 +340,34 @@ impl BattleWorld {
     #[inline]
     pub fn set_equip_dynamic(&mut self, owner: String, ability: String, key_hash: i32, val: f64) {
         let entries = self.equip_dynamics.entry(key_hash).or_default();
+        let mut previous = None;
+        let mut found = false;
         for (o, a, v) in entries.iter_mut() {
             if *o == owner && *a == ability {
+                previous = Some(*v);
                 *v = val;
-                return;
+                found = true;
+                break;
             }
         }
-        entries.push((owner, ability, val));
+        if !found {
+            entries.push((owner.clone(), ability.clone(), val));
+        }
+        if self.internal_trace.is_enabled() {
+            self.internal_trace.record(
+                self.current_av,
+                crate::internal_trace::dynamic_write_event(
+                    "world.set_equip_dynamic",
+                    "equip_dynamic",
+                    Some(owner),
+                    None,
+                    key_hash,
+                    previous,
+                    val,
+                    val,
+                ),
+            );
+        }
     }
 
     pub fn resolve_hash_value(&self, key_hash: i32, ctx: &ExecutionContext) -> f64 {
@@ -616,16 +637,47 @@ impl BattleWorld {
         if (scope == "ContextAbility" || (scope.is_empty() && ctx.local_dynamics.contains_key(&kh)))
             && mod_target.is_none()
         {
+            let previous = ctx.local_dynamics.get(&kh).copied();
             ctx.local_dynamics.insert(kh, val);
+            if self.internal_trace.is_enabled() {
+                self.internal_trace.record(
+                    self.current_av,
+                    crate::internal_trace::dynamic_write_event(
+                        "world.write_dynamic_to_target.local",
+                        scope,
+                        None,
+                        None,
+                        kh,
+                        previous,
+                        val,
+                        val,
+                    ),
+                );
+            }
         }
         if let Some(uid) = mod_target {
-            let old_val = self
+            let previous = self
                 .modifier_engine
                 .get_modifier(uid)
-                .and_then(|m| m.dynamic_values.get(&kh).copied())
-                .unwrap_or(0.0);
+                .and_then(|m| m.dynamic_values.get(&kh).copied());
+            let old_val = previous.unwrap_or(0.0);
             if let Some(m) = self.modifier_engine.get_modifier_mut_preserving_flags(uid) {
                 m.dynamic_values.insert(kh, val);
+            }
+            if self.internal_trace.is_enabled() {
+                self.internal_trace.record(
+                    self.current_av,
+                    crate::internal_trace::dynamic_write_event(
+                        "world.write_dynamic_to_target.modifier",
+                        scope,
+                        Some(target_id.to_string()),
+                        Some(uid),
+                        kh,
+                        previous,
+                        val,
+                        val,
+                    ),
+                );
             }
             self.check_dynamic_value_changes(None, Some(uid), kh, old_val, val)
         } else {
@@ -652,9 +704,24 @@ impl BattleWorld {
                     if let Some((_, _, eq_val)) =
                         entries.iter_mut().find(|(o, a, _)| o == target_id && a == &eff_ab)
                     {
+                        let old_val = *eq_val;
+                        *eq_val = val;
+                        if self.internal_trace.is_enabled() {
+                            self.internal_trace.record(
+                                self.current_av,
+                                crate::internal_trace::dynamic_write_event(
+                                    "world.write_dynamic_to_target.equip_existing",
+                                    scope,
+                                    Some(target_id.to_string()),
+                                    None,
+                                    kh,
+                                    Some(old_val),
+                                    val,
+                                    val,
+                                ),
+                            );
+                        }
                         if target_id == "__LEVEL__" {
-                            let old_val = *eq_val;
-                            *eq_val = val;
                             return self.check_dynamic_value_changes(
                                 Some(target_id),
                                 None,
@@ -663,7 +730,6 @@ impl BattleWorld {
                                 val,
                             );
                         }
-                        *eq_val = val;
                     }
                 }
             }
@@ -687,10 +753,34 @@ impl BattleWorld {
                     .as_ref()
                     .is_some_and(|td| td.contains_key(&kh)))
         {
-            if let Some(td) = ctx.template_dynamics.as_mut().map(std::sync::Arc::make_mut) {
-                td.insert(kh, val);
-            } else {
-                ctx.local_dynamics.insert(kh, val);
+            let (previous, used_template) =
+                if let Some(td) = ctx.template_dynamics.as_mut().map(std::sync::Arc::make_mut) {
+                    let previous = td.get(&kh).copied();
+                    td.insert(kh, val);
+                    (previous, true)
+                } else {
+                    let previous = ctx.local_dynamics.get(&kh).copied();
+                    ctx.local_dynamics.insert(kh, val);
+                    (previous, false)
+                };
+            if self.internal_trace.is_enabled() {
+                self.internal_trace.record(
+                    self.current_av,
+                    crate::internal_trace::dynamic_write_event(
+                        if used_template {
+                            "world.write_dynamic_scoped.template_dynamic"
+                        } else {
+                            "world.write_dynamic_scoped.local"
+                        },
+                        scope,
+                        None,
+                        None,
+                        kh,
+                        previous,
+                        val,
+                        val,
+                    ),
+                );
             }
             return Ok(());
         }
@@ -708,11 +798,78 @@ impl BattleWorld {
         key_hash: i32,
         new_val: f64,
     ) -> Result<(), String> {
-        let old_val = self
-            .entity_dynamics
-            .insert_str(entity_id, key_hash, new_val)
-            .unwrap_or(0.0);
+        let previous = self.entity_dynamics.insert_str(entity_id, key_hash, new_val);
+        let old_val = previous.unwrap_or(0.0);
+        if self.internal_trace.is_enabled() {
+            self.internal_trace.record(
+                self.current_av,
+                crate::internal_trace::dynamic_write_event(
+                    "world.set_entity_dynamic_and_notify",
+                    "entity_dynamic",
+                    Some(entity_id.to_string()),
+                    None,
+                    key_hash,
+                    previous,
+                    new_val,
+                    new_val,
+                ),
+            );
+        }
         self.check_dynamic_value_changes(Some(entity_id), None, key_hash, old_val, new_val)
+    }
+
+    /// Trace-only observation for context-local/template dynamic writes that do
+    /// not pass through `write_dynamic_target`. No production state is changed.
+    pub(crate) fn trace_context_dynamic_write(
+        &self,
+        site: &str,
+        scope: &str,
+        key_hash: i32,
+        previous: Option<f64>,
+        value: f64,
+    ) {
+        if self.internal_trace.is_enabled() {
+            self.internal_trace.record(
+                self.current_av,
+                crate::internal_trace::dynamic_write_event(
+                    site,
+                    scope,
+                    None,
+                    None,
+                    key_hash,
+                    previous,
+                    value,
+                    value,
+                ),
+            );
+        }
+    }
+
+    /// Trace-only observation for entity dynamic writes that bypass
+    /// `set_entity_dynamic_and_notify` (initialization, rename, special tasks).
+    pub(crate) fn trace_direct_entity_dynamic_write(
+        &self,
+        site: &str,
+        entity_id: &str,
+        key_hash: i32,
+        previous: Option<f64>,
+        value: f64,
+    ) {
+        if self.internal_trace.is_enabled() {
+            self.internal_trace.record(
+                self.current_av,
+                crate::internal_trace::dynamic_write_event(
+                    site,
+                    "entity_dynamic_direct",
+                    Some(entity_id.to_string()),
+                    None,
+                    key_hash,
+                    previous,
+                    value,
+                    value,
+                ),
+            );
+        }
     }
 
 
@@ -750,10 +907,34 @@ impl BattleWorld {
             if let Some(max_v) = hi {
                 nxt = nxt.min(max_v);
             }
-            if let Some(td) = ctx.template_dynamics.as_mut().map(std::sync::Arc::make_mut) {
-                td.insert(kh, nxt);
-            } else {
-                ctx.local_dynamics.insert(kh, nxt);
+            let (previous, used_template) =
+                if let Some(td) = ctx.template_dynamics.as_mut().map(std::sync::Arc::make_mut) {
+                    let previous = td.get(&kh).copied();
+                    td.insert(kh, nxt);
+                    (previous, true)
+                } else {
+                    let previous = ctx.local_dynamics.get(&kh).copied();
+                    ctx.local_dynamics.insert(kh, nxt);
+                    (previous, false)
+                };
+            if self.internal_trace.is_enabled() {
+                self.internal_trace.record(
+                    self.current_av,
+                    crate::internal_trace::dynamic_write_event(
+                        if used_template {
+                            "world.exec_arm_set_dynamic_value_by_add_value.template_dynamic"
+                        } else {
+                            "world.exec_arm_set_dynamic_value_by_add_value.local"
+                        },
+                        scope,
+                        None,
+                        None,
+                        kh,
+                        previous,
+                        nxt,
+                        nxt,
+                    ),
+                );
             }
         } else {
             let targets = self.dyn_scope_entities(map, ctx);
@@ -1132,6 +1313,30 @@ impl BattleWorld {
                     }
                 })
                 .unwrap_or(0.0),
+            "CurrentActionSkillIndex" => {
+                let cur_ab = if !self.current_skill_name.is_empty() {
+                    self.current_skill_name.as_str()
+                } else {
+                    ctx.ability_name.as_str()
+                };
+                let mut idx_found: i32 = -1;
+                if let Some(slist) = self.entity_skill_lists.get(&read_tid) {
+                    if let Some(pos) = slist.iter().position(|(ab, _)| ab == cur_ab) {
+                        idx_found = pos as i32;
+                    } else if let Some(by_key) = self.entity_skills_by_key.get(&read_tid) {
+                        if let Some((entry_ab, _)) = by_key.get(cur_ab) {
+                            if let Some(pos) = slist.iter().position(|(ab, _)| ab == entry_ab) {
+                                idx_found = pos as i32;
+                            }
+                        }
+                    }
+                }
+                if idx_found >= 0 {
+                    idx_found as f64
+                } else {
+                    0.0
+                }
+            }
             _ => 0.0,
         };
         self.write_dynamic_scoped(map, ctx, kh, val)?;
@@ -1229,11 +1434,59 @@ impl BattleWorld {
                     .is_some_and(|td| td.contains_key(&to_kh)))
         {
             if let Some(td) = ctx.template_dynamics.as_mut().map(std::sync::Arc::make_mut) {
+                let previous = td.get(&to_kh).copied();
                 td.insert(to_kh, val);
+                if self.internal_trace.is_enabled() {
+                    self.internal_trace.record(
+                        self.current_av,
+                        crate::internal_trace::dynamic_write_event(
+                            "world.exec_arm_set_dynamic_value_by_copying.template_dynamic",
+                            scope,
+                            None,
+                            None,
+                            to_kh,
+                            previous,
+                            val,
+                            val,
+                        ),
+                    );
+                }
             }
+            let previous = ctx.local_dynamics.get(&to_kh).copied();
             ctx.local_dynamics.insert(to_kh, val);
+            if self.internal_trace.is_enabled() {
+                self.internal_trace.record(
+                    self.current_av,
+                    crate::internal_trace::dynamic_write_event(
+                        "world.exec_arm_set_dynamic_value_by_copying.local",
+                        scope,
+                        None,
+                        None,
+                        to_kh,
+                        previous,
+                        val,
+                        val,
+                    ),
+                );
+            }
         } else if scope == "ContextAbility" {
+            let previous = ctx.local_dynamics.get(&to_kh).copied();
             ctx.local_dynamics.insert(to_kh, val);
+            if self.internal_trace.is_enabled() {
+                self.internal_trace.record(
+                    self.current_av,
+                    crate::internal_trace::dynamic_write_event(
+                        "world.exec_arm_set_dynamic_value_by_copying.local",
+                        scope,
+                        None,
+                        None,
+                        to_kh,
+                        previous,
+                        val,
+                        val,
+                    ),
+                );
+            }
         } else {
             let to_targets = if map.contains_key("ToTargetType") {
                 resolve_target_type(self, map.get("ToTargetType"), ctx)
@@ -1452,10 +1705,34 @@ impl BattleWorld {
             .map(|tid| self.modifier_value_for_entity(tid, mod_name, value_type))
             .unwrap_or(0.0);
         if scope == "ContextTaskTemplate" {
-            if let Some(td) = ctx.template_dynamics.as_mut().map(std::sync::Arc::make_mut) {
-                td.insert(kh, val);
-            } else {
-                ctx.local_dynamics.insert(kh, val);
+            let (previous, used_template) =
+                if let Some(td) = ctx.template_dynamics.as_mut().map(std::sync::Arc::make_mut) {
+                    let previous = td.get(&kh).copied();
+                    td.insert(kh, val);
+                    (previous, true)
+                } else {
+                    let previous = ctx.local_dynamics.get(&kh).copied();
+                    ctx.local_dynamics.insert(kh, val);
+                    (previous, false)
+                };
+            if self.internal_trace.is_enabled() {
+                self.internal_trace.record(
+                    self.current_av,
+                    crate::internal_trace::dynamic_write_event(
+                        if used_template {
+                            "world.exec_arm_idneffcgffl.template_dynamic"
+                        } else {
+                            "world.exec_arm_idneffcgffl.local"
+                        },
+                        scope,
+                        None,
+                        None,
+                        kh,
+                        previous,
+                        val,
+                        val,
+                    ),
+                );
             }
             return Ok(());
         }
@@ -1554,7 +1831,23 @@ impl BattleWorld {
                 continue;
             }
             let kh = dotnet_hash(&k);
+            let previous = ctx.local_dynamics.get(&kh).copied();
             ctx.local_dynamics.insert(kh, val);
+            if self.internal_trace.is_enabled() {
+                self.internal_trace.record(
+                    self.current_av,
+                    crate::internal_trace::dynamic_write_event(
+                        "world.exec_arm_set_dynamic_value_by_skill_stance_value.local",
+                        "local_dynamic",
+                        None,
+                        None,
+                        kh,
+                        previous,
+                        val,
+                        val,
+                    ),
+                );
+            }
             for tid in &write_targets {
                 if !tid.is_empty() {
                     self.set_entity_dynamic_and_notify(tid, kh, val)?;

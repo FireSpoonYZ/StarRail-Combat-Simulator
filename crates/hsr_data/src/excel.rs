@@ -174,6 +174,7 @@ pub struct CommonSkillDef {
     pub ability_list: Vec<String>,
     pub target_type: String,
     pub usable_conditions: Vec<Value>,
+    pub is_silence: bool,
 }
 
 /// Cached ExcelOutput & GlobalConfig tables under `TurnBasedGameData`.
@@ -992,6 +993,15 @@ impl ExcelTables {
                                 .or_else(|| sk.get("UsableConditions").and_then(Value::as_array))
                                 .cloned()
                                 .unwrap_or_default();
+                            let is_silence = cfg
+                                .and_then(|c| c.get("IsSilence"))
+                                .or_else(|| sk.get("IsSilence"))
+                                .and_then(|v| {
+                                    v.as_bool().or_else(|| {
+                                        v.as_str().map(|s| s.eq_ignore_ascii_case("true"))
+                                    })
+                                })
+                                .unwrap_or(false);
                             defs.push(CommonSkillDef {
                                 skill_id: unwrap_excel_i64(sk.get("SkillID"), 0),
                                 skill_name: sk_name.to_string(),
@@ -1000,6 +1010,7 @@ impl ExcelTables {
                                 ability_list: ab_list,
                                 target_type,
                                 usable_conditions: usable,
+                                is_silence,
                             });
                         }
                     }

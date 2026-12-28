@@ -333,6 +333,7 @@ impl TurnSimulator {
         ent.level = bp.level;
         ent.max_toughness = bp.max_toughness;
         ent.current_toughness = bp.max_toughness;
+        ent.toughness_dmg_reduction = if bp.max_toughness > 0.0 { 0.10 } else { 0.0 };
         ent.max_stance_count = bp.stance_count.max(1);
         ent.current_stance_count = bp.stance_count.max(1);
         ent.distance_remaining = if is_controller { 1e12 } else { bp.initial_distance };
@@ -564,15 +565,20 @@ impl TurnSimulator {
         if next_wave.is_moc {
             let legacy_mode = next_wave.enemy_blueprints.is_empty();
             for e in &mut self.world.entities {
+                let reset_dist = if e.battle_event_sub_type == "AbyssTurnCountDownEvent" {
+                    15000.0
+                } else {
+                    10000.0
+                };
                 if legacy_mode {
-                    e.distance_remaining = 10000.0;
+                    e.distance_remaining = reset_dist;
                 } else if !e.is_enemy
                     && e.battle_event_sub_type != "Elation"
                     && (e.current_hp > 0.0 || e.is_infinite_hp)
                     && e.base_speed > 0.0
                     && e.distance_remaining < 1e5
                 {
-                    e.distance_remaining = 10000.0;
+                    e.distance_remaining = reset_dist;
                 }
             }
             self.world.mark_entities_dirty();

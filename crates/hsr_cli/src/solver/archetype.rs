@@ -839,6 +839,8 @@ mod tests {
             skill_child_lists: FxHashMap::default(),
             skill_ids_by_key: FxHashMap::default(),
             damaging_skill_keys: Default::default(),
+            dynamic_target_skill_keys: Default::default(),
+            silent_skill_keys: Default::default(),
         }
     }
 

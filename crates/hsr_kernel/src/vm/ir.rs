@@ -352,6 +352,7 @@ pub struct ModifierDef {
     pub layer_add_when_stack: Option<DynamicFloatSpec>,
     pub life_time: Option<DynamicFloatSpec>,
     pub life_step_moment: String,
+    pub life_step_immediately: bool,
     pub behavior_flags: FxHashSet<String>,
     pub status_type: String,
     pub can_dispel: Option<bool>,
@@ -385,6 +386,7 @@ impl Default for ModifierDef {
             layer_add_when_stack: None,
             life_time: None,
             life_step_moment: "TurnEnd".to_string(),
+            life_step_immediately: false,
             behavior_flags: FxHashSet::default(),
             status_type: String::new(),
             can_dispel: None,
@@ -520,6 +522,9 @@ impl ModifierDef {
                 def.life_step_moment = lsm.to_string();
             }
         }
+        if let Some(lsm) = map.get("LifeStepImmediately").and_then(Value::as_bool) {
+            def.life_step_immediately = lsm;
+        }
         if let Some(Value::Array(flags)) = map.get("BehaviorFlagList") {
             for f in flags {
                 if let Some(s) = f.as_str() {
@@ -564,6 +569,10 @@ impl ModifierDef {
                                 match fh {
                                     -905709724 => def.default_dynamic_floats.push((fh, 0.5)),
                                     -2027692504 => def.default_dynamic_floats.push((fh, -1.0)),
+                                    // MDF_SummonFlag: callers either omit it to arm the
+                                    // summon callback or explicitly SetModifierDynamicValue
+                                    // to 1 when re-arming a consumed modifier.
+                                    1879627559 => def.default_dynamic_floats.push((fh, 1.0)),
                                     _ => {}
                                 }
                             }

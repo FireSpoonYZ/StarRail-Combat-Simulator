@@ -294,6 +294,29 @@ impl BattleWorld {
         if let Some(e) = self.get_entity_mut(dead_tid) {
             e.listen_die_dispatched = true;
         }
+        let owned_parts: Vec<String> = self
+            .entities
+            .iter()
+            .filter(|e| {
+                e.is_body_part
+                    && e.body_part_owner.as_deref() == Some(dead_tid)
+                    && (e.current_hp > 0.0 || !e.is_unselectable)
+            })
+            .map(|e| e.name.clone())
+            .collect();
+        let owned_parts_any = !owned_parts.is_empty();
+        for part_name in owned_parts {
+            if let Some(pe) = self.get_entity_mut(&part_name) {
+                pe.current_hp = 0.0;
+                pe.is_unselectable = true;
+            }
+            self.ready_queue.retain(|n| n != &part_name);
+            self.natural_due_names.remove(&part_name);
+            self.destroy_all_modifiers_with_lifecycle(&part_name)?;
+        }
+        if owned_parts_any {
+            self.sync_views();
+        }
         let (dead_is_enemy, dead_is_memosprite, dead_master) = self
             .get_entity(dead_tid)
             .map(|e| (e.is_enemy, e.is_memosprite, e.master_name.clone().unwrap_or_default()))
