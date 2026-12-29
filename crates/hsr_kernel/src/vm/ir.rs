@@ -573,6 +573,9 @@ impl ModifierDef {
                                     // summon callback or explicitly SetModifierDynamicValue
                                     // to 1 when re-arming a consumed modifier.
                                     1879627559 => def.default_dynamic_floats.push((fh, 1.0)),
+                                    // MDF_FastAction_Turns (`MCommon_FastAction`): 4.8.0 runtime probe
+                                    // confirmed initial value 1.0 (`SetModifierValue` operand = 1 - 0 = 1).
+                                    -1040746489 => def.default_dynamic_floats.push((fh, 1.0)),
                                     _ => {}
                                 }
                             }

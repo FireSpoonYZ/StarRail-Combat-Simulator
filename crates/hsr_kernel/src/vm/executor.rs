@@ -5250,9 +5250,21 @@ impl BattleWorld {
             .get("TaskList")
             .is_some_and(|tl| self.json_task_may_deal_damage(tl, ctx, 0));
         let prev_suppress = ctx.suppress_damage_retarget_oracle;
+        let prev_want_mods = if !may_deal_damage && self.has_enemy_retarget_oracle() {
+            let mut want_mods = Vec::new();
+            if let Some(tl) = map.get("TaskList") {
+                self.collect_task_modifier_names_with_templates(tl, ctx, 0, &mut want_mods);
+            }
+            Some(std::mem::replace(&mut ctx.retarget_want_mods, want_mods))
+        } else {
+            None
+        };
         ctx.suppress_damage_retarget_oracle = prev_suppress || !may_deal_damage;
         let mut candidates = resolve_target_type(self, map.get("TargetType"), ctx);
         ctx.suppress_damage_retarget_oracle = prev_suppress;
+        if let Some(prev) = prev_want_mods {
+            ctx.retarget_want_mods = prev;
+        }
         if !self.include_limbo && !targets_dying_state(map.get("TargetType")) {
             candidates.retain(|cid| {
                 !self.get_entity(cid).is_some_and(|e| {
@@ -5385,7 +5397,7 @@ impl BattleWorld {
                     let acting_caster = ctx.caster_id.as_str();
                     let mut want_mods = Vec::new();
                     if let Some(tl) = map.get("TaskList") {
-                        Self::collect_task_modifier_names(tl, &mut want_mods);
+                        self.collect_task_modifier_names_with_templates(tl, ctx, 0, &mut want_mods);
                     }
                     let picked = if !may_deal_damage {
                         let mut p =
@@ -5450,7 +5462,12 @@ impl BattleWorld {
                     if picked.is_none() && self.has_enemy_retarget_oracle() {
                         let mut want_mods = Vec::new();
                         if let Some(tl) = map.get("TaskList") {
-                            Self::collect_task_modifier_names(tl, &mut want_mods);
+                            self.collect_task_modifier_names_with_templates(
+                                tl,
+                                ctx,
+                                0,
+                                &mut want_mods,
+                            );
                         }
                         if !want_mods.is_empty() {
                             picked = self.pick_mod_add_retarget_oracle(

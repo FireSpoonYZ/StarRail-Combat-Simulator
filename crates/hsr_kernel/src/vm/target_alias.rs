@@ -58,6 +58,7 @@ pub struct ExecutionContext {
     pub param_entity_stack: Vec<Option<String>>,
     pub template_param_sequences: Option<Arc<FxHashMap<String, Arc<[Value]>>>>,
     pub suppress_damage_retarget_oracle: bool,
+    pub retarget_want_mods: Vec<String>,
     pub stack_property_force_refresh: bool,
 }
 
@@ -211,6 +212,14 @@ pub trait TargetWorld {
     fn pick_ally_retarget(&self, _caster_id: &str, _candidates: &[String]) -> Option<String> {
         None
     }
+    fn pick_mod_add_retarget(
+        &self,
+        _caster_id: &str,
+        _candidates: &[String],
+        _want_mods: &[String],
+    ) -> Option<String> {
+        None
+    }
     fn enemy_blast_adjoin(&self, _caster_id: &str, _primary_id: &str) -> Option<Vec<String>> {
         None
     }
@@ -348,6 +357,15 @@ impl<'a> TargetWorld for LimboOverrideWorld<'a> {
     }
     fn pick_ally_retarget(&self, caster_id: &str, candidates: &[String]) -> Option<String> {
         self.0.pick_ally_retarget(caster_id, candidates)
+    }
+    fn pick_mod_add_retarget(
+        &self,
+        caster_id: &str,
+        candidates: &[String],
+        want_mods: &[String],
+    ) -> Option<String> {
+        self.0
+            .pick_mod_add_retarget(caster_id, candidates, want_mods)
     }
     fn enemy_blast_adjoin(&self, caster_id: &str, primary_id: &str) -> Option<Vec<String>> {
         self.0.enemy_blast_adjoin(caster_id, primary_id)
@@ -2120,11 +2138,49 @@ pub fn resolve_target_type(
                                 cur.sort_by_key(|tid| world.entity_elation_priority(tid));
                             }
                             "RPG.GameCore.TargetSortMonsterRank" => {
-                                let highest = sm.get("HighestFirst").and_then(Value::as_bool).unwrap_or(true);
+                                let highest = sm
+                                    .get("HighestFirst")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(true);
+                                let rank_score = |rank: &str, is_boss: bool| -> u8 {
+                                    match rank {
+                                        "Minion" => 1,
+                                        "MinionLv2" => 2,
+                                        "Elite" => 3,
+                                        "LittleBoss" => 4,
+                                        "BigBoss" | "Boss" => 5,
+                                        _ => {
+                                            if is_boss {
+                                                4
+                                            } else {
+                                                2
+                                            }
+                                        }
+                                    }
+                                };
+                                let max_rank = sm
+                                    .get("MaxRank")
+                                    .and_then(Value::as_str)
+                                    .map(|r| rank_score(r, true));
                                 cur.sort_by(|a, b| {
-                                    let va = world.get_entity(a).map(|e| e.max_hp).unwrap_or(0.0);
-                                    let vb = world.get_entity(b).map(|e| e.max_hp).unwrap_or(0.0);
-                                    if highest { vb.total_cmp(&va) } else { va.total_cmp(&vb) }
+                                    let score_of = |tid: &str| -> u8 {
+                                        let raw = world
+                                            .get_entity(tid)
+                                            .map(|e| rank_score(&e.monster_rank, e.is_boss))
+                                            .unwrap_or(0);
+                                        if let Some(cap) = max_rank {
+                                            raw.min(cap)
+                                        } else {
+                                            raw
+                                        }
+                                    };
+                                    let va = score_of(a);
+                                    let vb = score_of(b);
+                                    if highest {
+                                        vb.cmp(&va)
+                                    } else {
+                                        va.cmp(&vb)
+                                    }
                                 });
                             }
                             "RPG.GameCore.TargetFilterAliveState" => {
@@ -2177,6 +2233,53 @@ pub fn resolve_target_type(
                                             if let Some(picked) = world
                                                 .pick_ally_retarget(&ctx.caster_id, &light_cands)
                                             {
+                                                if let Some(pos) =
+                                                    cur.iter().position(|c| c == &picked)
+                                                {
+                                                    if pos > 0 {
+                                                        let v = cur.remove(pos);
+                                                        cur.insert(0, v);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if !ctx.retarget_want_mods.is_empty() {
+                                    let dark_cands: Vec<String> = cur
+                                        .iter()
+                                        .filter(|cid| {
+                                            world.get_entity(cid).is_some_and(|e| e.is_enemy)
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    if dark_cands.len() >= 2 {
+                                        if let Some(picked) = world.pick_mod_add_retarget(
+                                            &ctx.caster_id,
+                                            &dark_cands,
+                                            &ctx.retarget_want_mods,
+                                        ) {
+                                            if let Some(pos) = cur.iter().position(|c| c == &picked)
+                                            {
+                                                if pos > 0 {
+                                                    let v = cur.remove(pos);
+                                                    cur.insert(0, v);
+                                                }
+                                            }
+                                        }
+                                    } else if dark_cands.is_empty() {
+                                        let light_cands: Vec<String> = cur
+                                            .iter()
+                                            .filter(|cid| {
+                                                world.get_entity(cid).is_some_and(|e| !e.is_enemy)
+                                            })
+                                            .cloned()
+                                            .collect();
+                                        if light_cands.len() >= 2 {
+                                            if let Some(picked) = world.pick_mod_add_retarget(
+                                                &ctx.caster_id,
+                                                &light_cands,
+                                                &ctx.retarget_want_mods,
+                                            ) {
                                                 if let Some(pos) =
                                                     cur.iter().position(|c| c == &picked)
                                                 {

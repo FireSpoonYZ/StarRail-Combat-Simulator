@@ -395,4 +395,100 @@ mod tests {
         assert!((spec.dynamic_floats[&-1736890338] - 1.0).abs() < 1e-6);
         assert!((spec.dynamic_floats[&1968870696] - 0.8).abs() < 1e-6);
     }
+
+    #[test]
+    fn test_ex_rank_config_lookup_and_jingyuan_danhengil_assembly() {
+        let root = repo_tbgd_root();
+        if !root.join("ExcelOutput").is_dir() {
+            return;
+        }
+        let mut loader = GameDataLoader::new(&root);
+        loader.ensure_ability_index().expect("ability index");
+        loader.tables.ensure_ex_ranks().expect("ex ranks");
+
+        // Generic ExRankConfigEntry lookup mirrors 0xFA39790 + 0x1F277660
+        let jy_entries = loader.tables.ex_rank_entries_for_avatar(1204);
+        assert_eq!(jy_entries.len(), 1);
+        assert_eq!(jy_entries[0].ex_rank_id, 120401);
+        assert_eq!(jy_entries[0].trigger_key, "ExRank01");
+        assert_eq!(jy_entries[0].abilities, vec!["Avatar_JingYuan_00_ExRank01"]);
+        assert_eq!(jy_entries[0].params.len(), 6);
+        assert!((jy_entries[0].params[1] - 2.4).abs() < 1e-9);
+        assert!((jy_entries[0].params[5] - 20.0).abs() < 1e-9);
+
+        // Deduplication and cross-avatar filtering on resolve_ex_rank_entries
+        let resolved = loader
+            .tables
+            .resolve_ex_rank_entries(1204, &[130801, 120401, 120401, 999999]);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].ex_rank_id, 120401);
+
+        // Direct lookup by ex_rank_id
+        assert_eq!(
+            loader.tables.find_ex_rank_by_id(130801).map(|e| e.avatar_id),
+            Some(1308)
+        );
+        assert_eq!(
+            loader.tables.find_ex_rank_by_id(121301).map(|e| e.avatar_id),
+            Some(1213)
+        );
+
+        let idx = loader.ability_index.as_deref().unwrap();
+
+        // Jing Yuan without ExRank01
+        let jy_off = character::load_character_with_ex_ranks(
+            &mut loader.tables,
+            idx,
+            1204,
+            6,
+            None,
+            false,
+            &[],
+            &[],
+        )
+        .expect("load avatar 1204 without ex rank");
+        assert!(!jy_off
+            .extra_passive_abilities
+            .iter()
+            .any(|a| a == "Avatar_JingYuan_00_ExRank01"));
+        assert!((jy_off.dynamic_floats[&-288240717] - 0.0).abs() < 1e-6);
+        assert!((jy_off.dynamic_floats[&-1284454026] - 10.0).abs() < 1e-6);
+
+        // Jing Yuan with ExRank01
+        let jy_on = character::load_character_with_ex_ranks(
+            &mut loader.tables,
+            idx,
+            1204,
+            0,
+            None,
+            false,
+            &[],
+            &[120401],
+        )
+        .expect("load avatar 1204 with ex rank 120401");
+        assert!(jy_on
+            .extra_passive_abilities
+            .iter()
+            .any(|a| a == "Avatar_JingYuan_00_ExRank01"));
+        assert!((jy_on.dynamic_floats[&-288240717] - 20.0).abs() < 1e-6);
+        assert!((jy_on.dynamic_floats[&-1284454026] - 30.0).abs() < 1e-6);
+
+        // Dan Heng IL with ExRank01 (non-JingYuan character does not receive JingYuan derived hashes)
+        let dhil = character::load_character_with_ex_ranks(
+            &mut loader.tables,
+            idx,
+            1213,
+            0,
+            None,
+            false,
+            &[],
+            &[121301],
+        )
+        .expect("load avatar 1213 with ex rank 121301");
+        assert!(dhil
+            .extra_passive_abilities
+            .iter()
+            .any(|a| a == "Avatar_DanHengIL_00_ExRank01"));
+        assert!(!dhil.dynamic_floats.contains_key(&-1284454026));
+    }
 }

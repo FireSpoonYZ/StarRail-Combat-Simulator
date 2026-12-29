@@ -393,6 +393,14 @@ impl BattleWorld {
                 if !m.ability_name.is_empty() {
                     mod_ability = Some(m.ability_name.as_str());
                 }
+            } else if let Some((mc, ma, dmap)) = self.modifier_engine.destroyed_dyn_cache.get(&uid) {
+                if let Some(&v) = dmap.get(&key_hash) {
+                    return v;
+                }
+                mod_caster = Some(mc.as_str());
+                if !ma.is_empty() {
+                    mod_ability = Some(ma.as_str());
+                }
             }
         }
         let eff_ab = if !ctx.ability_name.is_empty() {
@@ -815,7 +823,44 @@ impl BattleWorld {
                 ),
             );
         }
-        self.check_dynamic_value_changes(Some(entity_id), None, key_hash, old_val, new_val)
+        self.check_dynamic_value_changes(Some(entity_id), None, key_hash, old_val, new_val)?;
+        for rule in hsr_data::character::DERIVED_ADDITIVE_DYNAMIC_RULES {
+            if !rule.propagate_at_runtime {
+                continue;
+            }
+            if key_hash == rule.bonus_hash {
+                if let Some(base) = self.entity_dynamics.get_str(entity_id, rule.base_hash) {
+                    if self
+                        .entity_dynamics
+                        .get_str(entity_id, rule.derived_hash)
+                        .is_some()
+                    {
+                        self.set_entity_dynamic_and_notify(
+                            entity_id,
+                            rule.derived_hash,
+                            base + new_val,
+                        )?;
+                    }
+                }
+            } else if key_hash == rule.base_hash {
+                if self
+                    .entity_dynamics
+                    .get_str(entity_id, rule.derived_hash)
+                    .is_some()
+                {
+                    let bonus = self
+                        .entity_dynamics
+                        .get_str(entity_id, rule.bonus_hash)
+                        .unwrap_or(0.0);
+                    self.set_entity_dynamic_and_notify(
+                        entity_id,
+                        rule.derived_hash,
+                        new_val + bonus,
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Trace-only observation for context-local/template dynamic writes that do

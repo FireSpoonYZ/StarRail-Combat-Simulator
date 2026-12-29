@@ -244,6 +244,14 @@ impl TargetWorld for BattleWorld {
     fn pick_ally_retarget(&self, caster_id: &str, candidates: &[String]) -> Option<String> {
         self.pick_ally_retarget_oracle(caster_id, candidates)
     }
+    fn pick_mod_add_retarget(
+        &self,
+        caster_id: &str,
+        candidates: &[String],
+        want_mods: &[String],
+    ) -> Option<String> {
+        self.pick_mod_add_retarget_oracle(caster_id, candidates, want_mods)
+    }
 }
 
 impl PredicateWorld for BattleWorld {

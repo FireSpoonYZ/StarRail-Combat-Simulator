@@ -5604,7 +5604,7 @@ fn test_internal_trace_records_modifier_onstack_property_write_and_set_value() {
         }
         _ => None,
     }).expect("modifier_value_set event");
-    assert_eq!(set_value.0, "Layer");
+    assert_eq!(set_value.0, "Count");
     assert_eq!(set_value.1, "Add");
     assert_eq!(set_value.2, -1.0);
     assert_eq!(set_value.3, 3);
@@ -5615,7 +5615,7 @@ fn test_internal_trace_records_modifier_onstack_property_write_and_set_value() {
             r.event,
             InternalEventKind::ModifierValueSetLifetimeShadow { .. }
         )),
-        "implicit Layer writes must not enter the explicit-LifeTime shadow"
+        "implicit Count writes must not enter the explicit-LifeTime shadow"
     );
 
     let expected_modifier_uid = modifier.uid;
@@ -9353,21 +9353,18 @@ fn test_internal_trace_lifetime_shadow_flags_divergence_and_skips_uncomparable()
     let ctx = ExecutionContext::new("Owner", "Ab_LifeShadowEdge");
     world.execute_ability("Ab_LifeShadowEdge", ctx, "OnStart").unwrap();
 
-    let life = |name: &str| {
+    let find_mod = |name: &str| {
         world
             .modifier_engine
             .by_uid
             .values()
             .find(|m| m.name == name)
-            .unwrap()
-            .life_time
     };
-    // Legacy outcomes, recorded independently of the shadow's prediction.
-    assert_eq!(life("M_NoneTrace"), Some(1.0), "legacy Add revives permanent None as Some(1)");
-    assert_eq!(life("M_SetZero"), Some(0.0));
-    assert_eq!(life("M_AddNeg"), Some(-1.0));
-    assert_eq!(life("M_NullFn"), Some(2.0), "present null still falls back to legacy Set");
-    assert_eq!(life("M_Mul"), Some(2.0), "legacy Mul falls into raw Set branch");
+    assert_eq!(find_mod("M_NoneTrace").unwrap().life_time, None, "permanent None ignores Add");
+    assert!(find_mod("M_SetZero").is_none(), "LifeTime Set(0) destroys modifier");
+    assert!(find_mod("M_AddNeg").is_none(), "LifeTime Add(-3) <= 0 destroys modifier");
+    assert_eq!(find_mod("M_NullFn").unwrap().life_time, Some(2.0), "present null still falls back to Set");
+    assert_eq!(find_mod("M_Mul").unwrap().life_time, Some(4.0), "LifeTime Mul(2) multiplies 2 -> 4");
 
     let records = world.internal_trace.records();
     let lifetime_value_sets = records
@@ -9430,8 +9427,8 @@ fn test_internal_trace_lifetime_shadow_flags_divergence_and_skips_uncomparable()
                 vec![3],
                 vec![2],
                 true,
-                false,
-                false,
+                true,
+                true,
             ),
             (
                 "M_AddNeg".to_string(),
@@ -9441,8 +9438,8 @@ fn test_internal_trace_lifetime_shadow_flags_divergence_and_skips_uncomparable()
                 vec![3],
                 vec![2],
                 true,
-                false,
-                false,
+                true,
+                true,
             ),
             (
                 "M_Mul".to_string(),
@@ -9451,9 +9448,9 @@ fn test_internal_trace_lifetime_shadow_flags_divergence_and_skips_uncomparable()
                 Some(4.0),
                 vec![3],
                 vec![],
-                false,
                 true,
-                false,
+                true,
+                true,
             ),
         ]
     );
@@ -9831,4 +9828,987 @@ fn test_physical_break_bleed_dot_populates_max_cap_and_deals_damage() {
         (dot_dmg - expected_dot).abs() < 1e-6,
         "expected capped Bleed DoT={expected_dot}, got {dot_dmg}"
     );
+}
+
+#[test]
+fn test_set_entity_dynamic_propagates_derived_insert_counts() {
+    let mut world = BattleWorld::new();
+    world.add_entity(Entity::new(EntityId(1), "Actor", 100.0, 1000.0, false));
+    world.add_entity(Entity::new(EntityId(2), "Other", 100.0, 1000.0, false));
+    world.entity_dynamics.insert_str("Actor", 919869332, 2.0);
+    world.entity_dynamics.insert_str("Actor", -2132577860, 2.0);
+    world.entity_dynamics.insert_str("Actor", -801861873, 3.0);
+    world.entity_dynamics.insert_str("Actor", 949335869, 3.0);
+
+    world.set_entity_dynamic_and_notify("Actor", 1373901656, 6.0).unwrap();
+    world.set_entity_dynamic_and_notify("Actor", 1976184479, 12.0).unwrap();
+    assert_eq!(world.entity_dynamics.get_str("Actor", -2132577860), Some(8.0));
+    assert_eq!(world.entity_dynamics.get_str("Actor", 949335869), Some(15.0));
+
+    world.set_entity_dynamic_and_notify("Actor", 1373901656, 0.0).unwrap();
+    world.set_entity_dynamic_and_notify("Actor", 1976184479, 0.0).unwrap();
+    assert_eq!(world.entity_dynamics.get_str("Actor", -2132577860), Some(2.0));
+    assert_eq!(world.entity_dynamics.get_str("Actor", 949335869), Some(3.0));
+
+    // Entities without the derived hash declared must not gain spurious derived entries.
+    world.set_entity_dynamic_and_notify("Other", 1373901656, 6.0).unwrap();
+    assert_eq!(world.entity_dynamics.get_str("Other", -2132577860), None);
+}
+
+#[test]
+fn test_set_modifier_value_official_count_mul_empty_name_and_onstack_version_guard() {
+    let mut world = BattleWorld::new();
+    world.add_entity(Entity::new(EntityId(1), "Ally1", 100.0, 1000.0, false));
+    world.add_entity(Entity::new(EntityId(2), "Ally2", 100.0, 1000.0, false));
+    world.sync_views_fast();
+
+    let ab = serde_json::json!({
+        "Name": "Ab_OfficialSetMod",
+        "Modifiers": {
+            "M_DropZero": {
+                "Stacking": "Stack",
+                "Count": { "FixedValue": { "Value": 2 } },
+                "MaxLayer": { "FixedValue": { "Value": 10 } }
+            },
+            "M_KeepZero": {
+                "Stacking": "Stack",
+                "BehaviorFlagList": ["RetainCountZero"],
+                "Count": { "FixedValue": { "Value": 2 } },
+                "MaxLayer": { "FixedValue": { "Value": 10 } }
+            },
+            "M_EmptyNameMulti": {
+                "Stacking": "Stack",
+                "Count": { "FixedValue": { "Value": 1 } },
+                "MaxLayer": { "FixedValue": { "Value": 10 } },
+                "_CallbackList": [
+                    {
+                        "Event": "OnAdded",
+                        "CallbackConfig": [
+                            {
+                                "$type": "RPG.GameCore.SetModifierValue",
+                                "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "AllLightTeam" },
+                                "ValueType": "Layer",
+                                "ModifyFunction": "Add",
+                                "Value": { "FixedValue": { "Value": 1 } }
+                            }
+                        ]
+                    }
+                ]
+            },
+            "M_ReentrantStack": {
+                "Stacking": "Stack",
+                "Count": { "FixedValue": { "Value": 1 } },
+                "MaxLayer": { "FixedValue": { "Value": 5 } },
+                "_CallbackList": [
+                    {
+                        "Event": "OnStack",
+                        "CallbackConfig": [
+                            {
+                                "$type": "RPG.GameCore.PredicateTaskList",
+                                "Predicate": {
+                                    "$type": "RPG.GameCore.ByCompareModifierValue",
+                                    "ModifierName": "M_ReentrantStack",
+                                    "ValueType": "Layer",
+                                    "CompareType": "Less",
+                                    "CompareValue": { "FixedValue": { "Value": 2 } }
+                                },
+                                "SuccessTaskList": [
+                                    {
+                                        "$type": "RPG.GameCore.AddModifier",
+                                        "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "ModifierOwnerEntity" },
+                                        "ModifierName": { "Value": "M_ReentrantStack" }
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+    });
+    world
+        .bundle_mut()
+        .load_ability_json("Ab_OfficialSetMod", &ab.to_string())
+        .unwrap();
+
+    let mut ctx = ExecutionContext::new("Ally1", "Ab_OfficialSetMod");
+    for m in ["M_DropZero", "M_KeepZero", "M_EmptyNameMulti", "M_ReentrantStack"] {
+        let task = serde_json::json!({
+            "$type": "RPG.GameCore.AddModifier",
+            "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "Caster" },
+            "ModifierName": { "Value": m }
+        });
+        world.execute_task(&task, &mut ctx).unwrap();
+    }
+
+    // Mul doubles layer 2 -> 4 on M_KeepZero.
+    let mul_task = serde_json::json!({
+        "$type": "RPG.GameCore.SetModifierValue",
+        "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "Caster" },
+        "ModifierName": { "Value": "M_KeepZero" },
+        "ValueType": "Layer",
+        "ModifyFunction": "Mul",
+        "Value": { "FixedValue": { "Value": 2 } }
+    });
+    world.execute_task(&mul_task, &mut ctx).unwrap();
+    let keep_uid = world
+        .modifier_engine
+        .get_owner_modifier_uids("Ally1", Some("M_KeepZero"))[0];
+    assert_eq!(world.modifier_engine.get_modifier(keep_uid).unwrap().layer, 4);
+
+    // Layer Set(0) leaves modifier alive at layer=0 (official `Layer = 1` does not
+    // trigger `Destroy(CountZero = 9)`, matching `MCommon_FastAction` GT).
+    let set_zero_task = serde_json::json!({
+        "$type": "RPG.GameCore.SetModifierValue",
+        "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "Caster" },
+        "ModifierName": { "Value": "M_DropZero" },
+        "ValueType": "Layer",
+        "ModifyFunction": "Set",
+        "Value": { "FixedValue": { "Value": 0 } }
+    });
+    world.execute_task(&set_zero_task, &mut ctx).unwrap();
+    let drop_uid = world
+        .modifier_engine
+        .get_owner_modifier_uids("Ally1", Some("M_DropZero"))[0];
+    assert_eq!(world.modifier_engine.get_modifier(drop_uid).unwrap().layer, 0);
+    assert_eq!(world.modifier_engine.get_modifier(drop_uid).unwrap().count, 2);
+
+    // Count Set(0) destroys modifier without RetainCountZero, keeps one with RetainCountZero.
+    for m in ["M_DropZero", "M_KeepZero"] {
+        let zero_task = serde_json::json!({
+            "$type": "RPG.GameCore.SetModifierValue",
+            "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "Caster" },
+            "ModifierName": { "Value": m },
+            "ValueType": "Count",
+            "ModifyFunction": "Set",
+            "Value": { "FixedValue": { "Value": 0 } }
+        });
+        world.execute_task(&zero_task, &mut ctx).unwrap();
+    }
+    assert!(world
+        .modifier_engine
+        .get_owner_modifier_uids("Ally1", Some("M_DropZero"))
+        .is_empty());
+    assert_eq!(world.modifier_engine.get_modifier(keep_uid).unwrap().count, 0);
+
+    // Empty ModifierName with AllLightTeam (2 entities) only adds +1 once (1 -> 2, not 3).
+    let empty_uid = world
+        .modifier_engine
+        .get_owner_modifier_uids("Ally1", Some("M_EmptyNameMulti"))[0];
+    assert_eq!(world.modifier_engine.get_modifier(empty_uid).unwrap().layer, 2);
+
+    // Nested OnStack re-entrancy restores version guard counters to 0 after unwinding.
+    let reent_uid = world
+        .modifier_engine
+        .get_owner_modifier_uids("Ally1", Some("M_ReentrantStack"))[0];
+    let reent = world.modifier_engine.get_modifier(reent_uid).unwrap();
+    assert_eq!(reent.layer, 2);
+    assert_eq!(reent.on_stack_version_cur, 0);
+    assert_eq!(reent.on_stack_version_max, 0);
+}
+
+#[test]
+fn test_self_destroyed_modifier_dynamic_values_readable_in_same_callback() {
+    let mut world = BattleWorld::new();
+    world.add_entity(Entity::new(EntityId(1), "Owner", 100.0, 1000.0, false));
+    world.sync_views_fast();
+
+    let ab = serde_json::json!({
+        "Name": "Ab_SelfDestroyDyn",
+        "Modifiers": {
+            "M_SelfDest": {
+                "DynamicValues": {
+                    "Floats": {
+                        "MDF_Saved": { "ReadInfo": { "Type": "None", "Index": 0 } }
+                    }
+                },
+                "_CallbackList": [
+                    {
+                        "Event": "OnTurnEnd",
+                        "CallbackConfig": [
+                            {
+                                "$type": "RPG.GameCore.SetDynamicValue",
+                                "DynamicKey": { "Value": "MDF_Saved" },
+                                "Value": { "FixedValue": { "Value": 42.0 } }
+                            },
+                            {
+                                "$type": "RPG.GameCore.RemoveModifier",
+                                "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "ModifierOwnerEntity" },
+                                "ModifierName": "M_SelfDest"
+                            },
+                            {
+                                "$type": "RPG.GameCore.SetDynamicValue",
+                                "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "Caster" },
+                                "DynamicKey": { "Value": "Out_Copied" },
+                                "Value": {
+                                    "IsDynamic": true,
+                                    "PostfixExpr": {
+                                        "OpCodes": "AQAR",
+                                        "FixedValues": [],
+                                        "DynamicHashes": [dotnet_hash("MDF_Saved")]
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+    });
+    world
+        .bundle_mut()
+        .load_ability_json("Ab_SelfDestroyDyn", &ab.to_string())
+        .unwrap();
+
+    let mut ctx = ExecutionContext::new("Owner", "Ab_SelfDestroyDyn");
+    let add = serde_json::json!({
+        "$type": "RPG.GameCore.AddModifier",
+        "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "Caster" },
+        "ModifierName": { "Value": "M_SelfDest" }
+    });
+    world.execute_task(&add, &mut ctx).unwrap();
+
+    let mut te_ctx = ExecutionContext::new("Owner", "");
+    te_ctx.param_entity_id = Some("Owner".to_string());
+    world.process_on_level_turn_end("Owner", &mut te_ctx).unwrap();
+
+    assert!(world
+        .modifier_engine
+        .get_owner_modifier_uids("Owner", Some("M_SelfDest"))
+        .is_empty());
+    assert_eq!(
+        world
+            .entity_dynamics
+            .get_str("Owner", dotnet_hash("Out_Copied")),
+        Some(42.0)
+    );
+    assert!(world.modifier_engine.destroyed_dyn_cache.is_empty());
+}
+
+#[test]
+fn test_process_on_level_turn_end_per_modifier_order_and_dead_unstage_gate() {
+    let mut world = BattleWorld::new();
+    world.add_entity(Entity::new(EntityId(1), "Actor", 100.0, 1000.0, false));
+    world.sync_views_fast();
+
+    let ab = serde_json::json!({
+        "Name": "Ab_SingleLoopTurnEnd",
+        "Modifiers": {
+            "M_FirstExpiring": {
+                "LifeTime": { "FixedValue": { "Value": 1 } },
+                "_CallbackList": [
+                    {
+                        "Event": "OnDestroy",
+                        "CallbackConfig": [
+                            {
+                                "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                                "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "Caster" },
+                                "Key": { "Value": "Seq" },
+                                "AddValue": { "FixedValue": { "Value": 1 } }
+                            },
+                            {
+                                "$type": "RPG.GameCore.SetDynamicValue",
+                                "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "Caster" },
+                                "DynamicKey": { "Value": "A_Destroy_At" },
+                                "Value": {
+                                    "IsDynamic": true,
+                                    "PostfixExpr": {
+                                        "OpCodes": "AQAR",
+                                        "FixedValues": [],
+                                        "DynamicHashes": [dotnet_hash("Seq")]
+                                    }
+                                }
+                            }
+                        ]
+                    },
+                    {
+                        "Event": "OnTurnEnd",
+                        "CallbackConfig": [
+                            {
+                                "$type": "RPG.GameCore.SetDynamicValue",
+                                "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "Caster" },
+                                "DynamicKey": { "Value": "A_TurnEnd_Ran" },
+                                "Value": { "FixedValue": { "Value": 1.0 } }
+                            }
+                        ]
+                    }
+                ]
+            },
+            "M_SecondAlive": {
+                "LifeTime": { "FixedValue": { "Value": 2 } },
+                "_CallbackList": [
+                    {
+                        "Event": "OnTurnEnd",
+                        "CallbackConfig": [
+                            {
+                                "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                                "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "Caster" },
+                                "Key": { "Value": "Seq" },
+                                "AddValue": { "FixedValue": { "Value": 1 } }
+                            },
+                            {
+                                "$type": "RPG.GameCore.SetDynamicValue",
+                                "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "Caster" },
+                                "DynamicKey": { "Value": "B_TurnEnd_At" },
+                                "Value": {
+                                    "IsDynamic": true,
+                                    "PostfixExpr": {
+                                        "OpCodes": "AQAR",
+                                        "FixedValues": [],
+                                        "DynamicHashes": [dotnet_hash("Seq")]
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                ]
+            },
+            "M_KeepDead": {
+                "LifeTime": { "FixedValue": { "Value": 2 } }
+            }
+        }
+    });
+    world
+        .bundle_mut()
+        .load_ability_json("Ab_SingleLoopTurnEnd", &ab.to_string())
+        .unwrap();
+
+    let mut ctx = ExecutionContext::new("Actor", "Ab_SingleLoopTurnEnd");
+    for m in ["M_FirstExpiring", "M_SecondAlive", "M_KeepDead"] {
+        let add = serde_json::json!({
+            "$type": "RPG.GameCore.AddModifier",
+            "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "Caster" },
+            "ModifierName": { "Value": m }
+        });
+        world.execute_task(&add, &mut ctx).unwrap();
+    }
+    let keep_uid = world
+        .modifier_engine
+        .get_owner_modifier_uids("Actor", Some("M_KeepDead"))[0];
+    world
+        .modifier_engine
+        .by_uid
+        .get_mut(&keep_uid)
+        .unwrap()
+        .keep_active_when_unstage = true;
+
+    let mut te_ctx = ExecutionContext::new("Actor", "");
+    te_ctx.param_entity_id = Some("Actor".to_string());
+    world.process_on_level_turn_end("Actor", &mut te_ctx).unwrap();
+
+    // A expired & destroyed before B's OnTurnEnd, and A's own OnTurnEnd did not run.
+    assert_eq!(world.entity_dynamics.get_str("Actor", dotnet_hash("A_Destroy_At")), Some(1.0));
+    assert_eq!(world.entity_dynamics.get_str("Actor", dotnet_hash("B_TurnEnd_At")), Some(2.0));
+    assert_eq!(world.entity_dynamics.get_str("Actor", dotnet_hash("A_TurnEnd_Ran")), None);
+
+    // When entity is dead, only keep_active_when_unstage modifiers tick (B stays at 1, KeepDead expires 1->0).
+    world.get_entity_mut("Actor").unwrap().current_hp = 0.0;
+    world.process_on_level_turn_end("Actor", &mut te_ctx).unwrap();
+    let b_uid = world
+        .modifier_engine
+        .get_owner_modifier_uids("Actor", Some("M_SecondAlive"))[0];
+    assert_eq!(world.modifier_engine.get_modifier(b_uid).unwrap().life_time, Some(1.0));
+    assert!(world
+        .modifier_engine
+        .get_owner_modifier_uids("Actor", Some("M_KeepDead"))
+        .is_empty());
+}
+
+#[test]
+fn test_jingyuan_exrank01_turn_insert_and_enhance_passive_buff_chain() {
+    let mut world = BattleWorld::new();
+    world.add_entity(Entity::new(EntityId(1), "JingYuan", 99.0, 3000.0, false));
+    world.add_entity(Entity::new(EntityId(2), "Boss", 100.0, 10000.0, true));
+    world.sync_views_fast();
+
+    // Base Skill02/Skill03 insert counts and derived ReadInfo=None totals.
+    world.entity_dynamics.insert_str("JingYuan", 919869332, 2.0);
+    world.entity_dynamics.insert_str("JingYuan", -2132577860, 2.0);
+    world.entity_dynamics.insert_str("JingYuan", -801861873, 3.0);
+    world.entity_dynamics.insert_str("JingYuan", 949335869, 3.0);
+
+    let ab_exrank = serde_json::json!({
+        "Name": "Avatar_JingYuan_00_ExRank01",
+        "OnStart": [
+            {
+                "$type": "RPG.GameCore.AddModifier",
+                "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "Caster" },
+                "ModifierName": { "Value": "MAvatar_JingYuan_00_EnhancedState" }
+            },
+            {
+                "$type": "RPG.GameCore.TurnInsertAbility",
+                "AbilityName": { "Value": "Avatar_JingYuan_00_ExRank01_Insert_SelectTarget" },
+                "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "Caster" },
+                "AbilityTarget": { "$type": "RPG.GameCore.TargetAlias", "Alias": "Caster" },
+                "InsertAbilityPriority": "AvatarBuffSelf"
+            }
+        ],
+        "Modifiers": {
+            "MAvatar_JingYuan_00_EnhancedState": {},
+            "MAvatar_ExRank01_JingYuan_00_InsertCheck": {},
+            "MAvatar_JingYuan_00_ExRank01_EnhancePassive_Buff": {
+                "Stacking": "ReplaceByCaster",
+                "_CallbackList": [
+                    {
+                        "Event": "OnStack",
+                        "CallbackConfig": [
+                            {
+                                "$type": "RPG.GameCore.SetDynamicValue",
+                                "DynamicKey": { "Value": "SkillP02_SkillAddInsertCount" },
+                                "Value": { "IsDynamic": false, "FixedValue": { "Value": 6.0 } }
+                            },
+                            {
+                                "$type": "RPG.GameCore.SetDynamicValue",
+                                "DynamicKey": { "Value": "SkillP02_UltraAddInsertCount" },
+                                "Value": { "IsDynamic": false, "FixedValue": { "Value": 12.0 } }
+                            },
+                            {
+                                "$type": "RPG.GameCore.StackProperty",
+                                "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "Caster" },
+                                "Property": "AllDamageTypeAddedRatio",
+                                "PropertyValue": { "IsDynamic": false, "FixedValue": { "Value": 2.4 } }
+                            }
+                        ]
+                    },
+                    {
+                        "Event": "OnDestroy",
+                        "CallbackConfig": [
+                            {
+                                "$type": "RPG.GameCore.SetDynamicValue",
+                                "DynamicKey": { "Value": "SkillP02_SkillAddInsertCount" },
+                                "Value": { "IsDynamic": false, "FixedValue": { "Value": 0.0 } }
+                            },
+                            {
+                                "$type": "RPG.GameCore.SetDynamicValue",
+                                "DynamicKey": { "Value": "SkillP02_UltraAddInsertCount" },
+                                "Value": { "IsDynamic": false, "FixedValue": { "Value": 0.0 } }
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+    });
+    let ab_select = serde_json::json!({
+        "Name": "Avatar_JingYuan_00_ExRank01_Insert_SelectTarget",
+        "OnStart": [
+            {
+                "$type": "RPG.GameCore.PredicateTaskList",
+                "Predicate": {
+                    "$type": "RPG.GameCore.ByHaveEnemyAlive",
+                    "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "Caster" }
+                },
+                "SuccessTaskList": [
+                    {
+                        "$type": "RPG.GameCore.AddModifier",
+                        "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "Caster" },
+                        "ModifierName": { "Value": "MAvatar_JingYuan_00_ExRank01_EnhancePassive_Buff" }
+                    }
+                ],
+                "FailedTaskList": [
+                    {
+                        "$type": "RPG.GameCore.AddModifier",
+                        "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "Caster" },
+                        "ModifierName": { "Value": "MAvatar_ExRank01_JingYuan_00_InsertCheck" }
+                    }
+                ]
+            }
+        ]
+    });
+
+    world
+        .bundle_mut()
+        .load_ability_json("Avatar_JingYuan_00_ExRank01", &ab_exrank.to_string())
+        .unwrap();
+    world
+        .bundle_mut()
+        .load_ability_json(
+            "Avatar_JingYuan_00_ExRank01_Insert_SelectTarget",
+            &ab_select.to_string(),
+        )
+        .unwrap();
+
+    // 1. Passive OnStart adds EnhancedState and stages TurnInsertAbility.
+    let ctx = ExecutionContext::new("JingYuan", "Avatar_JingYuan_00_ExRank01");
+    world
+        .execute_ability("Avatar_JingYuan_00_ExRank01", ctx, "OnStart")
+        .unwrap();
+    assert!(!world
+        .modifier_engine
+        .get_owner_modifier_uids("JingYuan", Some("MAvatar_JingYuan_00_EnhancedState"))
+        .is_empty());
+    assert_eq!(world.scheduler.staging_intents.len(), 1);
+    assert_eq!(
+        world.scheduler.staging_intents[0].name,
+        "Avatar_JingYuan_00_ExRank01_Insert_SelectTarget"
+    );
+
+    // 2. Executing the inserted ability with an enemy alive applies EnhancePassive_Buff,
+    //    propagates derived Skill/Ult insert counts, and grants +2.4 AllDamageTypeAddedRatio.
+    let insert_ctx = ExecutionContext::new(
+        "JingYuan",
+        "Avatar_JingYuan_00_ExRank01_Insert_SelectTarget",
+    );
+    world
+        .execute_ability(
+            "Avatar_JingYuan_00_ExRank01_Insert_SelectTarget",
+            insert_ctx,
+            "OnStart",
+        )
+        .unwrap();
+    assert!(!world
+        .modifier_engine
+        .get_owner_modifier_uids("JingYuan", Some("MAvatar_JingYuan_00_ExRank01_EnhancePassive_Buff"))
+        .is_empty());
+    assert_eq!(world.entity_dynamics.get_str("JingYuan", -2132577860), Some(8.0));
+    assert_eq!(world.entity_dynamics.get_str("JingYuan", 949335869), Some(15.0));
+    let dmg_bonus = world.calculate_entity_stat("JingYuan", StatType::DmgBoost, false, None);
+    assert!((dmg_bonus - 2.4).abs() < 1e-6, "expected +2.4 AllDamageTypeAddedRatio, got {dmg_bonus}");
+
+    // 3. Removing EnhancePassive_Buff fires OnDestroy and restores derived insert counts to base.
+    let remove_task = serde_json::json!({
+        "$type": "RPG.GameCore.RemoveModifier",
+        "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "Caster" },
+        "ModifierName": "MAvatar_JingYuan_00_ExRank01_EnhancePassive_Buff"
+    });
+    let mut rctx = ExecutionContext::new("JingYuan", "Avatar_JingYuan_00_ExRank01");
+    world.execute_task(&remove_task, &mut rctx).unwrap();
+    assert_eq!(world.entity_dynamics.get_str("JingYuan", -2132577860), Some(2.0));
+    assert_eq!(world.entity_dynamics.get_str("JingYuan", 949335869), Some(3.0));
+}
+
+#[test]
+fn test_add_modifier_replace_refreshes_count_for_set_modifier_value() {
+    let mut world = BattleWorld::new();
+    world.add_entity(Entity::new(EntityId(1), "Owner", 100.0, 1000.0, false));
+    let ability = serde_json::json!({
+        "Name": "Ab_ReplaceCount",
+        "OnStart": [
+            {
+                "$type": "RPG.GameCore.AddModifier",
+                "TargetType": { "Alias": "Caster" },
+                "ModifierName": { "Value": "M_CountReplace" },
+                "Count": { "IsDynamic": false, "FixedValue": { "Value": 3 } }
+            },
+            {
+                "$type": "RPG.GameCore.SetModifierValue",
+                "ModifierName": { "Value": "M_CountReplace" },
+                "ValueType": "Count",
+                "ModifyFunction": "Add"
+            },
+            {
+                "$type": "RPG.GameCore.AddModifier",
+                "TargetType": { "Alias": "Caster" },
+                "ModifierName": { "Value": "M_CountReplace" },
+                "Count": { "IsDynamic": false, "FixedValue": { "Value": 5 } }
+            },
+            {
+                "$type": "RPG.GameCore.SetModifierValue",
+                "ModifierName": { "Value": "M_CountReplace" },
+                "ValueType": "Count",
+                "ModifyFunction": "Add"
+            },
+            {
+                "$type": "RPG.GameCore.SetModifierValue",
+                "ModifierName": { "Value": "M_CountReplace" },
+                "ValueType": "Count",
+                "ModifyFunction": "Add"
+            }
+        ],
+        "Modifiers": {
+            "M_CountReplace": {
+                "Stacking": "Replace"
+            }
+        }
+    });
+    world
+        .bundle_mut()
+        .load_ability_json("Ab_ReplaceCount", &ability.to_string())
+        .unwrap();
+
+    let ctx = ExecutionContext::new("Owner", "Ab_ReplaceCount");
+    world.execute_ability("Ab_ReplaceCount", ctx, "OnStart").unwrap();
+
+    let uids = world
+        .modifier_engine
+        .get_owner_modifier_uids("Owner", Some("M_CountReplace"));
+    assert_eq!(uids.len(), 1, "refreshed modifier should stay alive");
+    let m = world.modifier_engine.get_modifier(uids[0]).unwrap();
+    assert_eq!(m.count, 3);
+    assert_eq!(m.layer, 3);
+}
+
+#[test]
+fn test_set_modifier_value_omitted_value_type_defaults_to_count_and_fast_action_turns() {
+    let mut world = BattleWorld::new();
+    world.add_entity(Entity::new(EntityId(1), "Owner", 100.0, 1000.0, false));
+    let ability = serde_json::json!({
+        "Name": "Ab_OmittedValueType",
+        "Modifiers": {
+            "M_SetZeroDrop": {
+                "Stacking": "Replace"
+            },
+            "M_SetZeroKeep": {
+                "BehaviorFlagList": ["RetainCountZero"],
+                "Stacking": "Replace"
+            },
+            "M_AddZeroDrop": {
+                "Stacking": "Replace"
+            },
+            "M_AddZeroKeep": {
+                "BehaviorFlagList": ["RetainCountZero"],
+                "Stacking": "Replace"
+            },
+            "M_FastActionTurns": {
+                "Count": 1,
+                "Stacking": "Replace",
+                "DynamicValues": {
+                    "Floats": {
+                        "-1040746489": { "ReadInfo": { "Type": "None", "Index": 0 } },
+                        "959953854": { "ReadInfo": { "Type": "None", "Index": 0 } }
+                    }
+                }
+            }
+        }
+    });
+    world
+        .bundle_mut()
+        .load_ability_json("Ab_OmittedValueType", &ability.to_string())
+        .unwrap();
+
+    let mut ctx = ExecutionContext::new("Owner", "Ab_OmittedValueType");
+    for m in [
+        "M_SetZeroDrop",
+        "M_SetZeroKeep",
+        "M_AddZeroDrop",
+        "M_AddZeroKeep",
+        "M_FastActionTurns",
+    ] {
+        let add = serde_json::json!({
+            "$type": "RPG.GameCore.AddModifier",
+            "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "Caster" },
+            "ModifierName": { "Value": m }
+        });
+        world.execute_task(&add, &mut ctx).unwrap();
+    }
+
+    // 4.8.0 runtime probe confirmed omitted ValueType defaults to Count(0):
+    // Set(0) destroys without RetainCountZero and keeps alive at count=0 with it.
+    for m in ["M_SetZeroDrop", "M_SetZeroKeep"] {
+        let set_zero = serde_json::json!({
+            "$type": "RPG.GameCore.SetModifierValue",
+            "ModifierName": { "Value": m },
+            "Value": { "FixedValue": { "Value": 0 } }
+        });
+        world.execute_task(&set_zero, &mut ctx).unwrap();
+    }
+    assert!(
+        world
+            .modifier_engine
+            .get_owner_modifier_uids("Owner", Some("M_SetZeroDrop"))
+            .is_empty(),
+        "omitted ValueType (Count) Set(0) should destroy modifier without RetainCountZero"
+    );
+    let set_keep_uids = world
+        .modifier_engine
+        .get_owner_modifier_uids("Owner", Some("M_SetZeroKeep"));
+    assert_eq!(set_keep_uids.len(), 1, "RetainCountZero should keep modifier alive at count=0");
+    assert_eq!(world.modifier_engine.get_modifier(set_keep_uids[0]).unwrap().count, 0);
+
+    // Omitted ValueType (Count) + ModifyFunction=Add + omitted Value (-1) reaching 0
+    // destroys without RetainCountZero and keeps alive at count=0 with RetainCountZero.
+    for m in ["M_AddZeroDrop", "M_AddZeroKeep"] {
+        let add_dec = serde_json::json!({
+            "$type": "RPG.GameCore.SetModifierValue",
+            "ModifierName": { "Value": m },
+            "ModifyFunction": "Add"
+        });
+        world.execute_task(&add_dec, &mut ctx).unwrap();
+    }
+    assert!(
+        world
+            .modifier_engine
+            .get_owner_modifier_uids("Owner", Some("M_AddZeroDrop"))
+            .is_empty(),
+        "omitted ValueType (Count) Add(-1) reaching 0 should destroy modifier without RetainCountZero"
+    );
+    let keep_uids = world
+        .modifier_engine
+        .get_owner_modifier_uids("Owner", Some("M_AddZeroKeep"));
+    assert_eq!(keep_uids.len(), 1, "RetainCountZero should keep modifier alive at count=0");
+    assert_eq!(world.modifier_engine.get_modifier(keep_uids[0]).unwrap().count, 0);
+
+    // MDF_FastAction_Turns (-1040746489, ReadInfo=None) defaults to 1.0, so
+    // `MDF_FastAction_Turns - MDF_CurrentTurnsLeft` evaluates to 1 and keeps count=1 alive.
+    let fa_uid = world
+        .modifier_engine
+        .get_owner_modifier_uids("Owner", Some("M_FastActionTurns"))[0];
+    let mut fa_ctx = ExecutionContext::new("Owner", "Ab_OmittedValueType");
+    fa_ctx.modifier_owner_id = Some("Owner".to_string());
+    fa_ctx.modifier_uid = Some(fa_uid);
+    let fa_set = serde_json::json!({
+        "$type": "RPG.GameCore.SetModifierValue",
+        "ModifierName": { "Value": "M_FastActionTurns" },
+        "Value": {
+            "IsDynamic": true,
+            "PostfixExpr": {
+                "OpCodes": "AQABAQMR",
+                "FixedValues": [],
+                "DynamicHashes": [-1040746489, 959953854]
+            }
+        }
+    });
+    world.execute_task(&fa_set, &mut fa_ctx).unwrap();
+    let fa_uids = world
+        .modifier_engine
+        .get_owner_modifier_uids("Owner", Some("M_FastActionTurns"));
+    assert_eq!(fa_uids.len(), 1, "M_FastActionTurns should stay alive at count=1");
+    assert_eq!(world.modifier_engine.get_modifier(fa_uids[0]).unwrap().count, 1);
+}
+
+#[test]
+fn test_target_sort_monster_rank_clamps_max_rank_and_preserves_ties() {
+    use crate::vm::target_alias::resolve_target_type;
+
+    let mut world = BattleWorld::new();
+    let mut e_hi_hp = Entity::new(EntityId(1), "EliteA", 100.0, 4_400_000.0, true);
+    e_hi_hp.monster_rank = "Elite".to_string();
+    let mut e_lo_hp = Entity::new(EntityId(2), "EliteB", 100.0, 3_700_000.0, true);
+    e_lo_hp.monster_rank = "Elite".to_string();
+    let mut minion = Entity::new(EntityId(3), "Minion", 100.0, 1_000_000.0, true);
+    minion.monster_rank = "Minion".to_string();
+    let mut boss = Entity::new(EntityId(4), "Boss", 100.0, 10_000_000.0, true);
+    boss.monster_rank = "BigBoss".to_string();
+    boss.is_boss = true;
+
+    // Insert in deliberate non-HP order: Minion, EliteB (lower HP), EliteA (higher HP), Boss
+    world.add_entity(minion);
+    world.add_entity(e_lo_hp);
+    world.add_entity(e_hi_hp);
+    world.add_entity(boss);
+
+    let seq = serde_json::json!({
+        "$type": "RPG.GameCore.TargetSequence",
+        "Sequence": [
+            { "$type": "RPG.GameCore.TargetAlias", "Alias": "AllDarkTeam" },
+            {
+                "$type": "RPG.GameCore.TargetSortMonsterRank",
+                "HighestFirst": true,
+                "MaxRank": "Elite"
+            }
+        ]
+    });
+    let ctx = ExecutionContext::new("Owner", "Ab_RankSort");
+    let got = resolve_target_type(&world, Some(&seq), &ctx);
+    assert_eq!(
+        got,
+        vec![
+            "EliteB".to_string(),
+            "EliteA".to_string(),
+            "Boss".to_string(),
+            "Minion".to_string(),
+        ],
+        "expected Elite/BigBoss clamped to Elite to preserve prior order and precede Minion"
+    );
+}
+
+#[test]
+fn test_target_shuffle_non_damage_retarget_uses_mod_add_oracle_via_template() {
+    let mut world = BattleWorld::new();
+    let hero = Entity::new(EntityId(1), "Hero", 120.0, 1000.0, false);
+    let mut e0 = Entity::new(EntityId(2), "MobA", 100.0, 4_400_000.0, true);
+    e0.monster_rank = "Elite".to_string();
+    let mut e1 = Entity::new(EntityId(3), "MobB", 100.0, 3_700_000.0, true);
+    e1.monster_rank = "Elite".to_string();
+    world.add_entity(hero);
+    world.add_entity(e0);
+    world.add_entity(e1);
+
+    let ability = serde_json::json!({
+        "Name": "Ab_ModOracle",
+        "Modifiers": {
+            "M_TestMark": { "Stacking": "ReplaceByCaster" }
+        },
+        "TaskListTemplate": [
+            {
+                "Name": "Tpl_AddMark",
+                "TaskList": [
+                    {
+                        "$type": "RPG.GameCore.AddModifier",
+                        "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "ParamEntity" },
+                        "ModifierName": { "Value": "M_TestMark" },
+                        "Count": { "IsDynamic": false, "FixedValue": { "Value": 1 } }
+                    }
+                ]
+            }
+        ],
+        "OnStart": [
+            {
+                "$type": "RPG.GameCore.Retarget",
+                "TargetType": {
+                    "$type": "RPG.GameCore.TargetSequence",
+                    "Sequence": [
+                        { "$type": "RPG.GameCore.TargetAlias", "Alias": "AllDarkTeam" },
+                        { "$type": "RPG.GameCore.TargetShuffle" },
+                        {
+                            "$type": "RPG.GameCore.TargetSortMonsterRank",
+                            "HighestFirst": true,
+                            "MaxRank": "Elite"
+                        },
+                        {
+                            "$type": "RPG.GameCore.TargetTake",
+                            "Count": { "IsDynamic": false, "FixedValue": { "Value": 1 } }
+                        }
+                    ]
+                },
+                "ByRandom": true,
+                "MaxNumber": { "IsDynamic": false, "FixedValue": { "Value": 1 } },
+                "TaskList": [
+                    {
+                        "$type": "RPG.GameCore.IncludeTaskListTemplate",
+                        "Name": "Tpl_AddMark"
+                    }
+                ]
+            }
+        ]
+    });
+    world
+        .bundle_mut()
+        .load_ability_json("Ab_ModOracle", &ability.to_string())
+        .unwrap();
+
+    // Seed mod_add_retarget_oracle with MobB (lower HP) and enemy_retarget_oracle with MobA.
+    world.oracle.mod_add_retarget_oracle.borrow_mut().push((
+        0.0,
+        "Hero".to_string(),
+        "MobB".to_string(),
+        "M_TestMark".to_string(),
+        false,
+    ));
+    world.oracle.enemy_retarget_oracle.borrow_mut().push((
+        0.0,
+        "Hero".to_string(),
+        "MobA".to_string(),
+        false,
+        false,
+    ));
+
+    let ctx = ExecutionContext::new("Hero", "Ab_ModOracle");
+    world.execute_ability("Ab_ModOracle", ctx, "OnStart").unwrap();
+
+    assert!(
+        world.modifier_engine.has_modifier("MobB", "M_TestMark", None),
+        "expected non-damage TargetShuffle + template AddModifier to follow mod_add_retarget_oracle"
+    );
+    assert!(
+        !world.modifier_engine.has_modifier("MobA", "M_TestMark", None),
+        "MobA must not receive the mark when mod_add_retarget_oracle picks MobB"
+    );
+    assert!(
+        !world.oracle.enemy_retarget_oracle.borrow()[0].4,
+        "enemy_retarget_oracle must stay unused for non-damage modifier retarget"
+    );
+}
+
+#[test]
+fn test_negative_hp_delta_reduces_max_hp_flat_not_percent() {
+    let mut world = BattleWorld::new();
+    let mob = Entity::new(EntityId(1), "SummonMob", 100.0, 743_706.0, true);
+    world.add_entity(mob);
+
+    let ability = serde_json::json!({
+        "Name": "Ab_NegHpDelta",
+        "Modifiers": {
+            "M_ShadowHp": {
+                "_CallbackList": [
+                    {
+                        "Event": "OnStack",
+                        "CallbackConfig": [
+                            {
+                                "$type": "RPG.GameCore.StackProperty",
+                                "Property": "HPDelta",
+                                "PropertyValue": {
+                                    "IsDynamic": false,
+                                    "FixedValue": { "Value": -223_111.8 }
+                                },
+                                "TargetType": {
+                                    "$type": "RPG.GameCore.TargetAlias",
+                                    "Alias": "ModifierOwnerEntity"
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }
+        },
+        "OnStart": [
+            {
+                "$type": "RPG.GameCore.AddModifier",
+                "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "Caster" },
+                "ModifierName": { "Value": "M_ShadowHp" }
+            }
+        ]
+    });
+    world
+        .bundle_mut()
+        .load_ability_json("Ab_NegHpDelta", &ability.to_string())
+        .unwrap();
+
+    let ctx = ExecutionContext::new("SummonMob", "Ab_NegHpDelta");
+    world.execute_ability("Ab_NegHpDelta", ctx, "OnStart").unwrap();
+
+    let new_max = world.calculate_entity_stat("SummonMob", StatType::MaxHpPercent, false, None);
+    let cur_hp = world.get_entity("SummonMob").unwrap().current_hp;
+    assert!(
+        (new_max - 520_594.2).abs() < 1e-3,
+        "expected flat negative HPDelta to yield MaxHP=520594.2, got {new_max}"
+    );
+    assert!(
+        (cur_hp - 520_594.2).abs() < 1e-3,
+        "expected current_hp to scale proportionally to 520594.2 (not clamp to 1.0), got {cur_hp}"
+    );
+}
+
+#[test]
+fn test_danheng_il_exrank01_propagates_bp_exchange_max() {
+    let mut world = BattleWorld::new();
+    world.add_entity(Entity::new(EntityId(1), "DanHengIL", 102.0, 3000.0, false));
+    world.sync_views_fast();
+
+    // Base Skill03[3] = 3.0, initial derived BPExChangeMAX (1370255962) = 3.0,
+    // ExRank01[4] (-463558747) = 1.0.
+    world.entity_dynamics.insert_str("DanHengIL", -1299561882, 3.0);
+    world.entity_dynamics.insert_str("DanHengIL", 1370255962, 3.0);
+    world.entity_dynamics.insert_str("DanHengIL", -463558747, 1.0);
+    world.entity_dynamics.insert_str("DanHengIL", -15214227, 0.0);
+
+    let ab = serde_json::json!({
+        "Name": "Avatar_DanHengIL_00_ExRank01",
+        "OnStart": [
+            {
+                "$type": "RPG.GameCore.SetDynamicValue",
+                "DynamicKey": { "Value": "ExRank01_AddBPExChangeMAX" },
+                "Value": {
+                    "IsDynamic": true,
+                    "PostfixExpr": {
+                        "DynamicHashes": [-463558747],
+                        "FixedValues": [],
+                        "OpCodes": "AQAR"
+                    }
+                }
+            }
+        ]
+    });
+    world
+        .bundle_mut()
+        .load_ability_json("Avatar_DanHengIL_00_ExRank01", &ab.to_string())
+        .unwrap();
+
+    let ctx = ExecutionContext::new("DanHengIL", "Avatar_DanHengIL_00_ExRank01");
+    world
+        .execute_ability("Avatar_DanHengIL_00_ExRank01", ctx, "OnStart")
+        .unwrap();
+
+    assert_eq!(world.entity_dynamics.get_str("DanHengIL", -15214227), Some(1.0));
+    assert_eq!(world.entity_dynamics.get_str("DanHengIL", 1370255962), Some(4.0));
 }

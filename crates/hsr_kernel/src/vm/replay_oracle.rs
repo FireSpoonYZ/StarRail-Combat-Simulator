@@ -915,6 +915,78 @@ impl BattleWorld {
         }
     }
 
+    pub(crate) fn collect_task_modifier_names_with_templates(
+        &self,
+        node: &Value,
+        ctx: &ExecutionContext,
+        depth: usize,
+        out: &mut Vec<String>,
+    ) {
+        match node {
+            Value::Array(arr) => {
+                for item in arr {
+                    self.collect_task_modifier_names_with_templates(item, ctx, depth, out);
+                }
+            }
+            Value::Object(map) => {
+                match map.get("$type").and_then(Value::as_str) {
+                    Some("RPG.GameCore.AddModifier") => {
+                        let mname = map.get("ModifierName").and_then(|mv| {
+                            mv.as_str()
+                                .or_else(|| mv.get("Value").and_then(Value::as_str))
+                        });
+                        if let Some(mname) = mname {
+                            if !mname.is_empty() && !out.iter().any(|x| x == mname) {
+                                out.push(mname.to_string());
+                            }
+                        }
+                    }
+                    Some("RPG.GameCore.IncludeTaskListTemplate") if depth < 4 => {
+                        let tpl_name = map.get("Name").and_then(|nv| {
+                            nv.as_str()
+                                .or_else(|| nv.get("Value").and_then(Value::as_str))
+                        });
+                        if let Some(tpl_name) = tpl_name.filter(|s| !s.is_empty()) {
+                            let mod_name_opt = ctx
+                                .modifier_uid
+                                .and_then(|u| self.modifier_engine.get_modifier(u))
+                                .map(|m| m.name.as_str());
+                            if let Some((tasks, _)) = self.bundle.find_compiled_template(
+                                tpl_name,
+                                &ctx.ability_name,
+                                mod_name_opt,
+                            ) {
+                                for sub in tasks.iter() {
+                                    self.collect_task_modifier_names_with_templates(
+                                        sub,
+                                        ctx,
+                                        depth + 1,
+                                        out,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                for key in [
+                    "TaskList",
+                    "SuccessTaskList",
+                    "FailedTaskList",
+                    "OnHit",
+                    "OnProjectileHit",
+                    "ProjectileOnHitList",
+                    "CaseTaskList",
+                ] {
+                    if let Some(sub) = map.get(key) {
+                        self.collect_task_modifier_names_with_templates(sub, ctx, depth, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn task_has_modify_action_delay(node: &Value) -> bool {
         match node {
             Value::Array(arr) => arr.iter().any(Self::task_has_modify_action_delay),

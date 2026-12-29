@@ -2032,11 +2032,9 @@ impl TurnSimulator {
             .dispatch_event("OnListenBeforeTurnPhase1End", None, &mut te_ctx)?;
         self.world
             .dispatch_event("OnListenTurnEnd", None, &mut te_ctx)?;
-        self.world
-            .tick_life_step_with_lifecycle("TurnEnd", actor_name)?;
         self.world.in_turn_phase1_end = false;
         self.world
-            .dispatch_event("OnTurnEnd", Some(actor_name), &mut te_ctx)?;
+            .process_on_level_turn_end(actor_name, &mut te_ctx)?;
 
         let run_phase2 = self.world.get_entity(actor_name).is_some_and(|e| {
             (!e.is_countdown || e.is_battle_event) && (e.current_hp > 0.0 || e.is_infinite_hp)

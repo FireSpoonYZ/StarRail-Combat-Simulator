@@ -238,17 +238,6 @@ fn accumulate_stat_entry(
             }
             ModifierOp::Percent => entry.1 += mod_val,
         }
-    } else if bucket == StatType::MaxHpPercent {
-        match mod_op {
-            ModifierOp::Percent => entry.1 += mod_val,
-            ModifierOp::Add => {
-                if mod_val > 1.0 {
-                    entry.0 += mod_val;
-                } else {
-                    entry.1 += mod_val;
-                }
-            }
-        }
     } else {
         match mod_op {
             ModifierOp::Add => entry.0 += mod_val,
@@ -621,6 +610,23 @@ impl CasterSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModifierState {
+    Init = 0,
+    #[default]
+    Active = 1,
+    Destroyed = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModifierDeathSource {
+    #[default]
+    None = 0,
+    LifeStep = 2,
+    Remove = 5,
+    CountZero = 9,
+}
+
 #[derive(Debug, Clone)]
 pub struct VmModifierInstance {
     pub uid: u64,
@@ -632,6 +638,10 @@ pub struct VmModifierInstance {
     pub owner_id: String,
     pub ability_name: String,
     pub reference_mod_name: String,
+    /// `BaseModifierInstance._Count` (+0x80). `-1` sentinel when unused; only `Count <= 0`
+    /// (without `RetainCountZero`) triggers `Destroy(CountZero = 9)`.
+    pub count: i32,
+    /// `TurnBasedModifierInstance._Layer` (+0x250).
     pub layer: i32,
     pub max_layer: i32,
     pub life_time: Option<f64>,
@@ -677,6 +687,12 @@ pub struct VmModifierInstance {
     pub stacked_red_stance: (f64, i32),
     pub destroyed: bool,
     pub stats_detached: bool,
+    pub state: ModifierState,
+    pub death_source: ModifierDeathSource,
+    pub destroy_reentry_depth: u32,
+    pub keep_active_when_unstage: bool,
+    pub on_stack_version_cur: u32,
+    pub on_stack_version_max: u32,
     pub caster_snapshot: Option<CasterSnapshot>,
 }
 
@@ -981,6 +997,10 @@ pub struct ModifierEngine {
     pub boost_point_dirty_uids: Vec<u64>,
     owner_prop_uids: Vec<Vec<u64>>,
     bind_value_deltas: Vec<ModifierBindValueDelta>,
+    /// Managed-reference cache preserving `(caster_id, ability_name, dynamic_values)`
+    /// for modifiers destroyed mid-callback so subsequent tasks in the same callback
+    /// can still read their own `dynamic_values` (matching C# GC semantics).
+    pub destroyed_dyn_cache: FxHashMap<u64, (String, String, FxHashMap<i32, f64>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -2038,6 +2058,9 @@ impl ModifierEngine {
                 mod_inst.layer = eff_count.max(1);
             }
             mod_inst.max_layer = eff_max_layer;
+            if init_count_val.is_some() || mod_inst.count >= 0 {
+                mod_inst.count = mod_inst.layer;
+            }
 
             match stacking {
                 StackingType::ReplaceButKeepLifeTime => {}
@@ -2146,6 +2169,7 @@ impl ModifierEngine {
                 owner_id: params.owner_id.to_string(),
                 ability_name: params.ability_name.to_string(),
                 reference_mod_name: params.reference_mod_name.to_string(),
+                count: init_count_val.unwrap_or(-1),
                 layer: init_layer,
                 max_layer: eff_max_layer,
                 life_time: eff_life,
@@ -2195,6 +2219,12 @@ impl ModifierEngine {
                 stacked_red_stance: (0.0, 0),
                 destroyed: false,
                 stats_detached: false,
+                state: ModifierState::Active,
+                death_source: ModifierDeathSource::None,
+                destroy_reentry_depth: 0,
+                keep_active_when_unstage: false,
+                on_stack_version_cur: 0,
+                on_stack_version_max: 0,
                 caster_snapshot: None,
             };
 
@@ -2814,13 +2844,29 @@ impl ModifierEngine {
         destroyed_uids
     }
 
-    fn destroy_modifier_inner(
+    pub fn mark_turn_end_ticked(&mut self, actor_id: &str, current_turn_id: i64) {
+        if let Some((ref mut ent, ref mut tid)) = self.turn_end_ticked_turn_key {
+            if ent.as_str() != actor_id {
+                ent.clear();
+                ent.push_str(actor_id);
+            }
+            *tid = current_turn_id;
+        } else {
+            self.turn_end_ticked_turn_key = Some((actor_id.to_string(), current_turn_id));
+        }
+    }
+
+    pub fn consume_skip_turn_end(&mut self, uid: u64) -> bool {
+        self.skip_turn_end_uids.remove(&uid)
+    }
+
+    pub fn destroy_modifier_inner(
         &mut self,
         bundle: &CompiledAbilityBundle,
         uid: u64,
         destroyed_uids: &mut Vec<u64>,
     ) {
-        let (def_id, owner_slot, owner_id, mod_name, ref_name, ability_name, sub_links, had_props, had_stat_props, had_view_props, removed_flags) = {
+        let (def_id, owner_slot, owner_id, mod_name, ref_name, ability_name, sub_links, had_props, had_stat_props, had_view_props, removed_flags, saved_dyn) = {
             let Some(m) = self.by_uid.get_mut(&uid) else {
                 return;
             };
@@ -2829,6 +2875,7 @@ impl ModifierEngine {
             }
             m.destroyed = true;
             m.stats_detached = true;
+            m.state = ModifierState::Destroyed;
             let flags = if m.behavior_flags.is_empty() {
                 None
             } else {
@@ -2837,6 +2884,12 @@ impl ModifierEngine {
             let hp = !m.properties.is_empty();
             let hsp = hp && m.properties.keys().any(|k| is_stat_affecting_prop(k));
             let hvp = hsp && m.properties.keys().any(|k| is_view_stat_prop(k));
+            let ab_saved = m.ability_name.clone();
+            let saved_dyn = if !m.dynamic_values.is_empty() {
+                Some((m.caster_id.clone(), ab_saved, std::mem::take(&mut m.dynamic_values)))
+            } else {
+                None
+            };
             (
                 m.def_id,
                 m.owner_slot,
@@ -2849,8 +2902,12 @@ impl ModifierEngine {
                 hsp,
                 hvp,
                 flags,
+                saved_dyn,
             )
         };
+        if let Some(entry) = saved_dyn {
+            self.destroyed_dyn_cache.insert(uid, entry);
+        }
         destroyed_uids.push(uid);
         if !self.owner_flags_dirty.is_empty() && self.owner_flags_dirty.remove(&owner_id) {
             self.rebuild_owner_flag_counts(&owner_id);
@@ -4340,6 +4397,7 @@ mod tests {
             owner_id: "E1".to_string(),
             ability_name: "Ab_TB".to_string(),
             reference_mod_name: String::new(),
+            count: -1,
             layer: 1,
             max_layer: 1,
             life_time: None,
@@ -4385,6 +4443,12 @@ mod tests {
             stacked_red_stance: (0.0, 0),
             destroyed: false,
             stats_detached: false,
+            state: ModifierState::Active,
+            death_source: ModifierDeathSource::None,
+            destroy_reentry_depth: 0,
+            keep_active_when_unstage: false,
+            on_stack_version_cur: 0,
+            on_stack_version_max: 0,
             caster_snapshot: None,
         };
         let ruid = eng.restore_modifier_instance(&bundle, snap.clone());
@@ -4596,6 +4660,7 @@ mod tests {
             owner_id: "E1".to_string(),
             ability_name: "Ab_Watch".to_string(),
             reference_mod_name: String::new(),
+            count: -1,
             layer: 1,
             max_layer: 1,
             life_time: None,
@@ -4641,6 +4706,12 @@ mod tests {
             stacked_red_stance: (0.0, 0),
             destroyed: false,
             stats_detached: false,
+            state: ModifierState::Active,
+            death_source: ModifierDeathSource::None,
+            destroy_reentry_depth: 0,
+            keep_active_when_unstage: false,
+            on_stack_version_cur: 0,
+            on_stack_version_max: 0,
             caster_snapshot: None,
         };
         let late_uid = eng.restore_modifier_instance(&bundle, make_inst(501, 100));
@@ -5025,8 +5096,9 @@ mod tests {
 
     #[test]
     fn adsorbed_family_matches_official_probe_base_only_samples() {
-        // Runtime base-only property samples show plain == Base at 4-decimal
-        // display precision and no non-zero Convert entry. `plain = adsorp(Base + Convert)` with missing Convert
+        // Verified 4.8.0 GetProperty runtime metadata sample lines 836..857
+        // show plain == Base at 4-decimal display precision and no non-zero
+        // Convert entry. `plain = adsorp(Base + Convert)` with missing Convert
         // treated as zero must preserve those samples.
         let samples = [0.2, 0.3685, 0.1685, 0.3102, 0.1102, 1.1348, 0.9348];
         let mut props = FxHashMap::default();

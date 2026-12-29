@@ -410,6 +410,34 @@ impl BattleWorld {
         Ok(())
     }
 
+    /// Official `_MakeLimboEntitiesDie` (RVA 0xFCC2F10) re-entrancy wrapper:
+    /// guards with `in_make_limbo_die` (+0x38E) and loops while
+    /// `limbo_die_rerun_requested` (+0x2A8) is set.
+    pub(crate) fn make_limbo_entities_die(&mut self) -> Result<(), String> {
+        if self.in_make_limbo_die {
+            self.limbo_die_rerun_requested = true;
+            return Ok(());
+        }
+        loop {
+            self.in_make_limbo_die = true;
+            self.limbo_die_rerun_requested = false;
+            let res = (|| -> Result<(), String> {
+                self.flush_pending_limbo()?;
+                if !self.pending_dying_entities.is_empty() {
+                    let mut finalized = Vec::new();
+                    self.drain_dying_entities(&mut finalized)?;
+                }
+                Ok(())
+            })();
+            self.in_make_limbo_die = false;
+            res?;
+            if !self.limbo_die_rerun_requested {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub fn finalize_limbo_entity(&mut self, tid: &str) -> Result<(), String> {
         let (was_deferred_die, killer_id, is_memosprite) = if let Some(e) = self.get_entity_mut(tid) {
             let wd = e.deferred_listen_die;

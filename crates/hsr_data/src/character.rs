@@ -72,8 +72,6 @@ pub fn avatar_none_default(hash: i32) -> Option<f64> {
         1179583071 => Some(100.0), // Mydeimos Vendetta Charge threshold (ReadInfo: None, never written)
         -1111177341 => Some(100.0), // Mydeimos Trace 3 per-100-HP step divisor (ReadInfo: None, never written)
         33837155 => Some(20.0), // DV_PursuedDamage_LimitCount initial count (TurnBasedGameData omits non-zero ReadInfo=None defaults; matches SkillP01 ParamList[3]=20)
-        -2132577860 => Some(2.0), // Skill02_AddATKCount: skill adds two Lightning Lord hits; ReadInfo=None omits the nonzero default
-        -1284454026 => Some(10.0), // Lightning Lord maximum hit count; ReadInfo=None omits the nonzero default
         _ => None,
     }
 }
@@ -382,6 +380,57 @@ fn get_avatar_tree_map(
     base
 }
 
+/// Declarative additive derivation rule for `ReadInfo=None` dynamic float hashes
+/// whose official runtime value is `base_hash + bonus_hash`.
+///
+/// Shared as a single source of truth between static character assembly
+/// (`hsr_data::character::resolve_avatar_dynamic_floats_with_ex_ranks`) and
+/// runtime VM propagation (`hsr_kernel::vm::ops::dynamic::set_entity_dynamic_and_notify`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DerivedAdditiveDynamicRule {
+    /// Target `ReadInfo=None` dynamic float hash written on the entity.
+    pub derived_hash: i32,
+    /// Base `SkillParam` hash that must exist on the entity for this rule to apply.
+    pub base_hash: i32,
+    /// Bonus hash (`ExRank` `SkillRank` param or runtime `SetDynamicValue` key).
+    pub bonus_hash: i32,
+    /// Whether runtime writes to `bonus_hash` (or `base_hash`) propagate to `derived_hash`.
+    pub propagate_at_runtime: bool,
+    /// Human-readable provenance note for auditability.
+    pub note: &'static str,
+}
+
+pub const DERIVED_ADDITIVE_DYNAMIC_RULES: &[DerivedAdditiveDynamicRule] = &[
+    DerivedAdditiveDynamicRule {
+        derived_hash: -1284454026,
+        base_hash: 895186162,   // JingYuan SkillP01[5] (base ShenJun max stacks = 10)
+        bonus_hash: -288240717, // JingYuan ExRank01[5] (+20 max stacks when ExRank01 active)
+        propagate_at_runtime: false,
+        note: "JingYuan ShenJun max stack limit (SkillP01[5] + ExRank01[5])",
+    },
+    DerivedAdditiveDynamicRule {
+        derived_hash: -2132577860,
+        base_hash: 919869332,  // JingYuan Skill02[1] (base Skill insert count = 2)
+        bonus_hash: 1373901656, // SkillP02_SkillAddInsertCount (written by EnhancePassive_Buff)
+        propagate_at_runtime: true,
+        note: "JingYuan Skill insert count (Skill02[1] + SkillP02_SkillAddInsertCount)",
+    },
+    DerivedAdditiveDynamicRule {
+        derived_hash: 949335869,
+        base_hash: -801861873, // JingYuan Skill03[1] (base Ult insert count = 3)
+        bonus_hash: 1976184479, // SkillP02_UltraAddInsertCount (written by EnhancePassive_Buff)
+        propagate_at_runtime: true,
+        note: "JingYuan Ultra insert count (Skill03[1] + SkillP02_UltraAddInsertCount)",
+    },
+    DerivedAdditiveDynamicRule {
+        derived_hash: 1370255962,
+        base_hash: -1299561882, // DanHengIL Skill03[3] (base BPExChangeMAX = 3)
+        bonus_hash: -15214227,  // ExRank01_AddBPExChangeMAX (written by Avatar_DanHengIL_00_ExRank01)
+        propagate_at_runtime: true,
+        note: "DanHengIL BPExChangeMAX (Skill03[3] + ExRank01_AddBPExChangeMAX)",
+    },
+];
+
 pub fn resolve_avatar_dynamic_floats(
     tables: &mut ExcelTables,
     avatar_id: i64,
@@ -425,24 +474,11 @@ pub fn resolve_avatar_dynamic_floats_with_ex_ranks(
         .unwrap_or(Value::Null);
     let av_skills = tables.avatar_skills.as_ref().unwrap();
     let ranks = tables.ranks.as_ref().unwrap();
-    let ex_rank_rows = tables.ex_ranks.as_ref().unwrap();
+    let active_ex_ranks = tables.resolve_ex_rank_entries(avatar_id, ex_ranks);
 
     let mut ex_rank_params: FxHashMap<String, Vec<f64>> = FxHashMap::default();
-    if !ex_ranks.is_empty() {
-        if let Some(rows) = ex_rank_rows.get(&avatar_id) {
-            for r in rows {
-                let ex_id = unwrap_excel_i64(r.get("PHFMCACHFIJ"), 0);
-                if ex_ranks.contains(&ex_id) {
-                    let ex_num = ex_id % 100;
-                    let params = r
-                        .get("NNACKOBKFGE")
-                        .and_then(Value::as_array)
-                        .map(|arr| arr.iter().map(|v| unwrap_excel_f64(Some(v), 0.0)).collect())
-                        .unwrap_or_default();
-                    ex_rank_params.insert(format!("ExRank{ex_num:02}"), params);
-                }
-            }
-        }
+    for entry in &active_ex_ranks {
+        ex_rank_params.insert(entry.trigger_key.clone(), entry.params.clone());
     }
 
     let mut trigger_to_skill: FxHashMap<String, &Value> = FxHashMap::default();
@@ -540,6 +576,18 @@ pub fn resolve_avatar_dynamic_floats_with_ex_ranks(
             _ => 0.0,
         };
         out.insert(h, val);
+    }
+
+    // Derived ReadInfo=None dynamic values omitted by TurnBasedGameData:
+    // apply centralized additive rules (`base_hash + bonus_hash`) only when both
+    // `derived_hash` and `base_hash` exist on this character's DynamicValues.
+    for rule in DERIVED_ADDITIVE_DYNAMIC_RULES {
+        if out.contains_key(&rule.derived_hash) {
+            if let Some(&base) = out.get(&rule.base_hash) {
+                let bonus = out.get(&rule.bonus_hash).copied().unwrap_or(0.0);
+                out.insert(rule.derived_hash, base + bonus);
+            }
+        }
     }
 
     Ok(out)
@@ -1064,27 +1112,15 @@ pub fn load_character_with_ex_ranks(
         }
     }
 
-    if !ex_ranks.is_empty() {
-        let ex_rank_rows = tables.ex_ranks.as_ref().unwrap();
-        if let Some(rows) = ex_rank_rows.get(&avatar_id) {
-            for r in rows {
-                let ex_id = unwrap_excel_i64(r.get("PHFMCACHFIJ"), 0);
-                if !ex_ranks.contains(&ex_id) {
-                    continue;
-                }
-                if let Some(Value::Array(arr)) = r.get("NNFEGHLLEPH") {
-                    for ab_v in arr {
-                        let ab_s = ab_v.as_str().unwrap_or("").trim();
-                        if !ab_s.is_empty()
-                            && !base_ability_set.contains(ab_s)
-                            && extra_seen.insert(ab_s.to_string())
-                        {
-                            extra_passives.push(ab_s.to_string());
-                            if !ability_names.contains(&ab_s.to_string()) {
-                                ability_names.push(ab_s.to_string());
-                            }
-                        }
-                    }
+    for entry in tables.resolve_ex_rank_entries(avatar_id, ex_ranks) {
+        for ab_s in &entry.abilities {
+            if !ab_s.is_empty()
+                && !base_ability_set.contains(ab_s.as_str())
+                && extra_seen.insert(ab_s.clone())
+            {
+                extra_passives.push(ab_s.clone());
+                if !ability_names.contains(ab_s) {
+                    ability_names.push(ab_s.clone());
                 }
             }
         }
@@ -1405,5 +1441,88 @@ mod tests {
     fn test_avatar_none_default_pursued_damage_limit_count() {
         assert_eq!(dotnet_hash("DV_PursuedDamage_LimitCount"), 33837155);
         assert_eq!(avatar_none_default(33837155), Some(20.0));
+    }
+
+    #[test]
+    fn test_ex_rank_derived_dynamic_values() {
+        use std::path::PathBuf;
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("data")
+            .join("TurnBasedGameData");
+        if !root.join("ExcelOutput").is_dir() {
+            return;
+        }
+        let mut tables = ExcelTables::new(&root);
+        tables.ensure_avatars().unwrap();
+        let av = tables.get_avatar_config(1204, false).unwrap().unwrap();
+        let jp = av.get("JsonPath").and_then(Value::as_str).unwrap().to_string();
+        let cfg = tables.read_rel_json(&jp).unwrap().clone();
+        let mut skill_levels = FxHashMap::default();
+        skill_levels.insert(120401, 4);
+        skill_levels.insert(120402, 10);
+        skill_levels.insert(120403, 10);
+        skill_levels.insert(120404, 10);
+        let disabled = FxHashSet::default();
+
+        let without = resolve_avatar_dynamic_floats_with_ex_ranks(
+            &mut tables,
+            1204,
+            &cfg,
+            0,
+            &skill_levels,
+            false,
+            &disabled,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(without.get(&-1284454026).copied(), Some(10.0));
+        assert_eq!(without.get(&-2132577860).copied(), Some(2.0));
+        assert_eq!(without.get(&949335869).copied(), Some(3.0));
+
+        let with_ex = resolve_avatar_dynamic_floats_with_ex_ranks(
+            &mut tables,
+            1204,
+            &cfg,
+            0,
+            &skill_levels,
+            false,
+            &disabled,
+            &[120401],
+        )
+        .unwrap();
+        assert_eq!(with_ex.get(&-1284454026).copied(), Some(30.0));
+        assert_eq!(with_ex.get(&-2132577860).copied(), Some(2.0));
+        assert_eq!(with_ex.get(&949335869).copied(), Some(3.0));
+
+        // DanHengIL (1213): derived BPExChangeMAX (1370255962) = Skill03[3] (-1299561882 = 3.0)
+        // + ExRank01_AddBPExChangeMAX (-15214227, initially 0.0 until Avatar_DanHengIL_00_ExRank01 runs).
+        let dhil = tables.get_avatar_config(1213, false).unwrap().unwrap();
+        let dhil_jp = dhil
+            .get("JsonPath")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string();
+        let dhil_cfg = tables.read_rel_json(&dhil_jp).unwrap().clone();
+        let mut dhil_skills = FxHashMap::default();
+        dhil_skills.insert(121301, 6);
+        dhil_skills.insert(121302, 10);
+        dhil_skills.insert(121303, 10);
+        dhil_skills.insert(121304, 10);
+        let dhil_dyn = resolve_avatar_dynamic_floats_with_ex_ranks(
+            &mut tables,
+            1213,
+            &dhil_cfg,
+            0,
+            &dhil_skills,
+            false,
+            &disabled,
+            &[121301],
+        )
+        .unwrap();
+        assert_eq!(dhil_dyn.get(&-1299561882).copied(), Some(3.0));
+        assert_eq!(dhil_dyn.get(&-463558747).copied(), Some(1.0));
+        assert_eq!(dhil_dyn.get(&1370255962).copied(), Some(3.0));
     }
 }

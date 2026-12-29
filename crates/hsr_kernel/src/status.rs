@@ -570,7 +570,7 @@ impl StatusManager {
                         match m.op {
                             ModifierOp::Percent => pct_sum += total,
                             ModifierOp::Add => {
-                                if total > 1.0 {
+                                if total.abs() > 1.0 {
                                     flat_sum += total;
                                 } else {
                                     pct_sum += total;
