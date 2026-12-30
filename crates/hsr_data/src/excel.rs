@@ -30,6 +30,75 @@ fn excel_cache() -> &'static RwLock<FxHashMap<PathBuf, CachedExcel>> {
     CACHE.get_or_init(|| RwLock::new(FxHashMap::default()))
 }
 
+/// Parsed entry from `AvatarExRankConfig.json`.
+///
+/// Mirrors official runtime config lookup `0x1F277660(exRankId, key2)` assembled into
+/// `[this+0x20]` by `0xFA39790` from `AbilityStatic::GetExRankIDList`.
+/// Note: the second runtime key `key2` (`[[entity+0x50]+0x54]`) semantics remain `[未知]`
+/// in current dumps; the simulator indexes entries by `(avatar_id, ex_rank_id)` and `ex_rank_id`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExRankConfigEntry {
+    pub ex_rank_id: i64,
+    pub avatar_id: i64,
+    pub trigger_key: String,
+    pub abilities: Vec<String>,
+    pub params: Vec<f64>,
+    pub param_list_2: Vec<i64>,
+    pub unlock_item_id: Option<i64>,
+    pub unlock_item_num: Option<i64>,
+}
+
+impl ExRankConfigEntry {
+    pub fn from_excel_row(row: &Value) -> Option<Self> {
+        let ex_rank_id = unwrap_excel_i64(row.get("PHFMCACHFIJ"), 0);
+        let avatar_id = unwrap_excel_i64(row.get("ACCJKGEKHKP"), 0);
+        if ex_rank_id <= 0 || avatar_id <= 0 {
+            return None;
+        }
+        let ex_num = ex_rank_id % 100;
+        let abilities = row
+            .get("NNFEGHLLEPH")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let params = unwrap_param_list(row.get("NNACKOBKFGE"));
+        let param_list_2 = row
+            .get("BDECHFIJBFA")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().map(|v| unwrap_excel_i64(Some(v), 0)).collect())
+            .unwrap_or_default();
+        let (unlock_item_id, unlock_item_num) = row
+            .get("PKBNJLOLPBM")
+            .and_then(Value::as_object)
+            .map(|obj| {
+                let id = unwrap_excel_i64(obj.get("ItemID"), 0);
+                let num = unwrap_excel_i64(obj.get("ItemNum"), 0);
+                (
+                    (id > 0).then_some(id),
+                    (num > 0).then_some(num),
+                )
+            })
+            .unwrap_or((None, None));
+        Some(Self {
+            ex_rank_id,
+            avatar_id,
+            trigger_key: format!("ExRank{ex_num:02}"),
+            abilities,
+            params,
+            param_list_2,
+            unlock_item_id,
+            unlock_item_num,
+        })
+    }
+}
+
 static GLOBAL_REL_JSON: OnceLock<RwLock<FxHashMap<PathBuf, Arc<Value>>>> = OnceLock::new();
 
 fn parse_excel_json(text: &str) -> serde_json::Result<Value> {
@@ -316,6 +385,7 @@ pub struct CommonSkillDef {
     pub ability_list: Vec<String>,
     pub target_type: String,
     pub usable_conditions: Vec<Value>,
+    pub is_silence: bool,
 }
 
 fn skill_key(row: &Value) -> (i64, i64, i64) {
@@ -801,6 +871,59 @@ impl ExcelTables {
         Ok(())
     }
 
+    /// Return all `AvatarExRankConfig.json` entries for `avatar_id` (sorted by `ex_rank_id`).
+    pub fn ex_rank_entries_for_avatar(&self, avatar_id: i64) -> Vec<ExRankConfigEntry> {
+        let Some(ex_map) = &self.ex_ranks else {
+            return Vec::new();
+        };
+        let Some(rows) = ex_map.get(&avatar_id) else {
+            return Vec::new();
+        };
+        rows.iter()
+            .filter_map(ExRankConfigEntry::from_excel_row)
+            .collect()
+    }
+
+    /// Resolve active `ExRankConfigEntry` list for `(avatar_id, ex_rank_ids)`, preserving
+    /// input order and deduplicating IDs (mirrors `0xFA39790` + `0x1F277660` -> `[this+0x20]`).
+    pub fn resolve_ex_rank_entries(
+        &self,
+        avatar_id: i64,
+        ex_rank_ids: &[i64],
+    ) -> Vec<ExRankConfigEntry> {
+        if ex_rank_ids.is_empty() {
+            return Vec::new();
+        }
+        let available = self.ex_rank_entries_for_avatar(avatar_id);
+        if available.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut seen = FxHashSet::default();
+        for &ex_id in ex_rank_ids {
+            if !seen.insert(ex_id) {
+                continue;
+            }
+            if let Some(entry) = available.iter().find(|e| e.ex_rank_id == ex_id) {
+                out.push(entry.clone());
+            }
+        }
+        out
+    }
+
+    /// Direct lookup by `ex_rank_id` across all avatars (mirrors `0x1F277660(exRankId, ...)`).
+    pub fn find_ex_rank_by_id(&self, ex_rank_id: i64) -> Option<ExRankConfigEntry> {
+        let ex_map = self.ex_ranks.as_ref()?;
+        for rows in ex_map.values() {
+            for row in rows {
+                if unwrap_excel_i64(row.get("PHFMCACHFIJ"), 0) == ex_rank_id {
+                    return ExRankConfigEntry::from_excel_row(row);
+                }
+            }
+        }
+        None
+    }
+
     pub fn ensure_servants(&mut self) -> io::Result<()> {
         if self.servants.is_some() {
             return Ok(());
@@ -1118,6 +1241,15 @@ impl ExcelTables {
                                 .or_else(|| sk.get("UsableConditions").and_then(Value::as_array))
                                 .cloned()
                                 .unwrap_or_default();
+                            let is_silence = cfg
+                                .and_then(|c| c.get("IsSilence"))
+                                .or_else(|| sk.get("IsSilence"))
+                                .and_then(|v| {
+                                    v.as_bool().or_else(|| {
+                                        v.as_str().map(|s| s.eq_ignore_ascii_case("true"))
+                                    })
+                                })
+                                .unwrap_or(false);
                             defs.push(CommonSkillDef {
                                 skill_id: unwrap_excel_i64(sk.get("SkillID"), 0),
                                 skill_name: sk_name.to_string(),
@@ -1126,6 +1258,7 @@ impl ExcelTables {
                                 ability_list: ab_list,
                                 target_type,
                                 usable_conditions: usable,
+                                is_silence,
                             });
                         }
                     }

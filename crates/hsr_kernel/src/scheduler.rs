@@ -190,6 +190,14 @@ impl ActionScheduler {
         self.resort_immediate_queue();
     }
 
+    /// Re-sorts pending immediate intents after priority overrides change.
+    ///
+    /// Matches official `TurnBasedGameMode::_SortTurnInsertAbility` (`0xFCBE1B0`,
+    /// logic-turn mask `0x3082042`): Unity keeps the currently executing insert
+    /// ability at index 0 of `[gm + 0x50]` and therefore sorts from `startIndex >= 1`;
+    /// `ActionScheduler` pops the active intent out of `immediate_queue` before
+    /// execution, so re-sorting `immediate_queue` structurally protects the active
+    /// insert ability and only reorders pending queued intents.
     fn resort_immediate_queue(&mut self) {
         if self.immediate_queue.is_empty() {
             return;
@@ -1081,5 +1089,74 @@ mod tests {
             other => panic!("expected ActorC ReservedExtraTurn second, got {other:?}"),
         };
         assert_eq!((first, second), (50, 51));
+    }
+
+    #[test]
+    fn test_resort_immediate_queue_protects_active_popped_intent_and_reorders_pending() {
+        let world = MockWorld {
+            entities: vec![ally("Hero", None), enemy("Mob", true, false)],
+            wave_ready: false,
+        };
+        let mut sched = ActionScheduler::new();
+        sched.enqueue(
+            &world,
+            mk_intent(
+                60,
+                "Hero",
+                ActionScheduleCategory::ImmediateExtraTurn,
+                FollowUpPhase::Normal,
+                Some("AvatarBuffSelf"),
+            ),
+        );
+        sched.enqueue(
+            &world,
+            mk_intent(
+                61,
+                "Mob",
+                ActionScheduleCategory::ImmediateExtraTurn,
+                FollowUpPhase::Normal,
+                Some("MonsterInsertAbility"),
+            ),
+        );
+        sched.enqueue(
+            &world,
+            mk_intent(
+                62,
+                "Hero",
+                ActionScheduleCategory::ImmediateExtraTurn,
+                FollowUpPhase::Normal,
+                Some("Character_ChainSkill"),
+            ),
+        );
+        sched.commit_staging_wave(&world);
+
+        // Pop the active insert ability first (mirroring Unity's active slot protection under 0x3082042).
+        let active = match sched.pop_next_intent(&world) {
+            PopResult::Intent(it) => it.payload_id,
+            other => panic!("expected active intent 60, got {other:?}"),
+        };
+        assert_eq!(active, 60);
+
+        // Mid-execution priority override + new staging commit re-sorts only pending queued intents.
+        let mut overrides = HashMap::new();
+        overrides.insert("MonsterInsertAbility".to_string(), "AvatarBuffSelf".to_string());
+        sched.set_priority_overrides(overrides);
+        sched.enqueue(
+            &world,
+            mk_intent(
+                63,
+                "Hero",
+                ActionScheduleCategory::ImmediateExtraTurn,
+                FollowUpPhase::Normal,
+                Some("Character_ChainSkill"),
+            ),
+        );
+        sched.commit_reserved_wave(&world);
+
+        let next = match sched.pop_next_intent(&world) {
+            PopResult::Intent(it) => it.payload_id,
+            other => panic!("expected promoted intent 61 next, got {other:?}"),
+        };
+        assert_eq!(next, 61);
     }
 }

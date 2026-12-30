@@ -465,7 +465,33 @@ fn build_skill_set_and_props(
             }
         }
         if let Some(ti) = sk_cfg.get("TargetInfo").filter(|v| v.is_object()) {
+            let is_dyn_target = ti
+                .get("IsDynamicTarget")
+                .and_then(|v| {
+                    v.as_bool()
+                        .or_else(|| v.as_str().map(|s| s.eq_ignore_ascii_case("true")))
+                })
+                .unwrap_or(false);
+            if is_dyn_target {
+                ss.dynamic_target_skill_keys.insert(sk_name.to_string());
+                if !entry_ab.is_empty() {
+                    ss.dynamic_target_skill_keys.insert(entry_ab.clone());
+                }
+            }
             ss.skill_target_infos.insert(sk_name.to_string(), ti.clone());
+        }
+        let is_silence = sk_cfg
+            .get("IsSilence")
+            .and_then(|v| {
+                v.as_bool()
+                    .or_else(|| v.as_str().map(|s| s.eq_ignore_ascii_case("true")))
+            })
+            .unwrap_or(false);
+        if is_silence {
+            ss.silent_skill_keys.insert(sk_name.to_string());
+            if !entry_ab.is_empty() {
+                ss.silent_skill_keys.insert(entry_ab.clone());
+            }
         }
         let mut conds: Vec<Value> = Vec::new();
         if let Some(arr) = sk_cfg.get("UsableConditions").and_then(Value::as_array) {
@@ -915,7 +941,7 @@ fn compile_battle_event_blueprint(
 
     // Load BattleEventSkillConfig.json (matching rust_bridge.py L1514-1533)
     let mut be_skill_params: FxHashMap<String, Vec<f64>> = FxHashMap::default();
-    let mut be_skill_meta_by_key: FxHashMap<String, (i64, String, f64)> = FxHashMap::default();
+    let mut be_skill_meta_by_key: FxHashMap<String, (i64, String, f64, f64)> = FxHashMap::default();
     for row in tables.try_read_excel_rows("BattleEventSkillConfig.json") {
         let sid = unwrap_excel_i64(row.get("SkillID"), 0);
         if sid <= 0 {
@@ -950,7 +976,8 @@ fn compile_battle_event_blueprint(
                 .unwrap_or("Normal")
                 .to_string();
             let sp_b = unwrap_excel_f64(row.get("SPBase"), 0.0);
-            (sid, atk_t, sp_b)
+            let sp_n = unwrap_excel_f64(row.get("SPNeed"), 0.0);
+            (sid, atk_t, sp_b, sp_n)
         });
     }
 
@@ -987,10 +1014,10 @@ fn compile_battle_event_blueprint(
                 passive_start_abilities.push(entry_ab.clone());
             }
         }
-        let (sid, atk_type, sp_base) = be_skill_meta_by_key
+        let (sid, atk_type, sp_base, sp_need) = be_skill_meta_by_key
             .get(sk_name)
             .cloned()
-            .unwrap_or_else(|| (bed_sids.get(idx).copied().unwrap_or(0), "Normal".to_string(), 0.0));
+            .unwrap_or_else(|| (bed_sids.get(idx).copied().unwrap_or(0), "Normal".to_string(), 0.0, 0.0));
         let always_auto_lock = sk_cfg
             .get("AlwaysAutoLock")
             .and_then(Value::as_bool)
@@ -1009,6 +1036,7 @@ fn compile_battle_event_blueprint(
                 use_type: sk_cfg.get("UseType").and_then(Value::as_str).unwrap_or_default().into(),
                 target_info: sk_cfg.get("TargetInfo").filter(|v| v.is_object()).cloned(),
                 always_auto_lock,
+                sp_need,
             },
         );
 
@@ -1149,7 +1177,7 @@ fn compile_battle_event_blueprint(
 
     let is_dummy = matches!(
         be.event_sub_type.as_str(),
-        "DummyCharacter" | "Elation" | "SelectAvatar"
+        "DummyCharacter" | "Elation" | "SelectAvatar" | "AssistEvent"
     );
     let raw_max_hp = if is_dummy {
         be.override_properties
@@ -1182,10 +1210,11 @@ fn compile_battle_event_blueprint(
     } else {
         80
     };
-    let max_sp = cfg
+    let max_sp = be
+        .override_properties
         .get("MaxSP")
-        .and_then(Value::as_f64)
-        .or_else(|| be.override_properties.get("MaxSP").copied())
+        .copied()
+        .or_else(|| cfg.get("MaxSP").and_then(Value::as_f64))
         .unwrap_or(0.0);
     // A listener-only assist has neither a turn skill nor a clock. Its OnAdd installs the trigger.
     let listener_only = be.event_sub_type == "AssistEvent"
@@ -1369,10 +1398,15 @@ impl DynamicSigns {
                     return;
                 };
                 if value.get("IsDynamic").and_then(Value::as_bool) == Some(true) {
-                    return;
+                    // A zero-minus-dynamic expression intentionally stores a negative intermediate.
+                    !compare && value.get("PostfixExpr")
+                        .and_then(|expr| crate::vm::ir::parse_postfix_expr(expr).ok())
+                        .is_some_and(|pe| matches!(pe.ops.as_slice(), [0, 0, 1, _, 3, 17])
+                            && pe.fixed_values.first().copied() == Some(0.0))
+                } else {
+                    let n = unwrap_excel_f64(value.get("FixedValue").or(Some(value)), 0.0);
+                    n < 0.0 || (compare && n <= 0.0 && task["CompareType"] == "Less")
                 }
-                let n = unwrap_excel_f64(value.get("FixedValue").or(Some(value)), 0.0);
-                n < 0.0 || (compare && n <= 0.0 && task["CompareType"] == "Less")
             }
             _ => return,
         };
@@ -1920,6 +1954,7 @@ pub(crate) struct BattleOpening {
     wave0_spawned: Vec<(String, SummonMonsterBlueprint)>,
     invasion_buff_abilities: MazeAbilities,
     extra_maze_buffs: MazeAbilities,
+    char_ability_casters: FxHashMap<String, String>,
     // Report binding failures at their original phase, after any earlier VM errors.
     global_buffs: Result<GlobalBuffs, String>,
     reinforcements: Result<Reinforcements, String>,
@@ -1993,6 +2028,7 @@ pub(crate) fn prepare_battle(
                     ability_list: d.ability_list.clone(),
                     target_type: d.target_type.clone(),
                     usable_conditions: d.usable_conditions.clone(),
+                    is_silence: d.is_silence,
                 })
                 .collect();
             sim.world
@@ -2048,6 +2084,7 @@ pub(crate) fn prepare_battle(
     };
     sim.world.stage_type = stage.stage_type.clone();
     sim.world.stage_id = stage.stage_id as i32;
+    sim.world.stage_level = stage.hard_level_curve.level.max(1) as i32;
     sim.world.has_cycle_aha_extra_turn = stage.has_cycle_aha_extra_turn;
     sim.world
         .hard_level_ratios
@@ -2690,6 +2727,7 @@ pub(crate) fn prepare_battle(
         ent.uses_special_sp = m.char_spec.uses_special_sp;
         ent.damaging_control_skills = m.damaging_control_skills.clone();
         ent.damaging_skill_keys = m.skill_set.damaging_skill_keys.clone();
+        ent.dynamic_target_skill_keys = m.skill_set.dynamic_target_skill_keys.clone();
         ent.skill_tags = m.entity_skill_tags.clone();
         ent.policy = m.setup.policy.clone();
         ent.default_ally_target = m.setup.default_ally_target.clone();
@@ -3030,7 +3068,41 @@ pub(crate) fn prepare_battle(
         setup_only.abilities = split_setup_abilities(index, &final_abs);
         sim.world.bundle_mut().load_index(index, &final_abs);
     }
+    let char_ability_casters: FxHashMap<String, String> = {
+        let mut map = FxHashMap::default();
+        if let Some(amb) = loader.tables.avatar_maze_buffs.as_ref() {
+            for &bid in &spec.extra_maze_buff_ids {
+                let Some(row) = amb.get(&bid) else {
+                    continue;
+                };
+                if row.get("InBattleBindingType").and_then(Value::as_str)
+                    != Some("CharacterAbility")
+                {
+                    continue;
+                }
+                let Some(bkey) = row
+                    .get("InBattleBindingKey")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let base_aid = bid / 100;
+                if let Some(member) = compiled_members.iter().find(|m| {
+                    let aid = m.setup.avatar_id;
+                    aid == base_aid
+                        || ((8001..=8010).contains(&base_aid)
+                            && ((base_aid % 2 == 1 && aid == base_aid + 1)
+                                || (base_aid % 2 == 0 && aid == base_aid - 1)))
+                }) {
+                    map.insert(bkey.to_string(), member.entity_name.clone());
+                }
+            }
+        }
+        map
+    };
     let opening = BattleOpening {
+        char_ability_casters,
         stage,
         moc_countdown,
         compiled_members,
@@ -3269,7 +3341,16 @@ pub(crate) fn enter_battle<F: FnOnce(&mut TurnSimulator)>(
         execute_maze_buff_ability(&mut sim, name, params)?;
     }
     for (ab_n, params) in &opening.extra_maze_buffs {
-        execute_maze_buff_ability(&mut sim, ab_n, params)?;
+        if let Some(caster_name) = opening.char_ability_casters.get(ab_n) {
+            if sim.world.bundle.abilities.contains_key(ab_n) {
+                let mut cctx = ExecutionContext::new(caster_name.clone(), ab_n.clone());
+                cctx.ability_target_ids = vec![caster_name.clone()];
+                cctx.modifier_owner_id = Some(caster_name.clone());
+                sim.world.execute_ability(ab_n, cctx, "OnAdd")?;
+            }
+        } else {
+            execute_maze_buff_ability(&mut sim, ab_n, params)?;
+        }
     }
 
     // Phase 3: mount_wave0_and_infinite_spawners
@@ -3281,7 +3362,7 @@ pub(crate) fn enter_battle<F: FnOnce(&mut TurnSimulator)>(
     }
     let is_countdown = |be: &CompiledBattleEventSpec| {
         be.battle_event_id > 0 && be.effective_speed > 0.0 && (
-            be.event_sub_type == "BattleVersusBarWarningEvent"
+            matches!(be.event_sub_type.as_str(), "BattleVersusBarWarningEvent" | "AbyssTurnCountDownEvent")
             || opening.moc_countdown.is_some_and(|(id, _)| id == be.battle_event_id)
         )
     };
@@ -3362,8 +3443,9 @@ pub(crate) fn enter_battle<F: FnOnce(&mut TurnSimulator)>(
     sync_full_hps(&mut sim, &full_all_before_p3);
 
     // Phase 4: init_wave0_enemies_and_monster_be
+    // Wave 0 entities already received OnListenCharacterCreate + halos via dispatch_create_for_all above.
     for (ename, bp) in &opening.wave0_spawned {
-        sim.world.init_spawned_monster(ename, bp)?;
+        sim.world.init_spawned_monster_with_create(ename, bp, false)?;
     }
     sim.sync_newly_summoned_enemies();
     let reinforcements = opening.reinforcements.as_ref().map_err(Clone::clone)?;
@@ -3462,11 +3544,116 @@ pub(crate) fn enter_battle<F: FnOnce(&mut TurnSimulator)>(
         .collect();
     for be in &stage.battle_events {
         let sub_type = be.event_sub_type.as_str();
+        if sub_type == "AssistEvent" && be.team == "TeamLight" && be.battle_event_id > 0 {
+            if let Some(bp) = sim
+                .world
+                .battle_event_blueprints
+                .get(&(be.battle_event_id as i32))
+                .cloned()
+                .filter(|bp| {
+                    !bp.have_action_delay
+                        && bp.max_sp > 0.0
+                        && bp.skills.values().any(|s| s.skill_type == "Ultra")
+                })
+            {
+                let be_name = format!("BattleEvent_{}", be.battle_event_id);
+                if sim.world.get_entity(&be_name).is_none() {
+                    let eid = EntityId(sim.world.next_summon_eid);
+                    sim.world.next_summon_eid += 1;
+                    let mut ent = Entity::new(
+                        eid,
+                        be_name.clone(),
+                        bp.base_speed.max(1.0),
+                        bp.max_hp,
+                        false,
+                    );
+                    ent.avatar_id = be.battle_event_id as u32;
+                    ent.level = bp.level;
+                    ent.base_atk = bp.base_atk;
+                    ent.max_energy = bp.max_sp;
+                    ent.energy = 0.0;
+                    ent.element = bp.element.clone();
+                    ent.have_action_delay = bp.have_action_delay;
+                    ent.distance_remaining = if bp.have_action_delay { 10000.0 } else { 1e12 };
+                    ent.is_battle_event = true;
+                    ent.is_countdown = false;
+                    ent.is_unselectable = true;
+                    ent.battle_event_sub_type = bp.event_sub_type.clone();
+                    ent.master_name = Some("__LEVEL__".to_string());
+                    let mut be_ss = ActorSkillSet::default();
+                    for (k, meta) in &bp.skills {
+                        be_ss
+                            .skill_abilities_by_key
+                            .insert(k.clone(), meta.entry_ability.clone());
+                        if meta.sp_need > 0.0 {
+                            be_ss.skill_sp_needs.insert(k.clone(), meta.sp_need);
+                        }
+                        if k == "Skill03" || meta.skill_type == "Ultra" {
+                            be_ss.ult_ability = meta.entry_ability.clone();
+                        }
+                    }
+                    sim.add_entity(ent, be_ss);
+                }
+                for (&h, &v) in &bp.initial_dynamics {
+                    sim.world.entity_dynamics.insert((be_name.clone(), h), v);
+                }
+                if !bp.skills.is_empty() {
+                    sim.world
+                        .battle_event_skills
+                        .insert(be_name.clone(), bp.skills.clone());
+                    sim.world
+                        .battle_event_default_skill
+                        .insert(be_name.clone(), bp.default_skill_key.clone());
+                }
+                let be_list = sim
+                    .world
+                    .named_targets_map
+                    .entry("BattleEventEntityList".to_string())
+                    .or_default();
+                if !be_list.contains(&be_name) {
+                    be_list.push(be_name.clone());
+                }
+                sim.world.sync_views();
+                let mut triggered: FxHashSet<String> = FxHashSet::default();
+                for ab_name in &bp.passive_start_abilities {
+                    if ab_name.is_empty()
+                        || !triggered.insert(ab_name.clone())
+                        || !sim.world.bundle.abilities.contains_key(ab_name)
+                    {
+                        continue;
+                    }
+                    let mut sub = ExecutionContext::new(&be_name, ab_name);
+                    sub.ability_target_ids = vec![be_name.clone()];
+                    sub.modifier_owner_id = Some(be_name.clone());
+                    sim.world.execute_ability(ab_name, sub, "OnStart")?;
+                }
+                for ab_name in &bp.ability_list {
+                    if ab_name.is_empty()
+                        || !triggered.insert(ab_name.clone())
+                        || !sim.world.bundle.abilities.contains_key(ab_name)
+                    {
+                        continue;
+                    }
+                    let phase = if ab_name.contains("PassiveSkillInitiate") {
+                        "OnStart"
+                    } else {
+                        "OnAdd"
+                    };
+                    let mut sub = ExecutionContext::new(&be_name, ab_name);
+                    sub.ability_target_ids = vec![be_name.clone()];
+                    sub.modifier_owner_id = Some(be_name.clone());
+                    sim.world.execute_ability(ab_name, sub, phase)?;
+                }
+                sim.world.sync_views();
+            }
+            continue;
+        }
         if !matches!(be.team.as_str(), "" | "TeamNeutral")
             || matches!(sub_type, "AssistEvent" | "DummyCharacter")
         {
             continue;
         }
+        let is_abyss_countdown = sub_type == "AbyssTurnCountDownEvent";
         let use_countdown_entity = is_countdown(be);
         let host_id = if use_countdown_entity {
             let be_name = format!("BattleEvent_{}", be.battle_event_id);
@@ -3474,6 +3661,9 @@ pub(crate) fn enter_battle<F: FnOnce(&mut TurnSimulator)>(
                 let eid = EntityId(sim.world.next_summon_eid);
                 sim.world.next_summon_eid += 1;
                 let mut ent = Entity::new(eid, be_name.clone(), be.effective_speed, 1000.0, false);
+                if is_abyss_countdown {
+                    ent.distance_remaining = 15000.0;
+                }
                 ent.avatar_id = be.battle_event_id as u32;
                 ent.level = 0;
                 ent.base_atk = 100.0;

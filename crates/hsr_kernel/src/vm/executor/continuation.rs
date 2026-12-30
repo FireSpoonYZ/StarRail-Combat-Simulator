@@ -72,6 +72,7 @@ struct TargetListTail {
 /// Template locals are scoped; damage, healing and unrelated context writes pass through.
 #[derive(Clone, Debug)]
 pub(in crate::vm) struct TemplateScope {
+    compiled: bool,
     dynamics: Option<Arc<FxHashMap<i32, f64>>>,
     shadowed: Vec<(i32, Option<f64>)>,
     strings: FxHashMap<String, String>,
@@ -82,8 +83,9 @@ pub(in crate::vm) struct TemplateScope {
 }
 
 impl TemplateScope {
-    pub(in crate::vm) fn save(ctx: &ExecutionContext) -> Self {
+    pub(in crate::vm) fn save(ctx: &ExecutionContext, compiled: bool) -> Self {
         Self {
+            compiled,
             dynamics: ctx.template_dynamics.clone(),
             shadowed: Vec::new(),
             strings: ctx.custom_strings.clone(),
@@ -100,13 +102,31 @@ impl TemplateScope {
         }
     }
 
-    fn restore(self, ctx: &mut ExecutionContext) {
+    fn restore(self, world: &BattleWorld, ctx: &mut ExecutionContext) {
+        let site = if self.compiled { "world.exec_compiled_include_template" } else { "world.exec_include_template" };
+        if world.internal_trace.is_enabled() {
+            crate::vm::ops::turn::emit_template_map_restore(
+                &world.internal_trace, world.current_av, &format!("{site}.template_restore"),
+                ctx.template_dynamics.as_deref(), self.dynamics.as_deref(),
+            );
+        }
         ctx.template_dynamics = self.dynamics;
-        for (key, previous) in self.shadowed {
-            if let Some(value) = previous {
-                ctx.local_dynamics.insert(key, value);
+        for (key, previous) in self.shadowed.into_iter().rev() {
+            let before = if let Some(value) = previous {
+                ctx.local_dynamics.insert(key, value)
             } else {
-                ctx.local_dynamics.remove(&key);
+                ctx.local_dynamics.remove(&key)
+            };
+            if world.internal_trace.is_enabled() {
+                world.internal_trace.record(
+                    world.current_av,
+                    crate::internal_trace::InternalEventKind::DynamicContextRestore {
+                        site: format!("{site}.local_restore"),
+                        key_hash: key,
+                        before,
+                        restored: previous,
+                    },
+                );
             }
         }
         ctx.custom_strings = self.strings;
@@ -405,7 +425,7 @@ impl BattleWorld {
                 Frame::AfterAttack(tail) => {
                     result = self.finish_after_attack(*tail, &mut current.ctx, result)
                 }
-                Frame::EndTemplate(scope) => scope.restore(&mut current.ctx),
+                Frame::EndTemplate(scope) => scope.restore(self, &mut current.ctx),
                 Frame::TargetList(tail) => {
                     result = self.run_target_list(&[], &mut current.ctx, *tail, true, result);
                 }
@@ -458,7 +478,7 @@ impl BattleWorld {
         if let Err(Stop::Paused(p)) = &mut result {
             p.rest.push_back(Frame::EndTemplate(Box::new(scope)));
         } else {
-            scope.restore(ctx);
+            scope.restore(self, ctx);
         }
         result
     }
@@ -594,12 +614,9 @@ impl BattleWorld {
             };
             ctx.param_entity_stack
                 .push(ctx.param_entity_id.replace(target.clone()));
-            // An inherent ability retains its recipient while Retarget iterates ParamEntity.
-            let inherent = tail.loop_locals.is_none()
-                && self.bundle.abilities.get(&ctx.ability_name)
-                    .is_some_and(|ab| ab.target_info_type == "InherentTargetEntity");
+            // Retarget changes ParamEntity, not the parent ability's targets.
             tail.scope = Some(TargetScope {
-                targets: (!inherent).then(|| std::mem::replace(&mut ctx.ability_target_ids, vec![target])),
+                targets: tail.loop_locals.as_ref().map(|_| std::mem::replace(&mut ctx.ability_target_ids, vec![target])),
                 dynamics: ctx.template_dynamics.clone(),
                 strings: ctx.custom_strings.clone(),
             });

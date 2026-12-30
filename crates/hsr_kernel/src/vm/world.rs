@@ -293,6 +293,7 @@ pub struct BattleEventSkillMeta {
     pub use_type: String,
     pub target_info: Option<Value>,
     pub always_auto_lock: bool,
+    pub sp_need: f64,
 }
 
 /// Blueprint for dynamic in-combat BattleEvent creation (`RPG.GameCore.CreateBattleEvent`).
@@ -367,6 +368,8 @@ pub struct CommonSkillDef {
     pub target_type: String,
     #[serde(default)]
     pub usable_conditions: Vec<Value>,
+    #[serde(default)]
+    pub is_silence: bool,
 }
 
 // Detach the hash index and then only the rows for the key being written.
@@ -619,9 +622,13 @@ pub struct BattleWorld {
     pub skill_meta_for_cooldown: Shared<FxHashMap<(String, String), (i32, i32)>>,
     pub stage_type: String,
     pub stage_id: i32,
+    /// Stage difficulty level used by `SetLevel` with `ByStageLevel`.
+    pub stage_level: i32,
     pub hard_level_ratios: Shared<FxHashMap<String, f64>>,
     pub in_turn_phase1_end: bool,
     pub in_modifier_phase1_depth: usize,
+    pub in_make_limbo_die: bool,
+    pub limbo_die_rerun_requested: bool,
     pub apc_defer_depth: usize,
     pub dirty_apc_entities: std::collections::HashSet<String>,
     pub pending_clamped_prop_deltas: FxHashMap<(String, String), f64>,
@@ -727,6 +734,9 @@ pub struct BattleWorld {
     pub infinite_seen_names: FxHashMap<String, usize>,
     pub recorded_formation_slots: Vec<i32>,
     pub diag: crate::diag::BattleDiagState,
+    /// Optional structured internal-state trace for official-vs-Rust differential
+    /// verification. Disabled by default; independent of `diag.trace_enabled`.
+    pub internal_trace: crate::internal_trace::InternalTrace,
     pub removed_from_formation: FxHashSet<String>,
 
     pub battle_event_blueprints: Shared<FxHashMap<i32, BattleEventBlueprint>>,
@@ -745,6 +755,7 @@ pub struct BattleWorld {
     pub hp_shared_no_sub_die: FxHashSet<String>,
     pub relation_groups: FxHashMap<String, FxHashMap<String, String>>,
     pub action_delay_redirects: FxHashMap<String, String>,
+    pub action_delay_links: FxHashMap<String, Vec<(String, i64)>>,
     pub entity_boost_points: FxHashMap<String, f64>,
     /// Active special BP feature modifiers registered by `SetBpFeature`:
     /// `modifier_name -> (owner_id, ability_name)`. Attached to player entities
@@ -753,6 +764,7 @@ pub struct BattleWorld {
     pub direct_skill_type_disables: FxHashMap<String, FxHashSet<String>>,
     pub triggered_custom_strings: Vec<String>,
     pub skill_property_overrides: FxHashMap<String, Vec<SkillPropertyOverride>>,
+    pub pending_energy_point_change_override: Option<f64>,
     /// (entity, SkillTriggerKey) -> {属性名: 数值}，供 `SetDynamicValueBySkillProperty` 读取。
     /// 由 Python 桥在导出单位时填充；缺失该项时该任务按 0 处理（与 Python 无 spec 时一致）。
     pub entity_skill_props: Shared<FxHashMap<(String, String), FxHashMap<String, f64>>>,
@@ -904,9 +916,12 @@ impl BattleWorld {
             skill_meta_for_cooldown: Shared::default(),
             stage_type: String::new(),
             stage_id: 0,
+            stage_level: 80,
             hard_level_ratios: Shared::default(),
             in_turn_phase1_end: false,
             in_modifier_phase1_depth: 0,
+            in_make_limbo_die: false,
+            limbo_die_rerun_requested: false,
             apc_defer_depth: 0,
             dirty_apc_entities: std::collections::HashSet::new(),
             pending_clamped_prop_deltas: FxHashMap::default(),
@@ -998,6 +1013,7 @@ impl BattleWorld {
             infinite_seen_names: FxHashMap::default(),
             recorded_formation_slots: Vec::new(),
             diag: crate::diag::BattleDiagState::default(),
+            internal_trace: crate::internal_trace::InternalTrace::default(),
             removed_from_formation: FxHashSet::default(),
             battle_event_blueprints: Shared::default(),
             battle_event_skills: Shared::default(),
@@ -1015,11 +1031,13 @@ impl BattleWorld {
             hp_shared_no_sub_die: FxHashSet::default(),
             relation_groups: FxHashMap::default(),
             action_delay_redirects: FxHashMap::default(),
+            action_delay_links: FxHashMap::default(),
             entity_boost_points: FxHashMap::default(),
             active_bp_features: FxHashMap::default(),
             direct_skill_type_disables: FxHashMap::default(),
             triggered_custom_strings: Vec::new(),
             skill_property_overrides: FxHashMap::default(),
+            pending_energy_point_change_override: None,
             entity_skill_props: Shared::default(),
             character_row_sp_need_overrides: Shared::default(),
             skill_row_sp_need_overrides: Shared::default(),
@@ -1719,7 +1737,6 @@ impl BattleWorld {
                         e.base_white_speed,
                         StatusTagMask::NONE,
                         None,
-                        true,
                         vm_spd,
                     )
                 };
@@ -1737,7 +1754,6 @@ impl BattleWorld {
                     e.base_white_hp,
                     StatusTagMask::NONE,
                     None,
-                    true,
                     vm_hp,
                 );
                 (spd, hp)
@@ -1889,12 +1905,14 @@ impl BattleWorld {
                     negative_hp_enabled: e.negative_hp_enabled,
                     is_proxy: false,
                     is_dummy: e.is_dummy,
-                    is_backup: false,
+                    is_backup: e.is_backup,
                     is_avatar_change_target: e.is_avatar_change_target,
                     avatar_change_source_id: e.avatar_change_source_id.clone(),
                     avatar_change_target_id: e.avatar_change_target_id.clone(),
                     is_infinite_hp: e.is_infinite_hp,
                     is_boss: e.is_boss,
+                    is_body_part: e.is_body_part,
+                    body_part_owner: e.body_part_owner.clone(),
                     current_hp: e.current_hp,
                     max_hp: cur_max_hp,
                     current_toughness: e.current_toughness,
@@ -1982,28 +2000,68 @@ impl BattleWorld {
             StatType::Aggro => (e.base_aggro, 0.0),
             _ => (0.0, 0.0),
         };
-        let vm_extra = self.modifier_engine.get_stat_sums(
-            entity_name,
-            stat_type,
-            exclude_transfers,
-            category,
-            is_enemy,
-        );
         let exclude_tags = if exclude_transfers {
             StatusTagMask(StatusTagMask::EXCLUDE_FROM_STAT_TRANSFERS)
         } else {
             StatusTagMask::NONE
         };
-        self.status_mgr.calculate_stat(
+        let (vm_extra, final_value) = if matches!(stat_type, StatType::BreakEffect | StatType::Elation) {
+            let vm_raw = self.modifier_engine.get_family_raw_sum(
+                entity_name,
+                stat_type,
+                exclude_transfers,
+                category,
+                is_enemy,
+            );
+            let raw_total = self.status_mgr.calculate_stat(
+                entity_name,
+                base_val,
+                stat_type,
+                white_base,
+                exclude_tags,
+                category,
+                (vm_raw, 0.0),
+            );
+            let final_val = if exclude_transfers {
+                if raw_total.is_finite() && raw_total.abs() < 1e-12 {
+                    0.0
+                } else {
+                    raw_total
+                }
+            } else {
+                crate::vm::modifier_engine::adsorb_family_stat_value(stat_type, raw_total)
+            };
+            ((vm_raw, 0.0), final_val)
+        } else {
+            let vm_extra = self.modifier_engine.get_stat_sums(
+                entity_name,
+                stat_type,
+                exclude_transfers,
+                category,
+                is_enemy,
+            );
+            let final_val = self.status_mgr.calculate_stat(
+                entity_name,
+                base_val,
+                stat_type,
+                white_base,
+                exclude_tags,
+                category,
+                vm_extra,
+            );
+            (vm_extra, final_val)
+        };
+        self.record_effective_stat_trace(
+            "world.calculate_entity_stat",
             entity_name,
-            base_val,
             stat_type,
-            white_base,
-            exclude_tags,
+            exclude_transfers,
             category,
-            true,
+            base_val,
             vm_extra,
-        )
+            final_value,
+        );
+        final_value
     }
 
     pub fn calculate_entity_stat_ref(
@@ -2047,28 +2105,188 @@ impl BattleWorld {
             StatType::Aggro => (e.base_aggro, 0.0),
             _ => (0.0, 0.0),
         };
-        let vm_extra = self.modifier_engine.get_stat_sums_ref(
+        let exclude_tags = if exclude_transfers {
+            StatusTagMask(StatusTagMask::EXCLUDE_FROM_STAT_TRANSFERS)
+        } else {
+            StatusTagMask::NONE
+        };
+        let (vm_extra, final_value) = if matches!(stat_type, StatType::BreakEffect | StatType::Elation) {
+            let vm_raw = self.modifier_engine.get_family_raw_sum_ref(
+                entity_name,
+                stat_type,
+                exclude_transfers,
+                category,
+                is_enemy,
+            );
+            let raw_total = self.status_mgr.calculate_stat(
+                entity_name,
+                base_val,
+                stat_type,
+                white_base,
+                exclude_tags,
+                category,
+                (vm_raw, 0.0),
+            );
+            let final_val = if exclude_transfers {
+                if raw_total.is_finite() && raw_total.abs() < 1e-12 {
+                    0.0
+                } else {
+                    raw_total
+                }
+            } else {
+                crate::vm::modifier_engine::adsorb_family_stat_value(stat_type, raw_total)
+            };
+            ((vm_raw, 0.0), final_val)
+        } else {
+            let vm_extra = self.modifier_engine.get_stat_sums_ref(
+                entity_name,
+                stat_type,
+                exclude_transfers,
+                category,
+                is_enemy,
+            );
+            let final_val = self.status_mgr.calculate_stat(
+                entity_name,
+                base_val,
+                stat_type,
+                white_base,
+                exclude_tags,
+                category,
+                vm_extra,
+            );
+            (vm_extra, final_val)
+        };
+        self.record_effective_stat_trace(
+            "world.calculate_entity_stat_ref",
+            entity_name,
+            stat_type,
+            exclude_transfers,
+            category,
+            base_val,
+            vm_extra,
+            final_value,
+        );
+        final_value
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_effective_stat_trace(
+        &self,
+        site: &str,
+        entity_name: &str,
+        stat_type: StatType,
+        exclude_transfers: bool,
+        category: Option<StatusCategory>,
+        base_value: f64,
+        vm_extra: (f64, f64),
+        final_value: f64,
+    ) {
+        if !self.internal_trace.is_enabled()
+            || !matches!(stat_type, StatType::BreakEffect | StatType::Elation)
+        {
+            return;
+        }
+        let stat_type_str = if stat_type == StatType::BreakEffect {
+            "BreakEffect"
+        } else {
+            "Elation"
+        };
+        let category_str = category.map(|c| match c {
+            StatusCategory::Buff => "Buff".to_string(),
+            StatusCategory::Debuff => "Debuff".to_string(),
+            StatusCategory::Other => "Other".to_string(),
+        });
+        self.internal_trace.record(
+            self.current_av,
+            crate::internal_trace::InternalEventKind::EffectiveStat {
+                site: site.to_string(),
+                owner: entity_name.to_string(),
+                stat_type: stat_type_str.to_string(),
+                exclude_transfers,
+                category: category_str,
+                base_value,
+                vm_flat: vm_extra.0,
+                vm_percent: vm_extra.1,
+                final_value,
+            },
+        );
+    }
+
+    /// Trace-silent unified raw BreakEffect / Elation sum (`base + StatusManager + VM raw`),
+    /// returning `Some((base_val, vm_raw, raw_total))` for pre-hit delta capture and adjusted-raw
+    /// reads, or `None` if `entity_name` does not exist.
+    pub(crate) fn raw_unified_family_stat_parts(
+        &mut self,
+        entity_name: &str,
+        stat_type: StatType,
+        exclude_transfers: bool,
+        category: Option<StatusCategory>,
+    ) -> Option<(f64, f64, f64)> {
+        let (is_enemy, base_val) = self.entities.iter().find(|x| x.name == entity_name).map(|e| {
+            let base = match stat_type {
+                StatType::BreakEffect => e.base_break_effect,
+                StatType::Elation => e.base_elation,
+                _ => 0.0,
+            };
+            (e.is_enemy, base)
+        })?;
+        let exclude_tags = if exclude_transfers {
+            StatusTagMask(StatusTagMask::EXCLUDE_FROM_STAT_TRANSFERS)
+        } else {
+            StatusTagMask::NONE
+        };
+        let vm_raw = self.modifier_engine.get_family_raw_sum(
             entity_name,
             stat_type,
             exclude_transfers,
             category,
             is_enemy,
         );
-        let exclude_tags = if exclude_transfers {
-            StatusTagMask(StatusTagMask::EXCLUDE_FROM_STAT_TRANSFERS)
-        } else {
-            StatusTagMask::NONE
-        };
-        self.status_mgr.calculate_stat(
+        let raw_total = self.status_mgr.calculate_stat(
             entity_name,
             base_val,
             stat_type,
-            white_base,
+            0.0,
             exclude_tags,
             category,
-            true,
-            vm_extra,
-        )
+            (vm_raw, 0.0),
+        );
+        Some((base_val, vm_raw, raw_total))
+    }
+
+    /// Computes an entity's BreakEffect for Weakness Break after subtracting a
+    /// per-entity pre-hit raw delta (`raw_hi - raw_lo`) in raw space BEFORE single
+    /// plain adsorption, while emitting the normal `EffectiveStat` trace record.
+    /// Returns `0.0` without emitting a trace if `entity_name` does not exist.
+    pub(crate) fn calculate_break_effect_excluding_bh_delta(
+        &mut self,
+        entity_name: &str,
+        raw_delta: f64,
+    ) -> f64 {
+        if !raw_delta.is_finite() || raw_delta.abs() < 1e-12 {
+            return self.calculate_entity_stat(entity_name, StatType::BreakEffect, false, None);
+        }
+        let Some((base_val, vm_raw, raw_total)) =
+            self.raw_unified_family_stat_parts(entity_name, StatType::BreakEffect, false, None)
+        else {
+            return 0.0;
+        };
+        let adjusted_raw = raw_total - raw_delta;
+        let final_value = crate::vm::modifier_engine::adsorb_family_stat_value(
+            StatType::BreakEffect,
+            adjusted_raw,
+        );
+        self.record_effective_stat_trace(
+            "world.calculate_entity_stat",
+            entity_name,
+            StatType::BreakEffect,
+            false,
+            None,
+            base_val,
+            (vm_raw - raw_delta, 0.0),
+            final_value,
+        );
+        final_value
     }
 
 }

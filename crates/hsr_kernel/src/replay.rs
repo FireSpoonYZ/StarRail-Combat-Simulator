@@ -483,6 +483,21 @@ impl TurnSimulator {
             head.av,
             now_av,
         ));
+        if head.kind == "cancel" {
+            // A recorded control-cancel is an input transition, not an attack.
+            // Official reactive passives clean up selection tiers on skill use;
+            // dispatch that cleanup for the cancelled slot, then take the next
+            // real action from the queue.
+            let mut cancel_ctx = ExecutionContext::new(actor_name.to_string(), String::new());
+            cancel_ctx.current_skill_type = "Skill".to_string();
+            cancel_ctx.param_entity_id = Some(actor_name.to_string());
+            let _ = self.world.dispatch_event(
+                "OnListenBeforeSkillUse",
+                None,
+                &mut cancel_ctx,
+            );
+            return self.pop_replay_actor_decision(actor_name, require_due);
+        }
         let is_skill = head.kind == "skill";
         let is_assist = head.kind == "assist";
         let tgts = head.target_ids;
@@ -523,13 +538,25 @@ impl TurnSimulator {
     }
 
     pub fn replay_on_auto_chained_skill(&mut self, actor_name: &str, skill_id: i32) {
+        self.replay_on_auto_chained_skill_kind(actor_name, skill_id, None);
+    }
+
+    pub fn replay_on_auto_chained_skill_kind(
+        &mut self,
+        actor_name: &str,
+        skill_id: i32,
+        want_kind: Option<&str>,
+    ) {
         let now_av = self.world.current_av;
         let Some(plan) = self.replay_plan.as_mut() else {
             return;
         };
         if let Some(q) = plan.actor_queues.get_mut(actor_name) {
             if let Some(front) = q.front() {
-                if (front.av - now_av).abs() <= 0.25 && (front.skill_id == skill_id || skill_id == 0) {
+                if (front.av - now_av).abs() <= 0.25
+                    && (front.skill_id == skill_id || skill_id == 0)
+                    && want_kind.is_none_or(|wk| front.kind == wk)
+                {
                     if let Some(head) = q.pop_front() {
                         plan.fired_master.insert(head.master_idx);
                         plan.turns_matched += 1;
@@ -915,6 +942,11 @@ impl TurnSimulator {
     }
 
     pub fn replay_fire_due_ults(&mut self, allow_cur_enemy: bool) -> Result<(), String> {
+        // A same-AV run of silent common ultimates is one chained presentation
+        // sequence. Its first frame performs the action-settlement boundary;
+        // repeating the callback for every chained frame would consume
+        // reactive state multiple times.
+        let mut settled_silent_common_run: Option<(u64, i32)> = None;
         loop {
             let now_av = self.world.current_av;
             let Some(head) = self
@@ -962,7 +994,38 @@ impl TurnSimulator {
             if let Some(plan) = self.replay_plan.as_mut() {
                 plan.fired_master.insert(item.master_idx);
             }
+            let silent_common = item.kind == "common_ult"
+                && self.world.common_skills.iter().any(|((actor, _), def)| {
+                    actor == &item.actor && def.skill_id == item.skill_id && def.is_silence
+                });
+            let run_key = (item.av.to_bits(), item.skill_id);
+            let settle_now = silent_common && settled_silent_common_run != Some(run_key);
+            if silent_common {
+                settled_silent_common_run = Some(run_key);
+            } else {
+                settled_silent_common_run = None;
+            }
+            let settle_actor = item.actor.clone();
+            let settle_ability = if settle_now {
+                self.world
+                    .common_skills
+                    .iter()
+                    .find(|((actor, _), def)| actor == &item.actor && def.skill_id == item.skill_id)
+                    .map(|(_, def)| def.entry_ability.clone())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             self.replay_dispatch_ult_item(item)?;
+            if settle_now {
+                let mut settle_ctx = ExecutionContext::new(settle_actor.clone(), settle_ability);
+                settle_ctx.param_entity_id = Some(settle_actor);
+                settle_ctx
+                    .param_flags
+                    .push("CallBack_SettleSkillOrInsertAbility".to_string());
+                self.world
+                    .dispatch_event("CheckParamFlagCallBack", None, &mut settle_ctx)?;
+            }
         }
         Ok(())
     }

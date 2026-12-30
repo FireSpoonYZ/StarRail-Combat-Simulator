@@ -148,6 +148,19 @@ impl TargetWorld for BattleWorld {
                 total += m.read_value(value_type);
             }
         }
+        if self.internal_trace.is_enabled() {
+            self.internal_trace.record(
+                self.current_av,
+                crate::internal_trace::InternalEventKind::ModifierValueGet {
+                    site: "world.modifier_value_for_entity".to_string(),
+                    owner: Some(entity_id.to_string()),
+                    modifier: (!mod_name.is_empty()).then(|| mod_name.to_string()),
+                    uid: None,
+                    value_type: value_type.to_string(),
+                    value: total,
+                },
+            );
+        }
         total
     }
 
@@ -241,6 +254,14 @@ impl TargetWorld for BattleWorld {
     fn pick_ally_retarget(&self, caster_id: &str, candidates: &[String]) -> Option<String> {
         self.pick_ally_retarget_oracle(caster_id, candidates)
     }
+    fn pick_mod_add_retarget(
+        &self,
+        caster_id: &str,
+        candidates: &[String],
+        want_mods: &[String],
+    ) -> Option<String> {
+        self.pick_mod_add_retarget_oracle(caster_id, candidates, want_mods)
+    }
 }
 
 impl PredicateWorld for BattleWorld {
@@ -323,17 +344,52 @@ impl PredicateWorld for BattleWorld {
         ctx_mod_uid: Option<u64>,
     ) -> Option<f64> {
         if mod_name.is_empty() {
-            return ctx_mod_uid
+            let result = ctx_mod_uid
                 .and_then(|u| self.modifier_engine.get_modifier(u))
-                .map(|m| m.read_value(value_type));
+                .map(|m| {
+                    let value = m.read_value(value_type);
+                    if self.internal_trace.is_enabled() {
+                        self.internal_trace.record(
+                            self.current_av,
+                            crate::internal_trace::InternalEventKind::ModifierValueGet {
+                                site: "world.read_modifier_value".to_string(),
+                                owner: Some(m.owner_id.clone()),
+                                modifier: Some(m.name.clone()),
+                                uid: Some(m.uid),
+                                value_type: value_type.to_string(),
+                                value,
+                            },
+                        );
+                    }
+                    value
+                });
+            return result;
         }
         let uids = self
             .modifier_engine
             .owner_modifier_uids_slice(owner_id, Some(mod_name));
-        uids.iter()
+        let result = uids
+            .iter()
             .filter_map(|&u| self.modifier_engine.get_modifier(u))
             .next()
-            .map(|m| m.read_value(value_type))
+            .map(|m| {
+                let value = m.read_value(value_type);
+                if self.internal_trace.is_enabled() {
+                    self.internal_trace.record(
+                        self.current_av,
+                        crate::internal_trace::InternalEventKind::ModifierValueGet {
+                            site: "world.read_modifier_value".to_string(),
+                            owner: Some(owner_id.to_string()),
+                            modifier: Some(m.name.clone()),
+                            uid: Some(m.uid),
+                            value_type: value_type.to_string(),
+                            value,
+                        },
+                    );
+                }
+                value
+            });
+        result
     }
 
     fn read_modifier_dynamic(&self, mod_uid: u64, key_hash: i32) -> f64 {
@@ -404,7 +460,7 @@ impl PredicateWorld for BattleWorld {
         if query_type == Some("KGCEIIJFCKE") {
             return self.elation_points as f64;
         }
-        if self.in_elation_time && self.elation_time_override_points > 0.0 {
+        if self.elation_time_override_points > 0.0 {
             return self.elation_time_override_points;
         }
         if !self.in_elation_time && !owner_id.is_empty() && owner_id != "__LEVEL__" {
@@ -590,6 +646,15 @@ impl PredicateWorld for BattleWorld {
                 .iter()
                 .find(|e| e.name == entity_id)
                 .is_some_and(|e| e.damaging_skill_keys.contains(skill))
+    }
+
+    fn skill_is_dynamic_target(&self, entity_id: &str, skill: &str) -> bool {
+        !skill.is_empty()
+            && self
+                .entities
+                .iter()
+                .find(|e| e.name == entity_id)
+                .is_some_and(|e| e.dynamic_target_skill_keys.contains(skill))
     }
 
     fn is_action_delay_locked_for(&self, target_id: &str, sources: &[String]) -> bool {

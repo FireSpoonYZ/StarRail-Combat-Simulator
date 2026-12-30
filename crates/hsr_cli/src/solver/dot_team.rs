@@ -718,6 +718,8 @@ mod tests {
             skill_child_lists: FxHashMap::default(),
             skill_ids_by_key: FxHashMap::default(),
             damaging_skill_keys: Default::default(),
+            dynamic_target_skill_keys: Default::default(),
+            silent_skill_keys: Default::default(),
         }
     }
 
@@ -753,6 +755,7 @@ mod tests {
                 ability_name: &ab_name,
                 reference_mod_name: mod_name,
                 life_time: Some(2.0),
+                life_step_immediately: false,
                 count: Some(layer),
                 max_layer: Some(50),
                 halo_parent_uid: None,

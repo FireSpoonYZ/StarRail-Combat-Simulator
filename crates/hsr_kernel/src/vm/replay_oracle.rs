@@ -65,8 +65,14 @@ pub struct ReplayOracleState {
     pub random_chance_oracle: RefCell<Vec<(f64, i32, bool)>>,
     /// Optional V2 GT modifier-keyed ByRandomChance oracle: `(av, caster_uid, mod_name, outcome, used)`.
     pub random_chance_mod_oracle: RefCell<Vec<(f64, i32, String, bool, bool)>>,
+    /// Optional V2 GT `SetDynamicValueByRandom` oracle: `(av, caster_uid, dyn_key, value, used)`.
+    pub random_value_oracle: RefCell<Vec<(f64, i32, String, f64, bool)>>,
     /// Enemy entity name -> V2 log entity UID mapping for oracle resolution.
     pub enemy_uid_by_name: FxHashMap<String, i32>,
+    /// GT runtime UID -> ally/memosprite name. Summoned memosprites have a
+    /// runtime UID distinct from avatar_id, so ally oracle picks must also be
+    /// matchable by name.
+    pub ally_uid_to_name: FxHashMap<i32, String>,
     /// Optional V2 GT modifier truth stream for `AddModifier` / `ByRandomChance` / `RandomConfig`.
     pub v2_modifier_oracle_enabled: bool,
     pub v2_modifier_oracle_events: Vec<(f64, String, String, String, bool)>,
@@ -108,7 +114,9 @@ impl Default for ReplayOracleState {
             random_chance_oracle_enabled: false,
             random_chance_oracle: RefCell::new(Vec::new()),
             random_chance_mod_oracle: RefCell::new(Vec::new()),
+            random_value_oracle: RefCell::new(Vec::new()),
             enemy_uid_by_name: FxHashMap::default(),
+            ally_uid_to_name: FxHashMap::default(),
             v2_modifier_oracle_enabled: false,
             v2_modifier_oracle_events: Vec::new(),
             v2_modifier_timeline: RefCell::new(Vec::new()),
@@ -123,6 +131,30 @@ impl Default for ReplayOracleState {
 }
 
 impl BattleWorld {
+    pub fn pick_random_value_oracle(&self, caster_id: &str, dyn_key: &str) -> Option<f64> {
+        let mut oracle = self.oracle.random_value_oracle.borrow_mut();
+        if oracle.is_empty() {
+            return None;
+        }
+        let caster_uid = self
+            .get_entity(caster_id)
+            .map(|e| e.avatar_id as i32)
+            .unwrap_or(0);
+        let cur_av = self.current_av;
+        for entry in oracle.iter_mut() {
+            let (c_av, c_uid, ref k, val, ref mut used) = *entry;
+            if !*used
+                && (cur_av - c_av).abs() <= 0.15
+                && (c_uid == 0 || c_uid == caster_uid)
+                && (k.is_empty() || k == dyn_key)
+            {
+                *used = true;
+                return Some(val);
+            }
+        }
+        None
+    }
+
     pub fn has_enemy_retarget_oracle(&self) -> bool {
         self.oracle.aha_active
             || !self.oracle.enemy_retarget_oracle.borrow().is_empty()
@@ -262,7 +294,15 @@ impl BattleWorld {
                     for cand in candidates {
                         if self
                             .get_entity(cand)
-                            .is_some_and(|e| e.avatar_id as i32 == p_auid)
+                            .is_some_and(|e| {
+                                e.avatar_id as i32 == p_auid
+                                    || (e.is_memosprite
+                                        && self
+                                            .oracle
+                                            .ally_uid_to_name
+                                            .get(&p_auid)
+                                            .is_some_and(|n| n == &e.name))
+                            })
                         {
                             *used = true;
                             return Some(cand.clone());
@@ -868,6 +908,78 @@ impl BattleWorld {
                 ] {
                     if let Some(sub) = map.get(key) {
                         Self::collect_task_modifier_names(sub, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn collect_task_modifier_names_with_templates(
+        &self,
+        node: &Value,
+        ctx: &ExecutionContext,
+        depth: usize,
+        out: &mut Vec<String>,
+    ) {
+        match node {
+            Value::Array(arr) => {
+                for item in arr {
+                    self.collect_task_modifier_names_with_templates(item, ctx, depth, out);
+                }
+            }
+            Value::Object(map) => {
+                match map.get("$type").and_then(Value::as_str) {
+                    Some("RPG.GameCore.AddModifier") => {
+                        let mname = map.get("ModifierName").and_then(|mv| {
+                            mv.as_str()
+                                .or_else(|| mv.get("Value").and_then(Value::as_str))
+                        });
+                        if let Some(mname) = mname {
+                            if !mname.is_empty() && !out.iter().any(|x| x == mname) {
+                                out.push(mname.to_string());
+                            }
+                        }
+                    }
+                    Some("RPG.GameCore.IncludeTaskListTemplate") if depth < 4 => {
+                        let tpl_name = map.get("Name").and_then(|nv| {
+                            nv.as_str()
+                                .or_else(|| nv.get("Value").and_then(Value::as_str))
+                        });
+                        if let Some(tpl_name) = tpl_name.filter(|s| !s.is_empty()) {
+                            let mod_name_opt = ctx
+                                .modifier_uid
+                                .and_then(|u| self.modifier_engine.get_modifier(u))
+                                .map(|m| m.name.as_str());
+                            if let Some((tasks, _)) = self.bundle.find_compiled_template(
+                                tpl_name,
+                                &ctx.ability_name,
+                                mod_name_opt,
+                            ) {
+                                for sub in tasks.iter() {
+                                    self.collect_task_modifier_names_with_templates(
+                                        sub,
+                                        ctx,
+                                        depth + 1,
+                                        out,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                for key in [
+                    "TaskList",
+                    "SuccessTaskList",
+                    "FailedTaskList",
+                    "OnHit",
+                    "OnProjectileHit",
+                    "ProjectileOnHitList",
+                    "CaseTaskList",
+                ] {
+                    if let Some(sub) = map.get(key) {
+                        self.collect_task_modifier_names_with_templates(sub, ctx, depth, out);
                     }
                 }
             }

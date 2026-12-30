@@ -2291,6 +2291,7 @@ mod tests {
                     false,
                     FxHashMap::default(),
                     FxHashMap::default(),
+                    false,
                     &ExecutionContext::new("first", "test"),
                 )
                 .unwrap()

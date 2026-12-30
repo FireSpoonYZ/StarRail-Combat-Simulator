@@ -60,6 +60,7 @@ pub struct ExecutionContext {
     pub param_entity_stack: Vec<Option<String>>,
     pub template_param_sequences: Option<Arc<FxHashMap<String, Arc<[Value]>>>>,
     pub suppress_damage_retarget_oracle: bool,
+    pub retarget_want_mods: Vec<String>,
     pub stack_property_force_refresh: bool,
 }
 
@@ -108,6 +109,8 @@ pub struct TargetEntityView {
     pub avatar_change_target_id: Option<String>,
     pub is_infinite_hp: bool,
     pub is_boss: bool,
+    pub is_body_part: bool,
+    pub body_part_owner: Option<String>,
     pub current_hp: f64,
     pub max_hp: f64,
     pub current_toughness: f64,
@@ -230,6 +233,14 @@ pub trait TargetWorld {
     fn pick_ally_retarget(&self, _caster_id: &str, _candidates: &[String]) -> Option<String> {
         None
     }
+    fn pick_mod_add_retarget(
+        &self,
+        _caster_id: &str,
+        _candidates: &[String],
+        _want_mods: &[String],
+    ) -> Option<String> {
+        None
+    }
     fn enemy_blast_adjoin(&self, _caster_id: &str, _primary_id: &str) -> Option<Vec<String>> {
         None
     }
@@ -332,10 +343,10 @@ pub trait TargetWorld {
     }
 }
 
-/// Thin wrapper over a `&dyn TargetWorld` that temporarily enables `include_limbo() == true`
-/// for `TargetSequence` retry when a `TargetFilter` carries `Predicate.AddedOrAlive == true`
-/// (matching Python `simulator/vm/executor.py::_resolve_targets` `TargetSequence` parity).
-struct LimboOverrideWorld<'a>(&'a dyn TargetWorld);
+/// Thin wrapper over a `&dyn TargetWorld` that temporarily overrides `include_limbo()` and/or
+/// `include_phase_limbo()` for `TargetSequence` retries (e.g. `Predicate.AddedOrAlive == true`
+/// or `BattleAllEntity` + `ByCompareMonsterUniqueID`/`ByCompareMonsterID` while a boss is in phase limbo).
+struct LimboOverrideWorld<'a>(&'a dyn TargetWorld, bool, bool);
 
 impl<'a> TargetWorld for LimboOverrideWorld<'a> {
     fn entities(&self) -> &[TargetEntityView] {
@@ -371,6 +382,15 @@ impl<'a> TargetWorld for LimboOverrideWorld<'a> {
     fn pick_ally_retarget(&self, caster_id: &str, candidates: &[String]) -> Option<String> {
         self.0.pick_ally_retarget(caster_id, candidates)
     }
+    fn pick_mod_add_retarget(
+        &self,
+        caster_id: &str,
+        candidates: &[String],
+        want_mods: &[String],
+    ) -> Option<String> {
+        self.0
+            .pick_mod_add_retarget(caster_id, candidates, want_mods)
+    }
     fn enemy_blast_adjoin(&self, caster_id: &str, primary_id: &str) -> Option<Vec<String>> {
         self.0.enemy_blast_adjoin(caster_id, primary_id)
     }
@@ -387,10 +407,10 @@ impl<'a> TargetWorld for LimboOverrideWorld<'a> {
         self.0.eval_filter_predicate(pred, ctx)
     }
     fn include_limbo(&self) -> bool {
-        true
+        self.1
     }
     fn include_phase_limbo(&self) -> bool {
-        self.0.include_phase_limbo()
+        self.2
     }
     fn include_pending_dead_enemies(&self) -> bool {
         self.0.include_pending_dead_enemies()
@@ -574,7 +594,9 @@ fn alive_enemies_full(
                 let limbo_ok = pending_dead_ok
                     || ((has_living_wave_enemy
                         || (include_limbo
-                            && (world.is_pending_dead_enemy(&e.name) || e.in_deathrattle_limbo))
+                            && (world.is_pending_dead_enemy(&e.name)
+                                || e.in_deathrattle_limbo
+                                || e.vm_limbo_pending))
                         || (include_phase_limbo
                             && (e.vm_limbo_pending
                                 || (has_limbo_suffix && e.in_deathrattle_limbo))))
@@ -747,11 +769,11 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
     };
     let base = parts[0];
     let has_limbo_suffix = parts[1..].contains(&"GetAliveOrLimbo");
-    let with_limbo = LimboOverrideWorld(world);
+    let with_limbo = LimboOverrideWorld(world, true, world.include_phase_limbo());
     let light = if has_limbo_suffix { &with_limbo as &dyn TargetWorld } else { world };
     let vie = viewer_is_enemy(world, ctx);
 
-    let mut cur: Vec<String> = match base {
+    let cur: Vec<String> = match base {
         "Caster" => {
             if ctx.caster_id.is_empty() {
                 Vec::new()
@@ -913,6 +935,15 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
                 ctx.skill_target_ids.clone()
             } else {
                 ctx.ability_target_ids.clone()
+            }
+        }
+        "ModifierOwnerSkillTargetEntityList" => {
+            if !ctx.skill_target_ids.is_empty() {
+                ctx.skill_target_ids.clone()
+            } else if !ctx.ability_target_ids.is_empty() {
+                ctx.ability_target_ids.clone()
+            } else {
+                world.current_turn_skill_targets().to_vec()
             }
         }
         "SkillSubTargetEntityList" => {
@@ -1125,7 +1156,7 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
                 filtered
             }
         }
-        "AllTeammateWithUnselectable" => {
+        "AllTeammateWithUnselectable" | "AllUnselectableWithAllTeammate" => {
             let list = if caster_is_enemy(world, ctx) {
                 alive_enemies(world, ctx, true, false, false)
             } else {
@@ -1145,6 +1176,19 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
         "AllDarkTeam" => alive_enemies_ext(world, ctx, false, false, false, has_limbo_suffix),
         "AllEnemy" | "TauntOrRandomEnemy" => {
             if caster_is_enemy(world, ctx) {
+                alive_allies(world, ctx, false, false)
+            } else {
+                alive_enemies_ext(world, ctx, false, false, false, has_limbo_suffix)
+            }
+        }
+        "ModifierOwnerAllEnemy" => {
+            let owner_id = ctx
+                .modifier_owner_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&ctx.caster_id);
+            let owner_is_enemy = world.get_entity(owner_id).is_some_and(|e| e.is_enemy);
+            if owner_is_enemy {
                 alive_allies(world, ctx, false, false)
             } else {
                 alive_enemies_ext(world, ctx, false, false, false, has_limbo_suffix)
@@ -1297,7 +1341,17 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
     };
 
     // Chained dot-modifiers
-    for &m in &parts[1..] {
+    apply_dot_modifiers(world, cur, &parts[1..], ctx, vie)
+}
+
+fn apply_dot_modifiers(
+    world: &dyn TargetWorld,
+    mut cur: Vec<String>,
+    modifiers: &[&str],
+    ctx: &ExecutionContext,
+    vie: Option<bool>,
+) -> Vec<String> {
+    for &m in modifiers {
         match m {
             "GetServant" => {
                 let mut nxt = Vec::new();
@@ -1383,14 +1437,23 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
                     })
                 });
             }
-            "RemoveServant" | "RemoveBackupServant" => {
+            "RemoveServant" => {
                 cur.retain(|eid| {
                     !world
                         .get_entity(eid)
                         .is_some_and(|e| e.is_memosprite || e.is_backup)
                 });
             }
-            "WithBattleEvent" => {}
+            "RemoveBackupServant" => {
+                cur.retain(|eid| !world.get_entity(eid).is_some_and(|e| e.is_backup));
+            }
+            "WithBattleEvent" => {
+                let mut nxt = cur.clone();
+                for eid in &cur {
+                    nxt.extend(battle_events_of(world, eid));
+                }
+                cur = dedup_preserve(nxt);
+            }
             "GetActualOwner" => {
                 let mapped: Vec<String> = cur.iter().map(|id| actual_owner_of(world, id)).collect();
                 cur = dedup_preserve(mapped);
@@ -1488,6 +1551,26 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
                         .then_with(|| ka.2.cmp(&kb.2))
                 });
             }
+            "SortByActionOrder" => {
+                cur.sort_by(|a, b| {
+                    let ea = world.get_entity(a);
+                    let eb = world.get_entity(b);
+                    let ava = ea
+                        .filter(|e| e.speed > 0.0)
+                        .map(|e| e.remaining_av)
+                        .unwrap_or(f64::INFINITY);
+                    let avb = eb
+                        .filter(|e| e.speed > 0.0)
+                        .map(|e| e.remaining_av)
+                        .unwrap_or(f64::INFINITY);
+                    ava.partial_cmp(&avb)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| {
+                            ea.map_or(usize::MAX, |e| e.spawn_seq)
+                                .cmp(&eb.map_or(usize::MAX, |e| e.spawn_seq))
+                        })
+                });
+            }
             "SelectFirst" => {
                 if cur.len() > 1 {
                     cur.truncate(1);
@@ -1529,7 +1612,51 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
     cur
 }
 
-/// Evaluate a compound `TargetAlias` expression supporting `+`, `-`, and `|`.
+fn resolve_alias_term(world: &dyn TargetWorld, term: &str, ctx: &ExecutionContext) -> Vec<String> {
+    let t = fast_trim(term);
+    if t.is_empty() {
+        return Vec::new();
+    }
+    if t.starts_with('(') {
+        let bytes = t.as_bytes();
+        let mut depth = 0usize;
+        let mut close_idx = None;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close_idx = Some(i);
+                    break;
+                }
+            }
+        }
+        if let Some(ci) = close_idx {
+            let inner = &t[1..ci];
+            let cur = resolve_target_alias(world, inner, ctx);
+            let rest = fast_trim(&t[ci + 1..]);
+            if rest.is_empty() {
+                return dedup_preserve(cur);
+            }
+            let mods: Vec<&str> = rest
+                .split('.')
+                .map(fast_trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            return dedup_preserve(apply_dot_modifiers(
+                world,
+                cur,
+                &mods,
+                ctx,
+                viewer_is_enemy(world, ctx),
+            ));
+        }
+    }
+    resolve_single_token(world, t, ctx)
+}
+
+/// Evaluate a compound `TargetAlias` expression supporting `(…)`, `+`, `-`, and `|`.
 pub fn resolve_target_alias(world: &dyn TargetWorld, alias: &str, ctx: &ExecutionContext) -> Vec<String> {
     let s = fast_trim(alias);
     if s.is_empty() {
@@ -1547,20 +1674,28 @@ pub fn resolve_target_alias(world: &dyn TargetWorld, alias: &str, ctx: &Executio
         _ => {}
     }
 
-    if !s.contains('+') && !s.contains('-') && !s.contains('|') {
+    if !s.contains('+') && !s.contains('-') && !s.contains('|') && !s.contains('(') {
         return dedup_preserve(resolve_single_token(world, s, ctx));
     }
 
     let mut result: Vec<String> = Vec::new();
     let mut cur_op = '+';
     let mut start = 0usize;
+    let mut depth = 0usize;
     let bytes = s.as_bytes();
     for i in 0..=bytes.len() {
-        let is_sep = i == bytes.len() || matches!(bytes[i], b'+' | b'-' | b'|');
+        if i < bytes.len() {
+            if bytes[i] == b'(' {
+                depth += 1;
+            } else if bytes[i] == b')' {
+                depth = depth.saturating_sub(1);
+            }
+        }
+        let is_sep = i == bytes.len() || (depth == 0 && matches!(bytes[i], b'+' | b'-' | b'|'));
         if is_sep {
             let term = s[start..i].trim();
             if !term.is_empty() {
-                let items = resolve_single_token(world, term, ctx);
+                let items = resolve_alias_term(world, term, ctx);
                 match cur_op {
                     '|' => {
                         if result.is_empty() {
@@ -2033,11 +2168,49 @@ pub fn resolve_target_type(
                                 cur.sort_by_key(|tid| world.entity_elation_priority(tid));
                             }
                             "RPG.GameCore.TargetSortMonsterRank" => {
-                                let highest = sm.get("HighestFirst").and_then(Value::as_bool).unwrap_or(true);
+                                let highest = sm
+                                    .get("HighestFirst")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(true);
+                                let rank_score = |rank: &str, is_boss: bool| -> u8 {
+                                    match rank {
+                                        "Minion" => 1,
+                                        "MinionLv2" => 2,
+                                        "Elite" => 3,
+                                        "LittleBoss" => 4,
+                                        "BigBoss" | "Boss" => 5,
+                                        _ => {
+                                            if is_boss {
+                                                4
+                                            } else {
+                                                2
+                                            }
+                                        }
+                                    }
+                                };
+                                let max_rank = sm
+                                    .get("MaxRank")
+                                    .and_then(Value::as_str)
+                                    .map(|r| rank_score(r, true));
                                 cur.sort_by(|a, b| {
-                                    let va = world.get_entity(a).map(|e| e.max_hp).unwrap_or(0.0);
-                                    let vb = world.get_entity(b).map(|e| e.max_hp).unwrap_or(0.0);
-                                    if highest { vb.total_cmp(&va) } else { va.total_cmp(&vb) }
+                                    let score_of = |tid: &str| -> u8 {
+                                        let raw = world
+                                            .get_entity(tid)
+                                            .map(|e| rank_score(&e.monster_rank, e.is_boss))
+                                            .unwrap_or(0);
+                                        if let Some(cap) = max_rank {
+                                            raw.min(cap)
+                                        } else {
+                                            raw
+                                        }
+                                    };
+                                    let va = score_of(a);
+                                    let vb = score_of(b);
+                                    if highest {
+                                        vb.cmp(&va)
+                                    } else {
+                                        va.cmp(&vb)
+                                    }
                                 });
                             }
                             "RPG.GameCore.TargetFilterAliveState" => {
@@ -2090,6 +2263,53 @@ pub fn resolve_target_type(
                                             if let Some(picked) = world
                                                 .pick_ally_retarget(&ctx.caster_id, &light_cands)
                                             {
+                                                if let Some(pos) =
+                                                    cur.iter().position(|c| c == &picked)
+                                                {
+                                                    if pos > 0 {
+                                                        let v = cur.remove(pos);
+                                                        cur.insert(0, v);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if !ctx.retarget_want_mods.is_empty() {
+                                    let dark_cands: Vec<String> = cur
+                                        .iter()
+                                        .filter(|cid| {
+                                            world.get_entity(cid).is_some_and(|e| e.is_enemy)
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    if dark_cands.len() >= 2 {
+                                        if let Some(picked) = world.pick_mod_add_retarget(
+                                            &ctx.caster_id,
+                                            &dark_cands,
+                                            &ctx.retarget_want_mods,
+                                        ) {
+                                            if let Some(pos) = cur.iter().position(|c| c == &picked)
+                                            {
+                                                if pos > 0 {
+                                                    let v = cur.remove(pos);
+                                                    cur.insert(0, v);
+                                                }
+                                            }
+                                        }
+                                    } else if dark_cands.is_empty() {
+                                        let light_cands: Vec<String> = cur
+                                            .iter()
+                                            .filter(|cid| {
+                                                world.get_entity(cid).is_some_and(|e| !e.is_enemy)
+                                            })
+                                            .cloned()
+                                            .collect();
+                                        if light_cands.len() >= 2 {
+                                            if let Some(picked) = world.pick_mod_add_retarget(
+                                                &ctx.caster_id,
+                                                &light_cands,
+                                                &ctx.retarget_want_mods,
+                                            ) {
                                                 if let Some(pos) =
                                                     cur.iter().position(|c| c == &picked)
                                                 {
@@ -2605,8 +2825,41 @@ pub fn resolve_target_type(
                             })
                         });
                         if has_added_or_alive {
-                            let limbo_world = LimboOverrideWorld(world);
+                            let limbo_world = LimboOverrideWorld(world, true, world.include_phase_limbo());
                             return resolve_target_type(&limbo_world, spec, ctx);
+                        }
+                    }
+                    if cur.is_empty() && !world.include_phase_limbo() {
+                        let starts_with_battle_all = steps
+                            .first()
+                            .and_then(Value::as_object)
+                            .is_some_and(|sm| {
+                                sm.get("$type").and_then(Value::as_str)
+                                    == Some("RPG.GameCore.TargetAlias")
+                                    && sm.get("Alias").and_then(Value::as_str)
+                                        == Some("BattleAllEntity")
+                            });
+                        let has_monster_id_filter = starts_with_battle_all
+                            && steps[1..].iter().any(|st| {
+                                st.as_object().is_some_and(|sm| {
+                                    sm.get("$type").and_then(Value::as_str)
+                                        == Some("RPG.GameCore.TargetFilter")
+                                        && matches!(
+                                            sm.get("Predicate")
+                                                .and_then(Value::as_object)
+                                                .and_then(|pm| pm.get("$type"))
+                                                .and_then(Value::as_str),
+                                            Some(
+                                                "RPG.GameCore.ByCompareMonsterUniqueID"
+                                                    | "RPG.GameCore.ByCompareMonsterID"
+                                            )
+                                        )
+                                })
+                            });
+                        if has_monster_id_filter {
+                            let phase_world =
+                                LimboOverrideWorld(world, world.include_limbo(), true);
+                            return resolve_target_type(&phase_world, spec, ctx);
                         }
                     }
                     return cur;
@@ -2706,6 +2959,166 @@ mod tests {
         assert_eq!(
             resolve_target_alias(&w, "BattleAllEntity.GetAliveOrLimbo", &ctx),
             vec!["A".to_string(), "Boss".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_parenthesized_alias_with_battle_event_and_modifiers() {
+        let mut a = mk_ent("A", false, 800.0, false, None);
+        a.speed = 100.0;
+        a.remaining_av = 50.0;
+        a.spawn_seq = 1;
+        let mut b = mk_ent("B", false, 700.0, false, None);
+        b.speed = 120.0;
+        b.remaining_av = 20.0;
+        b.spawn_seq = 2;
+        let mut c = mk_ent("C", false, 600.0, false, None);
+        c.speed = 110.0;
+        c.remaining_av = 30.0;
+        c.spawn_seq = 3;
+        c.vm_limbo_pending = true;
+        let mut be_a = mk_ent("BE_A", false, 1.0, false, Some("A"));
+        be_a.is_battle_event = true;
+        be_a.summoner_name = Some("A".to_string());
+        let mut be_b = mk_ent("BE_B", false, 1.0, false, Some("B"));
+        be_b.is_battle_event = true;
+        be_b.summoner_name = Some("B".to_string());
+
+        let w = MockWorld {
+            entities: vec![a, b, c, be_a, be_b],
+            has_mods: Vec::new(),
+        };
+        let mut ctx = ExecutionContext::new("A", "Ab");
+        ctx.ability_target_ids = vec!["B".to_string()];
+
+        assert_eq!(
+            resolve_target_alias(&w, "(AllLightTeam - Caster).WithBattleEvent", &ctx),
+            vec!["B".to_string(), "BE_B".to_string()]
+        );
+        assert_eq!(
+            resolve_target_alias(&w, "(Caster + AllLightTeam).SortByActionOrder", &ctx),
+            vec!["B".to_string(), "A".to_string()]
+        );
+        assert_eq!(
+            resolve_target_alias(&w, "(AllLightTeam -Caster).GetAliveOrLimbo", &ctx),
+            vec!["B".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_target_sequence_monster_unique_id_finds_phase_limbo_boss() {
+        struct FilterMockWorld {
+            entities: Vec<TargetEntityView>,
+            has_mods: Vec<String>,
+            match_name: String,
+        }
+        impl TargetWorld for FilterMockWorld {
+            fn entities(&self) -> &[TargetEntityView] {
+                &self.entities
+            }
+            fn has_any_modifier(&self, entity_id: &str) -> bool {
+                self.has_mods.iter().any(|id| id == entity_id)
+            }
+            fn eval_filter_predicate(&self, _pred: &Value, ctx: &ExecutionContext) -> bool {
+                ctx.param_entity_id.as_deref() == Some(self.match_name.as_str())
+            }
+        }
+
+        let mut boss = mk_ent("Boss", true, 0.0, false, None);
+        boss.vm_limbo_pending = true;
+        let dead_add = mk_ent("DeadAdd", true, 0.0, false, None);
+
+        let seq_spec = serde_json::json!({
+            "$type": "RPG.GameCore.TargetSequence",
+            "Sequence": [
+                { "$type": "RPG.GameCore.TargetAlias", "Alias": "BattleAllEntity" },
+                {
+                    "$type": "RPG.GameCore.TargetFilter",
+                    "Predicate": {
+                        "$type": "RPG.GameCore.ByCompareMonsterUniqueID",
+                        "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "ParamEntity" },
+                        "TargetMonsterUniqueID": { "IsDynamic": false, "FixedValue": { "Value": 403501 } }
+                    }
+                }
+            ]
+        });
+        let ctx = ExecutionContext::new("Part", "Ab");
+
+        let w_boss = FilterMockWorld {
+            entities: vec![boss.clone(), dead_add.clone()],
+            has_mods: vec!["Boss".to_string(), "DeadAdd".to_string()],
+            match_name: "Boss".to_string(),
+        };
+        assert_eq!(
+            resolve_target_type(&w_boss, Some(&seq_spec), &ctx),
+            vec!["Boss".to_string()]
+        );
+
+        let w_dead = FilterMockWorld {
+            entities: vec![boss, dead_add],
+            has_mods: vec!["Boss".to_string(), "DeadAdd".to_string()],
+            match_name: "DeadAdd".to_string(),
+        };
+        assert!(resolve_target_type(&w_dead, Some(&seq_spec), &ctx).is_empty());
+    }
+
+    #[test]
+    fn test_all_enemy_include_limbo_includes_phase_limbo_pending_enemy() {
+        struct LimboFlagWorld {
+            entities: Vec<TargetEntityView>,
+            has_mods: Vec<String>,
+            limbo: bool,
+        }
+        impl TargetWorld for LimboFlagWorld {
+            fn entities(&self) -> &[TargetEntityView] {
+                &self.entities
+            }
+            fn has_any_modifier(&self, entity_id: &str) -> bool {
+                self.has_mods.iter().any(|id| id == entity_id)
+            }
+            fn include_limbo(&self) -> bool {
+                self.limbo
+            }
+        }
+
+        let mut boss = mk_ent("Boss", true, 0.0, false, None);
+        boss.vm_limbo_pending = true;
+        let ctx = ExecutionContext::new("Hero", "Bounce");
+
+        let w_no_limbo = LimboFlagWorld {
+            entities: vec![mk_ent("Hero", false, 1000.0, false, None), boss.clone()],
+            has_mods: vec!["Boss".to_string()],
+            limbo: false,
+        };
+        assert!(resolve_target_alias(&w_no_limbo, "AllEnemy", &ctx).is_empty());
+
+        let w_limbo = LimboFlagWorld {
+            entities: vec![mk_ent("Hero", false, 1000.0, false, None), boss],
+            has_mods: vec!["Boss".to_string()],
+            limbo: true,
+        };
+        assert_eq!(
+            resolve_target_alias(&w_limbo, "AllEnemy", &ctx),
+            vec!["Boss".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_all_unselectable_with_all_teammate() {
+        let mut boss = mk_ent("Boss", true, 1000.0, false, None);
+        boss.is_unselectable = false;
+        let part_sel = mk_ent("PartSel", true, 500.0, false, None);
+        let mut part_unsel = mk_ent("PartUnsel", true, 500.0, false, None);
+        part_unsel.is_unselectable = true;
+        let hero = mk_ent("Hero", false, 1000.0, false, None);
+        let w = MockWorld {
+            entities: vec![hero, boss, part_sel, part_unsel],
+            has_mods: Vec::new(),
+        };
+        let ctx = ExecutionContext::new("Boss", "PhaseTransition");
+        assert_eq!(
+            resolve_target_alias(&w, "AllUnselectableWithAllTeammate", &ctx),
+            vec!["PartSel".to_string(), "PartUnsel".to_string()]
         );
     }
 }

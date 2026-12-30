@@ -17,7 +17,7 @@ use crate::vm::ir::{
 };
 use crate::vm::modifier_engine::{
     convert_property_pair, element_penetrate_prop, is_max_hp_affecting_prop, AddModifierParams,
-    ModifierEngine,
+    ModifierDeathSource, ModifierEngine, ModifierState,
 };
 use crate::vm::predicates::{
     compare_values, eval_predicate, normalize_element, str_val, PredicateWorld,
@@ -65,10 +65,11 @@ impl BattleWorld {
             None,
             false,
             None,
-            false,
-            FxHashMap::default(),
-            FxHashMap::default(),
-            &ctx,
+        false,
+        FxHashMap::default(),
+        FxHashMap::default(),
+        false,
+        &ctx,
         )
     }
 
@@ -247,6 +248,7 @@ impl BattleWorld {
         is_halo: bool,
         mut resolved_dyn: FxHashMap<i32, f64>,
         custom_strings: FxHashMap<String, String>,
+        life_step_immediately: bool,
         ctx: &ExecutionContext,
         can_suspend: bool,
     ) -> Result<Option<u64>, Stop> {
@@ -272,11 +274,92 @@ impl BattleWorld {
             .get_entity(&ctx.caster_id)
             .and_then(|e| e.master_name.clone());
         let is_virtual_owner = owner_id == "__LEVEL__" || owner_id == "__LIGHT_TEAM__";
+        if !is_virtual_owner && !ctx.caster_id.is_empty() && ctx.caster_id != "__LEVEL__" {
+            let eff_name = if mod_name.is_empty() { ref_name } else { mod_name };
+            if let Some(def) =
+                self.bundle
+                    .lookup_modifier_with_ref(mod_name, ref_name, &ctx.ability_name)
+            {
+                let is_force_ctrl = def.behavior_flags.contains("STAT_ForceControl");
+                let is_ctrl = def.behavior_flags.contains("STAT_CTRL")
+                    || def.behavior_flags.contains("DisableAction")
+                    || eff_name == "MCommon_Entangle";
+                if is_ctrl && !is_force_ctrl {
+                    let owner_enemy = self.get_entity(owner_id).map(|e| e.is_enemy);
+                    let caster_enemy = self.get_entity(&ctx.caster_id).map(|e| e.is_enemy);
+                    if let (Some(oe), Some(ce)) = (owner_enemy, caster_enemy) {
+                        if oe != ce
+                            && (self.modifier_engine.has_behavior_flag(
+                                owner_id,
+                                "EnduranceEnemyLogicOnly",
+                                None,
+                            ) || self.modifier_engine.has_behavior_flag(
+                                owner_id,
+                                "EnduranceEnemyOnly",
+                                None,
+                            ))
+                        {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+        }
         let old_max = if is_virtual_owner {
             0.0
         } else {
             self.calculate_entity_stat(owner_id, StatType::MaxHpPercent, false, None)
         };
+        // Trace-only shadow for the narrowly verified existing-Stack OnStack
+        // layer-add/clamp subset. Explicit count/max overrides, dynamic specs,
+        // newer modifiers and non-positive adds are intentionally uncovered.
+        let onstack_shadow_input: Option<(String, i32, i32, i32)> =
+            if self.internal_trace.is_enabled() && count.is_none() && max_layer.is_none() {
+                let eff_name_shadow = if mod_name.is_empty() { ref_name } else { mod_name };
+                self.bundle
+                    .lookup_modifier_with_ref(mod_name, ref_name, &ctx.ability_name)
+                    .and_then(|def| {
+                        if def.stacking != crate::vm::ir::StackingType::Stack {
+                            return None;
+                        }
+                        let layer_add = match def.layer_add_when_stack {
+                            Some(crate::vm::ir::DynamicFloatSpec::Fixed(v)) => {
+                                v.round_ties_even() as i32
+                            }
+                            _ => return None,
+                        };
+                        if layer_add <= 0 {
+                            return None;
+                        }
+                        let def_max = match def.max_layer {
+                            Some(crate::vm::ir::DynamicFloatSpec::Fixed(v)) => {
+                                Some(v.round_ties_even() as i32)
+                            }
+                            Some(_) => return None,
+                            None => None,
+                        };
+                        let existing = self
+                            .modifier_engine
+                            .get_owner_modifier_uids(owner_id, Some(eff_name_shadow))
+                            .into_iter()
+                            .filter_map(|u| self.modifier_engine.get_modifier(u))
+                            .find(|m| {
+                                !m.destroyed && m.caster_id == ctx.caster_id
+                            })?;
+                        let cap = def_max.unwrap_or(existing.max_layer);
+                        if cap <= 0 {
+                            return None;
+                        }
+                        Some((
+                            eff_name_shadow.to_string(),
+                            existing.layer,
+                            cap,
+                            layer_add,
+                        ))
+                    })
+            } else {
+                None
+            };
         let equip_dyns = &self.equip_dynamics;
         let entity_dyns = &self.entity_dynamics;
         let master_ref = master_opt.as_deref();
@@ -297,8 +380,9 @@ impl BattleWorld {
                 mod_name,
                 ability_name: &ctx.ability_name,
                 reference_mod_name: ref_name,
-                life_time,
-                count,
+            life_time,
+            life_step_immediately,
+            count,
                 max_layer,
                 halo_parent_uid,
                 resolved_dynamics: resolved_dyn,
@@ -358,6 +442,39 @@ impl BattleWorld {
         let Some(out) = outcome else {
             return Ok(None);
         };
+        if let Some((shadow_name, before_layer, base_max_layer, layer_add)) =
+            onstack_shadow_input
+        {
+            if !out.is_new {
+                if let Some(m) = self.modifier_engine.get_modifier(out.uid) {
+                    let mut model = crate::vm::verified_modifier::VerifiedModifier {
+                        layer: before_layer,
+                        base_max_layer,
+                        extra_max_layer: 0,
+                        layer_add_when_stack: layer_add,
+                        force_layer_when_stack: None,
+                        ..Default::default()
+                    };
+                    model.on_stack();
+                    self.internal_trace.record(
+                        self.current_av,
+                        crate::internal_trace::InternalEventKind::ModifierOnStackShadow {
+                            site: "legacy.add_modifier.on_stack_shadow".to_string(),
+                            owner: owner_id.to_string(),
+                            modifier: m.name.clone(),
+                            uid: out.uid,
+                            before_layer,
+                            legacy_after_layer: m.layer,
+                            modeled_after_layer: model.layer,
+                            base_max_layer,
+                            layer_add_when_stack: layer_add,
+                            matched: model.layer == m.layer,
+                        },
+                    );
+                    let _ = shadow_name;
+                }
+            }
+        }
         if out.skipped_unique {
             return Ok(Some(out.uid));
         }
@@ -408,6 +525,13 @@ impl BattleWorld {
             } else {
                 self.dispatch_single_modifier_event(out.uid, "OnRefresh", &mut cb_ctx)?;
             }
+            let on_stack_trace_before = if self.internal_trace.is_enabled() {
+                self.modifier_engine.get_modifier(out.uid).and_then(|m| {
+                    (!m.destroyed).then_some((m.layer, m.life_time))
+                })
+            } else {
+                None
+            };
             {
                 let equip_dyns = &self.equip_dynamics;
                 let entity_dyns = &self.entity_dynamics;
@@ -461,7 +585,49 @@ impl BattleWorld {
                     },
                 );
             }
-            self.dispatch_single_modifier_event(out.uid, "OnStack", &mut cb_ctx)?;
+            let prev_stack_ver = self.modifier_engine.by_uid.get_mut(&out.uid).map(|m| {
+                let prev = m.on_stack_version_cur;
+                let next_max = m.on_stack_version_max.saturating_add(1);
+                m.on_stack_version_max = next_max;
+                m.on_stack_version_cur = next_max;
+                prev
+            });
+            let on_stack_res = self.dispatch_single_modifier_event(out.uid, "OnStack", &mut cb_ctx);
+            if let Some(prev) = prev_stack_ver {
+                if let Some(m) = self.modifier_engine.by_uid.get_mut(&out.uid) {
+                    if m.on_stack_version_cur == 1 {
+                        m.on_stack_version_max = 0;
+                        m.on_stack_version_cur = 0;
+                    } else {
+                        m.on_stack_version_cur = prev;
+                    }
+                }
+            }
+            on_stack_res?;
+            if let Some((before_layer, before_life_time)) = on_stack_trace_before {
+                if let Some(after) = self.modifier_engine.get_modifier(out.uid).and_then(|m| {
+                    (!m.destroyed).then(|| {
+                        (m.name.clone(), m.layer, m.life_time)
+                    })
+                }) {
+                    let (modifier, after_layer, after_life_time) = after;
+                    self.internal_trace.record(
+                        self.current_av,
+                        crate::internal_trace::InternalEventKind::ModifierOnStack {
+                            site: "legacy.add_modifier.on_stack_dispatch".to_string(),
+                            owner: owner_id.to_string(),
+                            modifier,
+                            uid: out.uid,
+                            is_new: out.is_new,
+                            replaced_existing: out.replaced_existing,
+                            before_layer,
+                            after_layer,
+                            before_life_time,
+                            after_life_time,
+                        },
+                    );
+                }
+            }
             if inserted_defer {
                 self.deferred_hp_sync_uids.remove(&out.uid);
             }
@@ -589,11 +755,12 @@ impl BattleWorld {
         is_halo: bool,
         resolved_dyn: FxHashMap<i32, f64>,
         custom_strings: FxHashMap<String, String>,
+        life_step_immediately: bool,
         ctx: &ExecutionContext,
     ) -> Result<Option<u64>, String> {
         self.run_add_modifier(
             owner_id, mod_name, ref_name, life_time, count, max_layer, is_layer_add,
-            halo_parent_uid, is_halo, resolved_dyn, custom_strings, ctx, false,
+            halo_parent_uid, is_halo, resolved_dyn, custom_strings, life_step_immediately, ctx, false,
         ).map_err(Stop::error)
     }
 
@@ -623,6 +790,14 @@ impl BattleWorld {
     }
 
     pub fn destroy_modifier_with_lifecycle(&mut self, uid: u64) -> Result<(), String> {
+        self.destroy_modifier_with_source(uid, ModifierDeathSource::Remove)
+    }
+
+    pub fn destroy_modifier_with_source(
+        &mut self,
+        uid: u64,
+        source: ModifierDeathSource,
+    ) -> Result<(), String> {
         let has_listen_rem = self
             .modifier_engine
             .has_event_listeners("OnListenModifierRemove", None);
@@ -630,6 +805,7 @@ impl BattleWorld {
             .modifier_engine
             .has_event_listeners("OnModifierRemove", None);
         let Some((
+            prev_state,
             owner_id,
             caster_id,
             mod_name,
@@ -657,9 +833,10 @@ impl BattleWorld {
             need_rem_event,
             removed_echo_pt,
         )) = self.modifier_engine.get_modifier(uid).and_then(|m| {
-            if m.destroyed || m.stats_detached {
+            if m.state == ModifierState::Destroyed || m.destroyed || m.stats_detached {
                 return None;
             }
+            let prev_state = m.state;
             let need_rem = has_listen_rem
                 || (has_any_rem
                     && self
@@ -700,6 +877,7 @@ impl BattleWorld {
                 0.0
             };
             Some((
+                prev_state,
                 m.owner_id.clone(),
                 m.caster_id.clone(),
                 m.name.clone(),
@@ -780,12 +958,19 @@ impl BattleWorld {
         else {
             return Ok(());
         };
+        if let Some(m) = self.modifier_engine.by_uid.get_mut(&uid) {
+            m.death_source = source;
+            m.state = ModifierState::Destroyed;
+        }
         if !on_destroy_tasks.is_empty() {
             let custom_strings = self
                 .modifier_engine
                 .get_modifier_mut_preserving_flags(uid)
                 .map(|m| {
                     m.stats_detached = true;
+                    if prev_state == ModifierState::Active {
+                        m.destroy_reentry_depth = m.destroy_reentry_depth.saturating_add(1);
+                    }
                     m.custom_strings.clone()
                 })
                 .unwrap_or_default();
@@ -793,13 +978,26 @@ impl BattleWorld {
             d_ctx.modifier_owner_id = Some(owner_id.clone());
             d_ctx.modifier_uid = Some(uid);
             d_ctx.custom_strings = custom_strings;
+            let mut destroy_err: Option<String> = None;
             for (cb_idx, ctasks, raw_opt) in on_destroy_tasks {
                 d_ctx.listener_site = Some((InsertListener::Callback(cb_idx), self.task_path.len()));
-                if let Some(raw) = raw_opt {
-                    self.execute_tasks(&raw, &mut d_ctx)?;
+                let r = if let Some(raw) = raw_opt {
+                    self.execute_tasks(&raw, &mut d_ctx)
                 } else {
-                    self.execute_compiled_tasks(&ctasks, &mut d_ctx)?;
+                    self.execute_compiled_tasks(&ctasks, &mut d_ctx)
+                };
+                if let Err(e) = r {
+                    destroy_err = Some(e);
+                    break;
                 }
+            }
+            if prev_state == ModifierState::Active {
+                if let Some(m) = self.modifier_engine.by_uid.get_mut(&uid) {
+                    m.destroy_reentry_depth = m.destroy_reentry_depth.saturating_sub(1);
+                }
+            }
+            if let Some(e) = destroy_err {
+                return Err(e);
             }
         }
         for child_uid in child_uids {
@@ -889,6 +1087,7 @@ impl BattleWorld {
         }
         if attached_departed && !attached_departed_targets.is_empty() {
             let live_uids = self.modifier_engine.all_active_uids();
+            let mut newly_returned = Vec::new();
             for tid in attached_departed_targets {
                 let still_held = live_uids.iter().any(|&luid| {
                     self.modifier_engine.get_modifier(luid).is_some_and(|m| {
@@ -897,15 +1096,26 @@ impl BattleWorld {
                 });
                 if !still_held {
                     if let Some(e) = self.get_entity_mut(&tid) {
-                        if !e.static_departed {
+                        if !e.static_departed && e.is_departed {
                             e.is_departed = false;
                             if e.distance_remaining >= 1e11 {
                                 if let Some(saved) = e.saved_distance_before_departed.take() {
                                     e.distance_remaining = saved;
                                 }
                             }
+                            newly_returned.push(tid);
                         }
                     }
+                }
+            }
+            if !newly_returned.is_empty() {
+                self.mark_entities_dirty();
+                self.sync_views_fast();
+                for tid in newly_returned {
+                    let mut dctx = ExecutionContext::new(&tid, "");
+                    dctx.param_entity_id = Some(tid.clone());
+                    self.dispatch_event("OnDepartedEnd", Some(&tid), &mut dctx)?;
+                    self.dispatch_event("OnListenDepartedEnd", None, &mut dctx)?;
                 }
             }
         }
@@ -980,6 +1190,8 @@ impl BattleWorld {
                 if let Some(e) = self.get_entity_mut(&owner_id) {
                     e.action_delay_locked = false;
                     e.action_delay_lock_whitelist.clear();
+                    e.action_delay_lock_allow_redirect_decrease = false;
+                    e.action_delay_lock_allow_redirect_increase = false;
                 }
             }
         }
@@ -1060,8 +1272,88 @@ impl BattleWorld {
             self.current_turn_id,
         );
         for uid in expired {
-            self.destroy_modifier_with_lifecycle(uid)?;
+            self.destroy_modifier_with_source(uid, ModifierDeathSource::LifeStep)?;
         }
+        Ok(())
+    }
+
+    /// Official single-loop `ProcessOnLevelTurnEnd` (0x18FCA87C0) combined with
+    /// `TurnBasedModifierInstance::OnTurnEnd` (0xFCE79C0) and `_ModifierLifeStep` (0xFCE73C0):
+    /// forward-iterates `actor_id`'s modifiers, gating dead/unstaged entities on
+    /// `keep_active_when_unstage` (+0x2AD); for each modifier, ticks `TurnEnd` lifetime first
+    /// (destroying with `LifeStep` and immediately invoking `make_limbo_entities_die` if Limbo
+    /// queues are non-empty), then dispatches that modifier's own `OnTurnEnd` callback.
+    pub fn process_on_level_turn_end(
+        &mut self,
+        actor_id: &str,
+        te_ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.modifier_engine
+            .mark_turn_end_ticked(actor_id, self.current_turn_id);
+        let entity_alive = self
+            .get_entity(actor_id)
+            .is_some_and(|e| e.current_hp > 0.0 || e.is_infinite_hp);
+        let uids = self.modifier_engine.get_owner_modifier_uids(actor_id, None);
+        for uid in uids {
+            let (is_active, keep_unstage, should_tick_life) = {
+                let Some(m) = self.modifier_engine.get_modifier(uid) else {
+                    continue;
+                };
+                if m.destroyed || m.state != ModifierState::Active {
+                    continue;
+                }
+                let tick = (m.life_step_moment.is_empty() || m.life_step_moment == "TurnEnd")
+                    && m.life_time.is_some_and(|lt| lt >= 0.0);
+                (true, m.keep_active_when_unstage, tick)
+            };
+            if !is_active || (!entity_alive && !keep_unstage) {
+                continue;
+            }
+            if should_tick_life && !self.modifier_engine.consume_skip_turn_end(uid) {
+                let expired = if let Some(m) = self.modifier_engine.by_uid.get_mut(&uid) {
+                    if let Some(lt) = m.life_time {
+                        let new_lt = lt - 1.0;
+                        m.life_time = Some(new_lt);
+                        new_lt <= 0.0
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if expired {
+                    self.destroy_modifier_with_source(uid, ModifierDeathSource::LifeStep)?;
+                    if !self.pending_limbo_after_dying.is_empty()
+                        || !self.pending_dying_entities.is_empty()
+                    {
+                        self.make_limbo_entities_die()?;
+                    }
+                }
+            }
+            let mctx_info = self.modifier_engine.get_modifier(uid).and_then(|m| {
+                if m.destroyed || m.state != ModifierState::Active {
+                    None
+                } else {
+                    Some((
+                        m.caster_id.clone(),
+                        m.ability_name.clone(),
+                        m.owner_id.clone(),
+                    ))
+                }
+            });
+            if let Some((caster_id, ability_name, owner_id)) = mctx_info {
+                let mut mctx = LazyCell::new(|| {
+                    let mut mctx = te_ctx.clone();
+                    mctx.caster_id = caster_id;
+                    mctx.ability_name = ability_name;
+                    mctx.modifier_owner_id = Some(owner_id);
+                    mctx.modifier_uid = Some(uid);
+                    mctx
+                });
+                self.dispatch_single_modifier_event(uid, "OnTurnEnd", &mut mctx)?;
+            }
+        }
+        self.modifier_engine.destroyed_dyn_cache.clear();
         Ok(())
     }
 
@@ -1179,8 +1471,7 @@ impl BattleWorld {
         let total_dirty = self
             .modifier_engine
             .get_modifier_property_sum(owner_id, "DirtyHPRatio");
-        let cap_ratio = if is_enemy { 1.0 } else { 0.50 };
-        let new_lock = total_dirty.clamp(0.0, cap_ratio);
+        let new_lock = total_dirty.clamp(0.0, 1.0);
         let max_hp = self.calculate_entity_stat(owner_id, StatType::MaxHpPercent, false, None);
         let mut enemy_clamped = false;
         if let Some(e) = self.get_entity_mut(owner_id) {
@@ -1230,13 +1521,13 @@ impl BattleWorld {
         if owner_id.is_empty() || owner_id == "__LEVEL__" || owner_id == "__LIGHT_TEAM__" {
             return;
         }
-        let Some((is_countdown, init_ov)) = self
+        let Some((can_recompute, init_ov)) = self
             .get_entity(owner_id)
-            .map(|e| (e.is_countdown, e.initial_override_base_speed))
+            .map(|e| (e.is_countdown || e.is_battle_event, e.initial_override_base_speed))
         else {
             return;
         };
-        if !is_countdown {
+        if !can_recompute {
             return;
         }
         let stacked = self
@@ -1541,10 +1832,11 @@ impl BattleWorld {
                     None,
                     false,
                     Some(parent_uid),
-                    true,
-                    sub_dyn,
-                    FxHashMap::default(),
-                    &parent_ctx,
+        true,
+        sub_dyn,
+        FxHashMap::default(),
+        false,
+        &parent_ctx,
                 )? {
                     self.modifier_engine.record_sub_modifier_link(
                         parent_uid,
@@ -1614,10 +1906,11 @@ impl BattleWorld {
                     None,
                     false,
                     Some(parent_uid),
-                    sub.is_halo,
-                    dyn_map,
-                    FxHashMap::default(),
-                    parent_ctx,
+        sub.is_halo,
+        dyn_map,
+        FxHashMap::default(),
+        false,
+        parent_ctx,
                 )? {
                     self.modifier_engine.record_sub_modifier_link(
                         parent_uid,
@@ -2150,7 +2443,14 @@ impl BattleWorld {
                             .unwrap_or(false);
                         let fire_enter = !was_in && in_range && !rng.on_enter.is_empty();
                         let fire_exit = !fire_enter && was_in && !in_range && !rng.on_exit.is_empty();
-                        let fire_change = (in_range || rng.trigger_clamped_change) && !rng.on_change.is_empty();
+                        // OnEnterRange takes precedence on the transition from
+                        // outside to inside the range. OnChange is for later
+                        // changes while already inside; firing both on entry
+                        // duplicates callbacks that declare identical tasks
+                        // (e.g. stacking modifiers).
+                        let fire_change = !fire_enter
+                            && (in_range || rng.trigger_clamped_change)
+                            && !rng.on_change.is_empty();
                         if !(fire_enter || fire_exit || fire_change) {
                             continue;
                         }
@@ -2619,6 +2919,7 @@ impl BattleWorld {
                     false,
                     prepared.resolved_dyn.clone(),
                     prepared.custom_strings.clone(),
+                    map.get("LifeStepImmediately").and_then(Value::as_bool).unwrap_or(false),
                     ctx,
                     suspend_lifecycle,
                 )
@@ -2848,10 +3149,11 @@ impl BattleWorld {
                         None,
                         false,
                         None,
-                        false,
-                        dyn_vals.clone(),
-                        cstrings.clone(),
-                        &add_ctx,
+        false,
+        dyn_vals.clone(),
+        cstrings.clone(),
+        false,
+        &add_ctx,
                     )?;
                 }
             }
@@ -2943,8 +3245,71 @@ impl BattleWorld {
             } else {
                 None
             };
+            let property_trace_before = if self.internal_trace.is_enabled() {
+                self.modifier_engine.get_modifier(uid).and_then(|m| {
+                    (!m.destroyed).then(|| {
+                        (
+                            m.owner_id.clone(),
+                            m.name.clone(),
+                            m.properties.get(prop_name).copied(),
+                        )
+                    })
+                })
+            } else {
+                None
+            };
             self.modifier_engine
                 .stack_property(uid, prop_name, val, is_convert, is_refresh);
+            if let Some((owner, modifier, before)) = property_trace_before {
+                let after = self
+                    .modifier_engine
+                    .get_modifier(uid)
+                    .and_then(|m| m.properties.get(prop_name).copied());
+                let (shadow_base, shadow_convert) =
+                    if let Some(link) = crate::vm::verified_dynamic::official_base_convert_link(
+                        prop_name,
+                    ) {
+                        self.modifier_engine.get_modifier(uid).map_or(
+                            (None, None),
+                            |m| {
+                                (
+                                    m.properties.get(link.base_property).copied(),
+                                    m.properties.get(link.convert_property).copied(),
+                                )
+                            },
+                        )
+                    } else {
+                        (None, None)
+                    };
+                let shadow = crate::internal_trace::preview_property_adsorption(
+                    t,
+                    Some(owner.clone()),
+                    &modifier,
+                    uid,
+                    prop_name,
+                    after,
+                    shadow_base,
+                    shadow_convert,
+                );
+                self.internal_trace.record(
+                    self.current_av,
+                    crate::internal_trace::InternalEventKind::PropertyWrite {
+                        site: t.to_string(),
+                        owner: Some(owner),
+                        modifier,
+                        uid,
+                        property: prop_name.to_string(),
+                        requested: val,
+                        is_refresh,
+                        is_convert,
+                        before,
+                        after,
+                    },
+                );
+                if let Some(shadow) = shadow {
+                    self.internal_trace.record(self.current_av, shadow);
+                }
+            }
             if !is_deferred {
                 if let Some(oid) = owner_opt {
                     if prop_name == "DirtyHPRatio" {
@@ -3223,64 +3588,228 @@ impl BattleWorld {
                 .to_string()]
         };
         let mname = str_val(map.get("ModifierName"));
+        let value_type_present = map.contains_key("ValueType");
+        let modify_function_present = map.contains_key("ModifyFunction");
+        let modify_function_is_string = map
+            .get("ModifyFunction")
+            .is_some_and(Value::is_string);
+        let value_present = map.contains_key("Value");
         let mfunc = map
             .get("ModifyFunction")
             .and_then(Value::as_str)
             .unwrap_or("Set");
+        // 4.8.0 verified runtime behavior:
+        // all 5 hotfix gates stayed `0x00` in battle, and omitted `ValueType`
+        // resolved to `ModifierValueType::Count (0)` on both
+        // `MAvatar_Evernight_00_UltraMode_Energy` (`count 4->3->2, layer=0`) and
+        // `MCommon_FastAction` (`operand=1, count 1->1, layer=0`).
         let vtype = map
             .get("ValueType")
             .and_then(Value::as_str)
-            .unwrap_or("Layer");
+            .unwrap_or("Count");
         let def_val = if mfunc == "Add" { -1.0 } else { 0.0 };
         let val = self.eval_dynamic_value(map.get("Value"), ctx, def_val);
+        let lifetime_shadow_op = if !modify_function_present || modify_function_is_string {
+            match mfunc {
+                // PropertyModifyFunction discriminants from r6 metadata.
+                "Set" => Some(1),
+                "Add" => Some(2),
+                "Mul" => Some(3),
+                _ => None,
+            }
+        } else {
+            // A present-but-non-string field is malformed for the shadow;
+            // do not treat it as an omitted constructor-default Set.
+            None
+        };
+        let reference_default_value_type = if value_type_present {
+            vtype.to_string()
+        } else {
+            "Count".to_string()
+        };
+        let reference_default_modify_function = if modify_function_present {
+            mfunc.to_string()
+        } else {
+            "Set".to_string()
+        };
+        let reference_default_value = if value_present { val } else { -1.0 };
         let mut uids_to_modify: Vec<u64> = Vec::new();
         if mname == "ParamModifier" {
             if let Some(cb_uid) = ctx.callback_modifier_uid {
                 uids_to_modify.push(cb_uid);
             }
+        } else if mname.is_empty() {
+            if let Some(u) = ctx.modifier_uid {
+                uids_to_modify.push(u);
+            }
         } else {
             for tid in &targets {
-                if mname.is_empty() {
-                    if let Some(u) = ctx.modifier_uid {
-                        uids_to_modify.push(u);
-                    }
-                } else {
-                    uids_to_modify.extend(
-                        self.modifier_engine
-                            .get_owner_modifier_uids(tid, Some(&mname)),
-                    );
-                }
+                uids_to_modify.extend(
+                    self.modifier_engine
+                        .get_owner_modifier_uids(tid, Some(&mname)),
+                );
             }
         }
         let mut to_destroy: Vec<u64> = Vec::new();
+        let trace_enabled = self.internal_trace.is_enabled();
+        let mut value_trace_events = Vec::new();
+        let mut lifetime_shadow_events = Vec::new();
         for uid in uids_to_modify {
             if let Some(m) = self.modifier_engine.by_uid.get_mut(&uid) {
+                let trace_before = trace_enabled.then(|| {
+                    (
+                        m.owner_id.clone(),
+                        m.name.clone(),
+                        m.layer,
+                        m.life_time,
+                    )
+                });
+                let mut destroy_requested = false;
                 if vtype == "LifeTime" {
-                    match mfunc {
-                        "Add" => m.life_time = Some(m.life_time.unwrap_or(0.0) + val),
-                        "Sub" | "Minus" => {
-                            m.life_time = Some((m.life_time.unwrap_or(0.0) - val).max(0.0))
+                    if let Some(cur) = m.life_time {
+                        match mfunc {
+                            "Add" => {
+                                let next = cur + val;
+                                m.life_time = Some(next);
+                                if next <= 0.0 {
+                                    to_destroy.push(uid);
+                                    destroy_requested = true;
+                                }
+                            }
+                            "Sub" | "Minus" => {
+                                let next = (cur - val).max(0.0);
+                                m.life_time = Some(next);
+                                if next <= 0.0 {
+                                    to_destroy.push(uid);
+                                    destroy_requested = true;
+                                }
+                            }
+                            "Mul" => {
+                                let next = cur * val;
+                                m.life_time = Some(next);
+                                if next <= 0.0 {
+                                    to_destroy.push(uid);
+                                    destroy_requested = true;
+                                }
+                            }
+                            _ => {
+                                if val < 0.0 {
+                                    m.life_time = None;
+                                } else {
+                                    m.life_time = Some(val);
+                                    if val <= 0.0 {
+                                        to_destroy.push(uid);
+                                        destroy_requested = true;
+                                    }
+                                }
+                            }
                         }
-                        _ => m.life_time = if val < 0.0 { None } else { Some(val) },
+                    }
+                } else if vtype == "Count" {
+                    // Official `ModifierValueType::Count = 0` (`BaseModifierInstance._Count +0x80`):
+                    // clamp to `max(0, new)` and destroy with `CountZero (9)` whenever `<= 0`
+                    // without `RetainCountZero (0x3F)`, regardless of `ModifyFunction`.
+                    let cur_count = if m.count >= 0 { m.count } else { m.layer };
+                    let new_count = match mfunc {
+                        "Add" => (cur_count as f64 + val).round().max(0.0) as i32,
+                        "Sub" | "Minus" => (cur_count as f64 - val).round().max(0.0) as i32,
+                        "Mul" => (cur_count as f64 * val).round().max(0.0) as i32,
+                        _ => val.round().max(0.0) as i32,
+                    };
+                    m.count = new_count;
+                    m.layer = new_count;
+                    if m.count <= 0 && !m.behavior_flags.contains("RetainCountZero") {
+                        to_destroy.push(uid);
+                        destroy_requested = true;
                     }
                 } else if vtype == "Layer" {
+                    // Official `ModifierValueType::Layer = 1` (`TurnBasedModifierInstance._Layer +0x250`):
+                    // updating Layer to 0 does NOT trigger `Destroy(CountZero = 9)`.
                     let new_layer = match mfunc {
                         "Add" => (m.layer as f64 + val).round().max(0.0) as i32,
                         "Sub" | "Minus" => (m.layer as f64 - val).round().max(0.0) as i32,
+                        "Mul" => (m.layer as f64 * val).round().max(0.0) as i32,
                         _ => val.round().max(0.0) as i32,
                     };
                     m.layer = new_layer;
-                    if mfunc != "Set"
-                        && m.layer <= 0
-                        && !m.behavior_flags.contains("RetainCountZero")
-                    {
-                        to_destroy.push(uid);
+                }
+                if let Some((owner, modifier, before_layer, before_life_time)) = trace_before {
+                    if value_type_present && value_present && vtype == "LifeTime" {
+                        if let Some(op_type) = lifetime_shadow_op {
+                            if let Some(shadow) =
+                                crate::vm::verified_modifier::shadow_explicit_lifetime_set(
+                                    before_life_time,
+                                    val,
+                                    op_type,
+                                    m.life_time,
+                                    destroy_requested,
+                                )
+                            {
+                                lifetime_shadow_events.push(
+                                    crate::internal_trace::InternalEventKind::ModifierValueSetLifetimeShadow {
+                                        site: "task.SetModifierValue".to_string(),
+                                        owner: owner.clone(),
+                                        modifier: modifier.clone(),
+                                        uid,
+                                        modify_function: mfunc.to_string(),
+                                        modify_function_present,
+                                        requested: val,
+                                        before_life_time,
+                                        legacy_after_life_time: m.life_time,
+                                        legacy_destroy_requested: destroy_requested,
+                                        modeled_before_current_life: shadow.before_current_life,
+                                        modeled_before_init_life_time: shadow.before_init_life_time,
+                                        modeled_operand: shadow.operand,
+                                        modeled_after_current_life: shadow.after_current_life,
+                                        modeled_after_init_life_time: shadow.after_init_life_time,
+                                        modeled_after_life_time: shadow.modeled_after_life_time,
+                                        modeled_value_change_notifications: shadow
+                                            .modeled_value_change_notifications,
+                                        modeled_remove_requests: shadow.modeled_remove_requests,
+                                        value_matched: shadow.value_matched,
+                                        destroy_matched: shadow.destroy_matched,
+                                        matched: shadow.matched,
+                                    },
+                                );
+                            }
+                        }
                     }
+                    value_trace_events.push(crate::internal_trace::InternalEventKind::ModifierValueSet {
+                        site: "task.SetModifierValue".to_string(),
+                        owner,
+                        modifier,
+                        uid,
+                        value_type: vtype.to_string(),
+                        modify_function: mfunc.to_string(),
+                        requested: val,
+                        before_layer,
+                        after_layer: m.layer,
+                        before_life_time,
+                        after_life_time: m.life_time,
+                        destroy_requested,
+                        config_value_type_present: value_type_present,
+                        config_modify_function_present: modify_function_present,
+                        config_value_present: value_present,
+                        reference_default_value_type: reference_default_value_type.clone(),
+                        reference_default_modify_function: reference_default_modify_function.clone(),
+                        reference_default_value,
+                    });
                 }
             }
         }
+        for event in value_trace_events {
+            self.internal_trace.record(self.current_av, event);
+        }
+        for event in lifetime_shadow_events {
+            self.internal_trace.record(self.current_av, event);
+        }
+        let destroy_source = if vtype == "LifeTime" {
+            ModifierDeathSource::LifeStep
+        } else {
+            ModifierDeathSource::CountZero
+        };
         for uid in to_destroy {
-            self.destroy_modifier_with_lifecycle(uid)?;
+            self.destroy_modifier_with_source(uid, destroy_source)?;
         }
         Ok(())
     }

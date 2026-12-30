@@ -5,24 +5,11 @@
 //! - 4 stack policies (`Replace`, `Refresh`, `Stack`, `Independent`)
 //! - Parent-child status linkage with iterative BFS transitive closure removal
 //! - Bitflag `StatusTagMask` for zero-allocation tag filtering in hot loops
-//! - Exact `calculate_stat` formula + `snap_break_effect` (0.1% grid within ±1e-4)
+//! - `calculate_stat` formula (BreakEffect/Elation plain adsorption is performed once in the unified BattleWorld / ModifierEngine ledger)
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-
-pub const BREAK_EFFECT_SNAP_TOL: f64 = 1e-4;
-
-/// Exact parity with `simulator/status.py::snap_break_effect`.
-#[inline]
-pub fn snap_break_effect(val: f64) -> f64 {
-    let nearest = (val * 1000.0).round_ties_even() / 1000.0;
-    if (val - nearest).abs() < BREAK_EFFECT_SNAP_TOL {
-        nearest
-    } else {
-        val
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
@@ -535,7 +522,6 @@ impl StatusManager {
         white_base: f64,
         exclude_tags: StatusTagMask,
         category: Option<StatusCategory>,
-        snap: bool,
         vm_extra: (f64, f64),
     ) -> f64 {
         let mut flat_sum = vm_extra.0;
@@ -584,7 +570,7 @@ impl StatusManager {
                         match m.op {
                             ModifierOp::Percent => pct_sum += total,
                             ModifierOp::Add => {
-                                if total > 1.0 {
+                                if total.abs() > 1.0 {
                                     flat_sum += total;
                                 } else {
                                     pct_sum += total;
@@ -609,14 +595,7 @@ impl StatusManager {
             let eff_base = if white_base > 0.0 { white_base } else { base_val };
             base_val + (eff_base * pct_sum) + flat_sum
         } else if stat_type.is_additive() {
-            let val = base_val + flat_sum + pct_sum;
-            if snap
-                && stat_type == StatType::BreakEffect
-                && !exclude_tags.contains_any(StatusTagMask(StatusTagMask::EXCLUDE_FROM_STAT_TRANSFERS))
-            {
-                return snap_break_effect(val);
-            }
-            val
+            base_val + flat_sum + pct_sum
         } else {
             (base_val + flat_sum) * (1.0 + pct_sum)
         }
@@ -687,7 +666,6 @@ mod tests {
             1200.0,
             StatusTagMask::NONE,
             None,
-            true,
             (0.0, 0.0),
         );
         assert!((atk - 3100.0).abs() < 1e-9);
@@ -697,11 +675,5 @@ mod tests {
         assert_eq!(expired.len(), 2);
         assert!(!mgr.has_status("Robin", "HostAura"));
         assert!(!mgr.has_status("DPS", "ChildBuff"));
-    }
-
-    #[test]
-    fn test_break_effect_snap() {
-        assert_eq!(snap_break_effect(1.23405), 1.234);
-        assert_eq!(snap_break_effect(1.2345), 1.2345);
     }
 }

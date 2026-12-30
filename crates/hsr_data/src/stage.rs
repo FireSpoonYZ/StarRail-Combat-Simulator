@@ -3049,8 +3049,7 @@ pub fn collect_monster_blueprint_extras(
             }
             let stype = sk_cfg.get("SkillType").and_then(Value::as_str).unwrap_or("");
             let utype = sk_cfg.get("UseType").and_then(Value::as_str).unwrap_or("");
-            let sname = sk_cfg.get("Name").and_then(Value::as_str).unwrap_or("");
-            if stype == "Passive" || utype == "Passive" || sname.starts_with("PassiveSkill") {
+            if stype == "Passive" || utype == "Passive" {
                 if !passive_starts.contains(&entry.to_string()) {
                     passive_starts.push(entry.to_string());
                 }
@@ -3407,5 +3406,46 @@ mod tests {
         let (_, _, dyns) = collect_monster_blueprint_extras(&mut tables, king).unwrap();
         assert_eq!(dyns[&-2072376638], 4.5); // Skill09[1] after 503501202 override
         assert_eq!(dyns[&-1083274558], 50.0); // Skill10[2]
+    }
+
+    #[test]
+    fn test_passive_start_abilities_excludes_active_skills_named_passiveskill() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("data")
+            .join("TurnBasedGameData");
+        if !root.join("ExcelOutput").is_dir() {
+            return;
+        }
+        let mut loader = crate::GameDataLoader::new(&root);
+        let stage = loader.load_stage(1052086).unwrap();
+        let boss = &stage.waves[0].monsters[0];
+        let (_cfg, passive_starts, _dyns) =
+            collect_monster_blueprint_extras(&mut loader.tables, boss).unwrap();
+        assert!(
+            passive_starts
+                .iter()
+                .any(|a| a == "Monster_W4_IronTombCore_00_PassiveSkillInitiate"),
+            "expected PassiveSkillInitiate in {passive_starts:?}"
+        );
+        assert!(
+            !passive_starts
+                .iter()
+                .any(|a| a == "Monster_W4_IronTombCore_00_PassiveSkill_Insert"),
+            "active Skill named PassiveSkillInsert must not auto-start: {passive_starts:?}"
+        );
+        let part = stage.waves[0]
+            .summon_monsters
+            .get(&4032060)
+            .expect("missing body part 4032060");
+        let (_pcfg, part_passives, _pdyns) =
+            collect_monster_blueprint_extras(&mut loader.tables, part).unwrap();
+        assert!(
+            !part_passives
+                .iter()
+                .any(|a| a == "Monster_W4_IronTombCorePart_00_PassiveSkill02_Insert"),
+            "active Skill named PassiveSkill02 must not auto-start: {part_passives:?}"
+        );
     }
 }

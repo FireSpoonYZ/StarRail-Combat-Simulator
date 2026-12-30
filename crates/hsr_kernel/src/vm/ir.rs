@@ -354,6 +354,7 @@ pub struct ModifierDef {
     pub layer_add_when_stack: Option<DynamicFloatSpec>,
     pub life_time: Option<DynamicFloatSpec>,
     pub life_step_moment: String,
+    pub life_step_immediately: bool,
     pub behavior_flags: FxHashSet<String>,
     pub target_select_restrict: Option<Value>,
     pub target_select_restrict_type: String,
@@ -390,6 +391,7 @@ impl Default for ModifierDef {
             layer_add_when_stack: None,
             life_time: None,
             life_step_moment: "TurnEnd".to_string(),
+            life_step_immediately: false,
             behavior_flags: FxHashSet::default(),
             target_select_restrict: None,
             target_select_restrict_type: String::new(),
@@ -533,6 +535,9 @@ impl ModifierDef {
         if let Some(kind) = map.get("TargetSelectRestrictType").and_then(Value::as_str) {
             def.target_select_restrict_type = kind.to_owned();
         }
+        if let Some(lsm) = map.get("LifeStepImmediately").and_then(Value::as_bool) {
+            def.life_step_immediately = lsm;
+        }
         if let Some(Value::Array(flags)) = map.get("BehaviorFlagList") {
             for f in flags {
                 if let Some(s) = f.as_str() {
@@ -584,6 +589,13 @@ impl ModifierDef {
                                     ("MMonster_W5_Gluttony_00_Part2_Game", 598450421 | -2143069028) => {
                                         def.default_dynamic_floats.push((fh, 0.0))
                                     }
+                                    // MDF_SummonFlag: callers either omit it to arm the
+                                    // summon callback or explicitly SetModifierDynamicValue
+                                    // to 1 when re-arming a consumed modifier.
+                                    (_, 1879627559) => def.default_dynamic_floats.push((fh, 1.0)),
+                                    // MDF_FastAction_Turns (`MCommon_FastAction`): 4.8.0 runtime probe
+                                    // confirmed initial value 1.0 (`SetModifierValue` operand = 1 - 0 = 1).
+                                    (_, -1040746489) => def.default_dynamic_floats.push((fh, 1.0)),
                                     _ => {}
                                 }
                             }

@@ -376,6 +376,29 @@ impl BattleWorld {
         if let Some(e) = self.get_entity_mut(dead_tid) {
             e.listen_die_dispatched = true;
         }
+        let owned_parts: Vec<String> = self
+            .entities
+            .iter()
+            .filter(|e| {
+                e.is_body_part
+                    && e.body_part_owner.as_deref() == Some(dead_tid)
+                    && (e.current_hp > 0.0 || !e.is_unselectable)
+            })
+            .map(|e| e.name.clone())
+            .collect();
+        let owned_parts_any = !owned_parts.is_empty();
+        for part_name in owned_parts {
+            if let Some(pe) = self.get_entity_mut(&part_name) {
+                pe.current_hp = 0.0;
+                pe.is_unselectable = true;
+            }
+            self.ready_queue.retain(|n| n != &part_name);
+            self.natural_due_names.remove(&part_name);
+            self.destroy_all_modifiers_with_lifecycle(&part_name)?;
+        }
+        if owned_parts_any {
+            self.sync_views();
+        }
         let (dead_is_enemy, dead_is_memosprite, dead_master) = self
             .get_entity(dead_tid)
             .map(|e| (e.is_enemy, e.is_memosprite, e.master_name.clone().unwrap_or_default()))
@@ -464,6 +487,34 @@ impl BattleWorld {
                 .is_some_and(|e| e.current_hp <= 0.0 && !e.is_infinite_hp && !e.in_deathrattle_limbo);
             if still_dead {
                 self.destroy_all_modifiers_with_lifecycle(&dead_tid)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Official `_MakeLimboEntitiesDie` (RVA 0xFCC2F10) re-entrancy wrapper:
+    /// guards with `in_make_limbo_die` (+0x38E) and loops while
+    /// `limbo_die_rerun_requested` (+0x2A8) is set.
+    pub(crate) fn make_limbo_entities_die(&mut self) -> Result<(), String> {
+        if self.in_make_limbo_die {
+            self.limbo_die_rerun_requested = true;
+            return Ok(());
+        }
+        loop {
+            self.in_make_limbo_die = true;
+            self.limbo_die_rerun_requested = false;
+            let res = (|| -> Result<(), String> {
+                self.flush_pending_limbo()?;
+                if !self.pending_dying_entities.is_empty() {
+                    let mut finalized = Vec::new();
+                    self.drain_dying_entities(&mut finalized)?;
+                }
+                Ok(())
+            })();
+            self.in_make_limbo_die = false;
+            res?;
+            if !self.limbo_die_rerun_requested {
+                break;
             }
         }
         Ok(())

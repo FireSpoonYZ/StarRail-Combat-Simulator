@@ -93,6 +93,7 @@ impl ListenerTail {
             self.guard.map(|(_, tag)| tag),
             false,
             None,
+            None,
             false,
             true,
         )?;
@@ -145,6 +146,7 @@ impl BattleWorld {
         ctx: &mut ExecutionContext,
         tag: Option<u8>,
         phase1: bool,
+        attacked_owner: Option<&str>,
         mut dispatched: Option<&mut Vec<(u64, usize)>>,
         skip_dispatched: bool,
         can_suspend: bool,
@@ -168,6 +170,9 @@ impl BattleWorld {
             let Some(listener) = self.modifier_engine.get_modifier(cb.mod_uid) else {
                 continue;
             };
+            if attacked_owner == Some(listener.owner_id.as_str()) && listener.caster_id != listener.owner_id {
+                continue;
+            }
             scope.enter(
                 ctx,
                 listener,
@@ -254,7 +259,7 @@ impl BattleWorld {
         name: &str,
         reference: &str,
         ability: &str,
-        callback: impl FnOnce() -> &'a ExecutionContext,
+        callback: impl Fn() -> &'a ExecutionContext,
         outcome: &AddModifierOutcome,
         mut result: RunResult,
     ) -> RunResult {
@@ -279,9 +284,72 @@ impl BattleWorld {
         if self.apc_defer_depth == 0 || outcome.is_transient_replace_dip {
             self.flush_dirty_apc()?;
         }
-        self.attach_sub_modifiers(outcome.uid, name, reference, ability, callback)?;
+        self.attach_sub_modifiers(outcome.uid, name, reference, ability, &callback)?;
         if outcome.is_new {
             self.init_dynamic_value_ranges(outcome.uid)?;
+        }
+        if !matches!(owner, "__LEVEL__" | "__LIGHT_TEAM__")
+            && self
+                .modifier_engine
+                .get_modifier(outcome.uid)
+                .is_some_and(|m| m.behavior_flags.contains("501"))
+        {
+            let to_clear: Vec<u64> = self
+                .modifier_engine
+                .get_owner_modifier_uids(owner, None)
+                .into_iter()
+                .filter(|&uid| {
+                    uid != outcome.uid
+                        && self.modifier_engine.get_modifier(uid).is_some_and(|m| {
+                            !m.destroyed
+                                && (m.behavior_flags.contains("STAT_CTRL")
+                                    || m.behavior_flags.contains("DisableAction"))
+                                && !m.behavior_flags.contains("STAT_ForceControl")
+                        })
+                })
+                .collect();
+            for rem_uid in to_clear {
+                let need_dispel_event = self
+                    .modifier_engine
+                    .has_event_listeners("OnModifierDispel", Some(owner))
+                    || self
+                        .modifier_engine
+                        .has_event_listeners("OnListenModifierDispel", None);
+                let dispel_meta = if need_dispel_event {
+                    self.modifier_engine.get_modifier(rem_uid).map(|m| {
+                        (
+                            m.name.clone(),
+                            m.behavior_flags.iter().cloned().collect::<Vec<_>>(),
+                            m.status_type.clone(),
+                        )
+                    })
+                } else {
+                    None
+                };
+                self.destroy_modifier_with_lifecycle(rem_uid)?;
+                if let Some((mod_name, mod_flags, mod_status)) = dispel_meta {
+                    let ctx = callback();
+                    let mut dispel_ctx = ExecutionContext::new(&ctx.caster_id, &ctx.ability_name);
+                    dispel_ctx.param_entity_id = Some(owner.to_string());
+                    dispel_ctx.param_entity2_id = Some(ctx.caster_id.clone());
+                    dispel_ctx.callback_modifier_name = mod_name;
+                    dispel_ctx.callback_behavior_flags = mod_flags;
+                    dispel_ctx.callback_status_type = mod_status;
+                    dispel_ctx.callback_modifier_uid = Some(rem_uid);
+                    self.dispatch_event_ex(
+                        "OnModifierDispel",
+                        Some(owner),
+                        None,
+                        &mut dispel_ctx,
+                    )?;
+                    self.dispatch_event_ex(
+                        "OnListenModifierDispel",
+                        None,
+                        None,
+                        &mut dispel_ctx,
+                    )?;
+                }
+            }
         }
         Ok(())
     }

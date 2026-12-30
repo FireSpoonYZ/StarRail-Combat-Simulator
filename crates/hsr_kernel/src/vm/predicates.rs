@@ -751,6 +751,9 @@ pub trait PredicateWorld: TargetWorld {
     fn skill_effect_is_damaging(&self, _entity_id: &str, _skill: &str) -> bool {
         false
     }
+    fn skill_is_dynamic_target(&self, _entity_id: &str, _skill: &str) -> bool {
+        false
+    }
     fn has_infinite_monster_wave_left(&self) -> bool {
         false
     }
@@ -1708,7 +1711,15 @@ fn eval_predicate_map_inner(
                     if let Some(matches) = e.matches_revivable_mask(mask) {
                         return matches;
                     }
-                    let alive = e.is_alive()
+                    // `Bit_Alive` means positive/effective HP, not merely a
+                    // selectable deathrattle target. Limbo states only enter
+                    // the alive class when the mask explicitly permits them
+                    // (Alive|Limbo / Dying / Limbo); this lets fallback loops
+                    // distinguish "all targets are in limbo" from real alive
+                    // targets. Target selection itself still uses view.is_alive.
+                    let hp_alive = !e.vm_limbo_pending
+                        && (e.current_hp > 0.0 || e.is_infinite_hp || e.in_servant_init);
+                    let alive = hp_alive
                         || (allow_limbo && (e.in_deathrattle_limbo || e.vm_limbo_pending));
                     want_dead != alive
                 })
@@ -3387,7 +3398,17 @@ fn eval_predicate_rare(
         }
 
         // Body-part / gender headless-simulation deterministic predicates
-        "ByIsBodyPart" | "ByIsBodyPartClientOnly" | "ByHeroGender" => Ok(false),
+        "ByIsBodyPart" => {
+            let targets = if let Some(tt) = pred.get("TargetType") {
+                resolve_target_type(world, Some(tt), ctx)
+            } else {
+                vec![ctx.caster_id.clone()]
+            };
+            Ok(targets
+                .iter()
+                .any(|t| world.get_entity(t).is_some_and(|e| e.is_body_part)))
+        }
+        "ByIsBodyPartClientOnly" | "ByHeroGender" => Ok(false),
 
         "ByIsEnemy" => {
             let ta = resolve_target_type(world, pred.get("TargetTypeA"), ctx);
@@ -3441,7 +3462,25 @@ fn eval_predicate_rare(
                 _ => false,
             };
             if is_dyn {
-                return Ok(!ctx.skill_target_ids.is_empty());
+                let actor = {
+                    let cur = world.current_skill_actor();
+                    if !cur.is_empty() {
+                        cur
+                    } else {
+                        ctx.param_entity_id
+                            .as_deref()
+                            .unwrap_or(&ctx.caster_id)
+                    }
+                };
+                let skill = {
+                    let cur = world.current_skill_name();
+                    if !cur.is_empty() {
+                        cur
+                    } else {
+                        &ctx.ability_name
+                    }
+                };
+                return Ok(world.skill_is_dynamic_target(actor, skill));
             }
             let want = pred.get("TargetType").and_then(Value::as_str).unwrap_or("");
             Ok(!want.is_empty() && ctx.current_skill_type == want)
@@ -3511,12 +3550,25 @@ fn eval_predicate_rare(
             Ok(res)
         }
 
+        "ByIsBodyPartOwner" => {
+            let targets = if let Some(tt) = pred.get("TargetType") {
+                resolve_target_type(world, Some(tt), ctx)
+            } else {
+                vec![ctx.caster_id.clone()]
+            };
+            Ok(targets.iter().any(|t| {
+                world
+                    .entities()
+                    .iter()
+                    .any(|e| e.is_body_part && e.body_part_owner.as_deref() == Some(t.as_str()))
+            }))
+        }
+
         "ByLocalWin"
         | "ByCompareSpecialAvatarType"
         | "ByCheckCharacterFly"
         | "ByCompareSkillBPChangePreview"
         | "ByHasStanceWeakPreview"
-        | "ByIsBodyPartOwner"
         | "ByAnimStateLogicType"
         | "JCBAIKOADID" => Ok(false),
 

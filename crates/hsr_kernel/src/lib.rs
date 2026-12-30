@@ -16,6 +16,8 @@ pub mod damage;
 pub mod diag;
 pub mod entity;
 pub mod expr;
+pub mod internal_trace;
+pub mod internal_trace_diff;
 pub mod priority_table;
 pub mod replay;
 pub mod scheduler;
