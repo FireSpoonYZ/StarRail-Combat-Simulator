@@ -16,20 +16,23 @@ use hsr_kernel::{
 use std::{collections::HashMap, path::PathBuf};
 
 fn fork_enemy_targets(parent: &mut Session<'_>, point: &RandomPoint) {
-    assert_eq!(parent.prefix().len(), 261);
-    let action = match point.cursor {
-        2834 => 263,
-        2836 => 264,
+    const KING: &str = "Monster_503501202";
+    let allies = ["UID_1506", "UID_1501", "UID_1511", "UID_1503"];
+    let expected: &[&str] = match point.cursor {
+        386 | 1518 => &["UID_1506"], // AI preselection before the cup draw
+        3547 => &[KING],             // FriendSelect
+        385 | 1517 | 2348 | 2349 | 3501 | 3608 => &allies, // Group lock-on
+        2102 | 2104 | 3176 | 3179 => &allies, // Two shooting games
         _ => panic!("unexpected enemy target {point:?}"),
     };
-    assert_eq!(parent.snapshot().action, action);
+    let action = parent.snapshot().action;
+    assert_eq!(point.id.actor, KING);
     let before = parent.trace();
-    assert_eq!(before.turns.last().unwrap().action_seq, action - 1);
     assert_eq!(before.random.len() as u64, point.cursor);
     let pool: Vec<_> = point.candidates.iter().map(|c| c.value.as_str()).collect();
-    assert_eq!(pool, ["UID_1506", "UID_1501", "UID_1511", "UID_1503"]);
+    assert_eq!(pool, expected);
     for (i, candidate) in point.candidates.iter().enumerate() {
-        assert_eq!(candidate.probability, 0.25);
+        assert_eq!(candidate.probability, 1.0 / expected.len() as f64);
         let mut branch = parent.fork();
         let choice = &candidate.value;
         assert_eq!(branch.resolve_random(&point.id, Some(choice)), Ok(None));
@@ -40,46 +43,84 @@ fn fork_enemy_targets(parent: &mut Session<'_>, point: &RandomPoint) {
         let draw = trace.random.last().unwrap();
         assert_eq!(draw.id, point.id);
         assert_eq!((draw.selected, draw.source), (i, RandomSource::Forced));
-        if action == 263 {
-            // Skill06 hits the chosen ally before its next bullet roll, not before targeting.
-            let Boundary::Chance(bullet) = next else {
-                panic!("expected a bullet roll")
-            };
-            assert_eq!(
-                (bullet.cursor, bullet.id.kind),
-                (2835, RandomKind::RandomConfig)
-            );
-            assert_eq!(trace.turns.len(), before.turns.len());
-            assert_eq!(trace.damage.len(), before.damage.len() + 1);
-            assert_eq!(trace.damage.last().unwrap().target, *choice);
-        } else {
-            // Skill07 marks one ally for the first game and opens the event, without a hit.
-            let Boundary::Decision(d) = next else {
-                panic!("expected a shoot decision")
-            };
-            assert_eq!(d.anchor.actor, "BattleEvent_20042");
-            assert_eq!(d.anchor.action, 265);
-            assert_eq!(trace.turns.len(), before.turns.len() + 2);
-            assert_eq!(trace.damage.len(), before.damage.len());
-            let marked: Vec<_> = branch
-                .snapshot()
-                .modifiers
-                .into_iter()
-                .filter(|m| m.name == "MMonster_W5_Gluttony_00_Part2_Game_Target_Status")
-                .map(|m| m.owner)
-                .collect();
-            assert_eq!(marked, [choice.as_str()]);
+        let hits = &trace.damage[before.damage.len()..];
+        match point.id.ability.as_str() {
+            "Monster_W5_Gluttony_00_Skill03_Phase01" => {
+                assert_eq!(expected, ["UID_1506"]);
+                let Boundary::Chance(cup) = next else {
+                    panic!("expected a cup draw")
+                };
+                assert_eq!(
+                    (cup.cursor, cup.id.kind),
+                    (point.cursor + 1, RandomKind::RandomConfig)
+                );
+                assert!(hits.is_empty());
+            }
+            "Monster_W5_Gluttony_01_Skill02_Phase01" => {
+                assert_eq!(expected, [KING]);
+                assert!(hits.is_empty());
+            }
+            "Monster_W5_Gluttony_00_Skill06_Phase01" => {
+                let location = (parent.prefix().len(), action, point.cursor);
+                assert!(matches!(location, (195, 200, 2102) | (277, 278, 3176)));
+                assert_eq!(before.turns.last().unwrap().action_seq, action - 1);
+                // Skill06 hits the chosen ally before its next bullet roll, not before targeting.
+                let Boundary::Chance(bullet) = next else {
+                    panic!("expected a bullet roll")
+                };
+                assert_eq!(
+                    (bullet.cursor, bullet.id.kind),
+                    (point.cursor + 1, RandomKind::RandomConfig)
+                );
+                assert_eq!(trace.turns.len(), before.turns.len());
+                assert_eq!(trace.damage.len(), before.damage.len() + 1);
+                assert_eq!(trace.damage.last().unwrap().target, *choice);
+            }
+            "Monster_W5_Gluttony_00_Skill07_Phase01" => {
+                let location = (parent.prefix().len(), action, point.cursor);
+                assert!(matches!(location, (195, 202, 2104) | (277, 279, 3179)));
+                assert_eq!(before.turns.last().unwrap().action_seq, action - 1);
+                let Boundary::Decision(d) = next else {
+                    panic!("expected a shoot decision")
+                };
+                assert_eq!(d.anchor.actor, "BattleEvent_20042");
+                assert_eq!(d.anchor.action, action + 1);
+                assert_eq!(trace.turns.len(), before.turns.len() + 2);
+                assert_eq!(trace.damage.len(), before.damage.len());
+                let marked: Vec<_> = branch
+                    .snapshot()
+                    .modifiers
+                    .into_iter()
+                    .filter(|m| m.name == "MMonster_W5_Gluttony_00_Part2_Game_Target_Status")
+                    .map(|m| m.owner)
+                    .collect();
+                if action == 202 {
+                    assert_eq!(marked, [choice.as_str()]);
+                } else {
+                    // Skill07 consumes Part2_FirstGame on the first cast, then targets AllEnemy.
+                    assert_eq!(marked, pool);
+                }
+            }
+            _ => {
+                // A group skill still hits all allies, regardless of its lock-on draw.
+                assert_eq!(expected, allies);
+                for ally in allies {
+                    assert!(
+                        hits.iter()
+                            .any(|h| h.actor == KING && h.target == ally && !h.is_dot),
+                        "missing {ally} at cursor {}",
+                        point.cursor
+                    );
+                }
+            }
         }
     }
+    let illegal = if expected == [KING] { "UID_1506" } else { KING };
     assert!(matches!(
-        parent.resolve_random(&point.id, Some("Monster_503501202")),
+        parent.resolve_random(&point.id, Some(illegal)),
         Err(Reject::Illegal(_))
     ));
     assert_eq!(parent.advance(), Boundary::Chance(point.clone()));
-    println!(
-        "{} cursor {}: four target forks, parent unchanged",
-        point.id.ability, point.cursor
-    );
 }
 
 fn draw_counts(points: &[RandomPoint]) -> HashMap<RandomKind, usize> {
@@ -91,15 +132,21 @@ fn draw_counts(points: &[RandomPoint]) -> HashMap<RandomKind, usize> {
     counts
 }
 
-fn check_peak_draws(points: &[RandomPoint], configs: usize, chances: usize) {
+fn check_peak_draws(
+    points: &[RandomPoint],
+    crits: usize,
+    configs: usize,
+    chances: usize,
+    targets: usize,
+) {
     assert_eq!(
         draw_counts(points),
         HashMap::from([
-            (RandomKind::Bounce, 3128),
-            (RandomKind::Crit, 54),
+            (RandomKind::Bounce, 3037),
+            (RandomKind::Crit, crits),
             (RandomKind::RandomConfig, configs),
             (RandomKind::ByRandomChance, chances),
-            (RandomKind::EnemyTarget, 2),
+            (RandomKind::EnemyTarget, targets),
         ])
     );
 }
@@ -187,10 +234,10 @@ fn submit_wait_or_basic(session: &mut Session<'_>, d: Decision) {
 
 #[test]
 #[ignore = "requires fixed 4.8.0 battle data and a large test stack"]
-fn peak_431_steps_pause_every_draw_and_resume_to_the_native_verdict() {
+fn peak_437_steps_pause_every_draw_and_resume_to_the_native_verdict() {
     let (mut loader, config) = fixture();
-    let steps = axis_sources::peak_verdict();
-    assert_eq!(steps.len(), 431);
+    let steps = axis_sources::peak_current_verdict();
+    assert_eq!(steps.len(), 437);
     let mut session = pause_every_draw(&config, &mut loader, 71);
     let mut points = Vec::new();
     let score = loop {
@@ -199,12 +246,12 @@ fn peak_431_steps_pause_every_draw_and_resume_to_the_native_verdict() {
                 let n = session.prefix().len();
                 let step = &steps[n];
                 assert_eq!(d.anchor, step.anchor);
-                if n == 327 {
+                if n == 317 {
                     assert_eq!(
                         (d.anchor.turn, d.anchor.action, points.len()),
-                        (41, 332, 3578)
+                        (40, 328, 3498)
                     );
-                    check_peak_draws(&points, 233, 161);
+                    check_peak_draws(&points, 51, 241, 159, 10);
                 }
                 session.submit(step).unwrap();
             }
@@ -224,13 +271,25 @@ fn peak_431_steps_pause_every_draw_and_resume_to_the_native_verdict() {
         }
     };
     assert_eq!(session.prefix(), steps);
-    check_peak_draws(&points, 312, 213);
+    check_peak_draws(&points, 54, 325, 216, 13);
+    let hsr_kernel::stage::modes::ModeScore::Peak(peak) = &score else {
+        panic!("expected Peak")
+    };
+    assert_eq!((peak.cycles, peak.hard_target), (1, Some(true)));
+    assert!(peak.avatar_deaths.is_empty());
     let (review, direct) = replay_axis(&config, &mut loader, &steps, 71);
     assert_eq!(review.consumed, steps.len());
     assert_eq!(review.outcome, Outcome::Victory(score));
     let direct = direct.unwrap();
     let trace = assert_same_battle(&session, &direct, &points);
-    assert_eq!(trace.auto_ultras.len(), 1);
+    assert_eq!(
+        (
+            trace.damage.len(),
+            trace.turns.len(),
+            trace.auto_ultras.len()
+        ),
+        (5890, 443, 2)
+    );
     println!(
         "{} steps, {} draws, {} hits, {} actions, {:?}",
         steps.len(),
@@ -243,7 +302,38 @@ fn peak_431_steps_pause_every_draw_and_resume_to_the_native_verdict() {
 
 #[test]
 #[ignore = "requires fixed 4.8.0 battle data and a large test stack"]
-fn knight_30512012_pauses_on_retarget_and_modifier_chance_until_timeout() {
+fn peak_431_old_left_cup_cannot_reuse_the_rescue_anchor() {
+    let (mut loader, config) = fixture();
+    let old = axis_sources::peak_verdict();
+    assert_eq!(old.len(), 431);
+    let (review, session) = replay_axis(&config, &mut loader, &old, 71);
+    assert_eq!(review.consumed, 35);
+    let expected = &old[35].anchor;
+    assert_eq!(expected.action, 43);
+    assert_eq!(
+        review.outcome,
+        Outcome::WrongAnchor {
+            expected: expected.clone(),
+            actual: hsr_kernel::simulator::strict::Anchor {
+                action: 42,
+                ..expected.clone()
+            },
+        }
+    );
+    let session = session.unwrap();
+    let trace = session.trace();
+    assert_eq!((trace.random.len(), trace.damage.len()), (408, 522));
+    assert_eq!(trace.random[387].id.kind, RandomKind::RandomConfig);
+    assert_eq!(
+        (trace.random[387].selected, trace.random[387].source),
+        (1, RandomSource::Natural)
+    );
+}
+
+fn with_knight_30512012<F>(check: F)
+where
+    F: FnOnce(&Session<'_>, &hsr_kernel::axis::session::Trace<'_>, &[RandomPoint], &Outcome),
+{
     let (mut loader, mut config) = fixture();
     config.stage_id = 30512012;
     config.endgame = Endgame::AnomalyArbitration(PeakOptions {
@@ -272,44 +362,112 @@ fn knight_30512012_pauses_on_retarget_and_modifier_chance_until_timeout() {
         }
     };
     assert_eq!(session.prefix().len(), 382);
-    // Previously 510: the standalone random alias was not sampled, and the
-    // later RetargetList.ByRandom skipped its full-list permutation.
-    assert_eq!(points.len(), 536);
-    assert_eq!(points[56].id.kind, RandomKind::ModifierChance);
-    assert_eq!(points[56].id.target.as_deref(), Some("UID_1511"));
-    assert_eq!(points[96].id.kind, RandomKind::Retarget);
-    assert_eq!(points[96].id.path, [0, 0, 0]);
-    assert_eq!(points[113].id.ability, "Monster_XP_Elite01_00_Skill05_Phase02");
-    assert_eq!(points[113].id.path, [0, 0]);
-    for (point, count) in points[113..116].iter().zip([4, 3, 2]) {
-        assert_eq!(point.id.kind, RandomKind::Retarget);
-        assert_eq!(point.candidates.len(), count);
-    }
-    assert_eq!(points[532].id.ability, "Monster_W4_Claymore_00_Skill04_Phase02");
-    assert_eq!(points[532].id.kind, RandomKind::Retarget);
-    assert_eq!(points[532].id.path, [0, 1]);
-    assert_eq!(points[532].candidates.len(), 2);
+    let hsr_kernel::stage::modes::ModeScore::Peak(peak) = &score else {
+        panic!("expected Peak")
+    };
+    assert_eq!(peak.cycles, 7);
     assert_eq!(
-        draw_counts(&points),
-        HashMap::from([
-            (RandomKind::Bounce, 287),
-            (RandomKind::Crit, 125),
-            (RandomKind::ByRandomChance, 21),
-            (RandomKind::EnemyTarget, 19),
-            (RandomKind::ModifierChance, 41),
-            (RandomKind::Retarget, 43),
-        ])
+        peak.reason,
+        "SetLevelChallengeTurnLimit(Lose)/LevelChallengeTurnAcc"
+    );
+    assert_eq!(
+        score.outcome(),
+        hsr_kernel::stage::modes::NativeOutcome::Loss
     );
     let (review, direct) = replay_axis(&config, &mut loader, session.prefix(), 3301);
     assert_eq!(review.consumed, 382);
     assert_eq!(review.outcome, Outcome::Defeat(score));
-    assert_same_battle(&session, &direct.unwrap(), &points);
-    println!(
-        "{} steps, {} stops, {:?}",
-        session.prefix().len(),
-        points.len(),
-        review.outcome
-    );
+    let direct = direct.unwrap();
+    let trace = assert_same_battle(&session, &direct, &points);
+    check(&session, &trace, &points, &review.outcome);
+}
+
+#[test]
+#[ignore = "requires fixed 4.8.0 battle data and a large test stack"]
+fn knight_30512012_pauses_on_retarget_and_modifier_chance_until_timeout() {
+    with_knight_30512012(|session, trace, points, outcome| {
+        // Skill05 now draws a lock target, shuffles, then rolls five projectiles and five burns.
+        assert_eq!(points.len(), 637);
+        assert_eq!(trace.turns.len(), 234);
+        assert_eq!(
+            points[56].id.ability,
+            "Monster_XP_Elite02_02_Skill03_Phase02"
+        );
+        assert_eq!(points[56].id.kind, RandomKind::ModifierChance);
+        assert_eq!(points[56].id.path, [0, 2]);
+        assert_eq!(points[56].id.target.as_deref(), Some("UID_1511"));
+        assert_eq!(
+            points[96].id.ability,
+            "Monster_XP_Elite02_02_Skill01_Phase02"
+        );
+        assert_eq!(points[96].id.kind, RandomKind::Retarget);
+        assert_eq!(points[96].id.path, [0, 0, 0]);
+        assert_eq!(points[96].candidates.len(), 4);
+        assert_eq!(
+            points[113].id.ability,
+            "Monster_XP_Elite01_00_Skill05_Phase01"
+        );
+        assert_eq!(points[113].id.kind, RandomKind::EnemyTarget);
+        assert!(points[113].id.path.is_empty());
+        assert_eq!(points[113].candidates.len(), 4);
+        assert_eq!(
+            trace.random[113].selected_candidate().unwrap().value,
+            "UID_1503"
+        );
+        let first_mod_targets: Vec<_> = points[122..127]
+            .iter()
+            .map(|p| {
+                assert_eq!(p.id.ability, "Monster_XP_Elite01_00_Skill05_Phase02");
+                assert_eq!(p.id.kind, RandomKind::ModifierChance);
+                assert_eq!(p.id.path, [0, 1, 0, 0, 1]);
+                assert_eq!(p.candidates.len(), 2);
+                p.id.target.as_deref().unwrap()
+            })
+            .collect();
+        assert_eq!(
+            first_mod_targets,
+            ["UID_1501", "UID_1506", "UID_1503", "UID_1506", "UID_1511"]
+        );
+        assert_eq!(
+            points[632].id.ability,
+            "Monster_W4_Claymore_00_Skill04_Phase01"
+        );
+        assert_eq!(points[632].id.kind, RandomKind::EnemyTarget);
+        assert!(points[632].id.path.is_empty());
+        assert_eq!(points[632].candidates.len(), 4);
+        assert_eq!(
+            trace.random[632].selected_candidate().unwrap().value,
+            "UID_1503"
+        );
+        assert_eq!(
+            points[633].id.ability,
+            "Monster_W4_Claymore_00_Skill04_Phase02"
+        );
+        assert_eq!(points[633].id.kind, RandomKind::Retarget);
+        assert_eq!(points[633].id.path, [0, 1]);
+        assert_eq!(points[633].candidates.len(), 2);
+        assert_eq!(
+            trace.random[633].selected_candidate().unwrap().value,
+            "Monster_4012010_1"
+        );
+        assert_eq!(
+            draw_counts(points),
+            HashMap::from([
+                (RandomKind::Bounce, 280),
+                (RandomKind::Crit, 125),
+                (RandomKind::ByRandomChance, 26),
+                (RandomKind::EnemyTarget, 32),
+                (RandomKind::ModifierChance, 86),
+                (RandomKind::Retarget, 88),
+            ])
+        );
+        println!(
+            "{} steps, {} stops, {:?}",
+            session.prefix().len(),
+            points.len(),
+            outcome
+        );
+    });
 }
 
 #[test]
@@ -332,6 +490,10 @@ fn unicorn_30128101_retarget_draws_both_before_marking_either() {
             }
             Boundary::Chance(p) if p.id.kind == RandomKind::Retarget => break p,
             Boundary::Chance(p) => {
+                assert_eq!(p.cursor as usize, points.len(), "{:?}", p.id);
+                if p.cursor == 28 {
+                    assert_eq!(session.prefix().len(), 13);
+                }
                 session.resolve_random(&p.id, None).unwrap();
                 points.push(p);
             }
@@ -344,12 +506,23 @@ fn unicorn_30128101_retarget_draws_both_before_marking_either() {
         session.prefix()[12].anchor.window,
         Window::BetweenEnemyActions
     );
+    assert_eq!(points.len(), 29);
+    let aoe_target = &points[28];
+    assert_eq!(aoe_target.id.kind, RandomKind::EnemyTarget);
+    assert_eq!(
+        aoe_target.id.ability,
+        "Monster_W4_Unicorn_00_Skill03_Phase01"
+    );
+    assert_eq!(aoe_target.id.actor, "Monster_402302001");
+    assert_eq!((aoe_target.cursor, aoe_target.id.occurrence), (28, 0));
+    assert!(aoe_target.id.path.is_empty());
     assert_eq!(first.id.ability, "Monster_W4_Unicorn_00_Skill03_Phase02");
-    assert_eq!((first.cursor, first.id.occurrence), (28, 0));
+    assert_eq!((first.cursor, first.id.occurrence), (29, 0));
     assert_eq!(first.id.path, [0, 2, 0]);
     let pool: Vec<_> = first.candidates.iter().map(|c| c.value.as_str()).collect();
     assert_eq!(pool, ["UID_1506", "UID_1501", "UID_1511", "UID_1503"]);
     assert!(first.candidates.iter().all(|c| c.probability == 0.25));
+    assert_eq!(aoe_target.candidates, first.candidates);
     let marked = |s: &Session<'_>| {
         let mut marks: Vec<_> = s
             .snapshot()
@@ -366,6 +539,12 @@ fn unicorn_30128101_retarget_draws_both_before_marking_either() {
     };
     assert!(marked(&session).is_empty());
     let before = session.trace();
+    assert_eq!(before.random.len(), 29);
+    assert_eq!(before.random[28].id, aoe_target.id);
+    assert_eq!(
+        (before.random[28].selected, before.random[28].source),
+        (2, RandomSource::Natural)
+    );
     let mut second_id = first.id.clone();
     second_id.occurrence += 1;
     for (i, &a) in pool.iter().enumerate() {
@@ -375,7 +554,7 @@ fn unicorn_30128101_retarget_draws_both_before_marking_either() {
             panic!("missing second draw")
         };
         assert_eq!(second.id, second_id);
-        assert_eq!(second.cursor, 29);
+        assert_eq!(second.cursor, 30);
         let remaining: Vec<_> = second.candidates.iter().map(|c| c.value.as_str()).collect();
         assert_eq!(
             remaining,
@@ -403,12 +582,12 @@ fn unicorn_30128101_retarget_draws_both_before_marking_either() {
             let trace = pair.trace();
             assert_eq!(trace.receipts, before.receipts);
             assert_eq!(trace.turns.len(), before.turns.len() + 1);
-            assert_eq!(trace.random.len(), 30);
+            assert_eq!(trace.random.len(), 31);
             assert_eq!(
-                [trace.random[28].selected, trace.random[29].selected],
+                [trace.random[29].selected, trace.random[30].selected],
                 [i, j]
             );
-            assert!(trace.random[28..]
+            assert!(trace.random[29..]
                 .iter()
                 .all(|d| d.source == RandomSource::Forced));
         }
@@ -421,15 +600,16 @@ fn unicorn_30128101_retarget_draws_both_before_marking_either() {
         assert_eq!(session.resolve_random(&p.id, None), Ok(None));
         points.push(p);
     }
+    assert_eq!(points.len(), 31);
     let Boundary::Decision(d) = session.advance() else {
         panic!("expected next menu")
     };
-    assert_eq!(marked(&session), ["UID_1511", "UID_1503"]);
+    assert_eq!(marked(&session), ["UID_1503", "UID_1506"]);
     let (review, direct) = replay_axis(&config, &mut loader, session.prefix(), 3301);
     assert_eq!(review.consumed, 13);
     assert_eq!(review.outcome, Outcome::Exhausted { next: d.anchor });
     assert_same_battle(&session, &direct.unwrap(), &points);
-    println!("13 v2 steps: 4 x 3 target forks at c28/c29, all 30 natural stops match replay");
+    println!("13 v2 steps: c28 Skill03_Phase01 target + 4 x 3 target forks at c29/c30, all 31 natural stops match replay");
 }
 
 #[test]
@@ -584,4 +764,115 @@ fn moc_30128021_expected_hits_keep_the_final_wave_crit_and_immediate_verdict() {
     assert_eq!(session.snapshot().av, 0.0);
     assert!(session.prefix().is_empty());
     assert_same_battle(&session, &direct, &points);
+}
+
+#[test]
+#[ignore = "requires fixed 4.8.0 battle data and a large test stack"]
+fn knight_sequence_projectiles_match_uninterrupted_combat() {
+    const PHASE1: &str = "Monster_XP_Elite01_00_Skill05_Phase01";
+    const PHASE2: &str = "Monster_XP_Elite01_00_Skill05_Phase02";
+
+    with_knight_30512012(|_session, trace, points, _outcome| {
+        assert_eq!(points.len(), 637);
+        let skill_turns: Vec<_> = trace
+            .turns
+            .iter()
+            .filter(|t| t.ability_name == PHASE1)
+            .collect();
+        let actions: Vec<_> = skill_turns.iter().map(|t| t.action_seq).collect();
+        assert_eq!(actions, [37, 70, 94, 110, 125, 143, 157, 173, 216]);
+
+        let skill_draws: Vec<_> = trace
+            .random
+            .iter()
+            .filter(|d| d.id.ability == PHASE1 || d.id.ability == PHASE2)
+            .collect();
+        assert_eq!(skill_draws.len(), 9 * 14);
+        assert_eq!(points.iter().filter(|p| p.id.ability == PHASE1).count(), 9);
+        assert_eq!(
+            points.iter().filter(|p| p.id.ability == PHASE2).count(),
+            9 * 13
+        );
+
+        let mut total_hits = 0;
+        for (turn, cast_draws) in skill_turns.iter().zip(skill_draws.chunks_exact(14)) {
+            let start = cast_draws[0].cursor;
+            for (offset, draw) in cast_draws.iter().enumerate() {
+                assert_eq!(draw.cursor, start + offset as u64);
+                assert_eq!((draw.id.wave, draw.id.turn), (turn.wave, turn.turn_id));
+            }
+            assert_eq!(cast_draws[0].id.ability, PHASE1);
+            assert_eq!(cast_draws[0].id.kind, RandomKind::EnemyTarget);
+            assert!(cast_draws[0].id.path.is_empty());
+            assert_eq!(cast_draws[0].candidates.len(), 4);
+
+            // SetDynamicEntityParam("ProjectileFirstTarget") shuffles all 4 allies (4, 3, 2);
+            // the unpicked fourth slot becomes projectile 0's target.
+            let mut picked = Vec::with_capacity(3);
+            for (occ, (draw, count)) in cast_draws[1..4].iter().zip([4, 3, 2]).enumerate() {
+                assert_eq!(draw.id.ability, PHASE2);
+                assert_eq!(draw.id.kind, RandomKind::Retarget);
+                assert_eq!(draw.id.path, [0, 0]);
+                assert_eq!(draw.id.occurrence, occ as u64);
+                assert_eq!(draw.candidates.len(), count);
+                picked.push(draw.selected_candidate().unwrap().value.as_str());
+            }
+            let leftover: Vec<_> = cast_draws[1]
+                .candidates
+                .iter()
+                .map(|c| c.value.as_str())
+                .filter(|v| !picked.contains(v))
+                .collect();
+            assert_eq!(leftover.len(), 1);
+
+            // RetargetPerSequence draws 5 sequence targets before any projectile hits;
+            // sequences 1..5 use ParamEntity while sequence 0 hits ProjectileFirstTarget.
+            let mut expected_targets = Vec::with_capacity(5);
+            expected_targets.push(leftover[0]);
+            for (occ, draw) in cast_draws[4..9].iter().enumerate() {
+                assert_eq!(draw.id.ability, PHASE2);
+                assert_eq!(draw.id.kind, RandomKind::Retarget);
+                assert_eq!(draw.id.path, [0, 1]);
+                assert_eq!(draw.id.occurrence, occ as u64);
+                assert_eq!(draw.candidates.len(), 4);
+                if occ > 0 {
+                    expected_targets.push(draw.selected_candidate().unwrap().value.as_str());
+                }
+            }
+
+            let mod_targets: Vec<_> = cast_draws[9..14]
+                .iter()
+                .map(|draw| {
+                    assert_eq!(draw.id.ability, PHASE2);
+                    assert_eq!(draw.id.kind, RandomKind::ModifierChance);
+                    assert_eq!(draw.id.path, [0, 1, 0, 0, 1]);
+                    assert_eq!(draw.candidates.len(), 2);
+                    draw.id.target.as_deref().unwrap()
+                })
+                .collect();
+            assert_eq!(mod_targets, expected_targets);
+
+            let hits = &trace.damage[turn.dmg_log_start..turn.dmg_log_end];
+            assert_eq!(hits.len(), 5);
+            let hit_targets: Vec<_> = hits
+                .iter()
+                .map(|h| {
+                    assert_eq!(h.ability, PHASE2);
+                    assert!(!h.is_dot);
+                    assert!(h.target.starts_with("UID_") && h.final_dmg > 0.0);
+                    h.target
+                })
+                .collect();
+            assert_eq!(hit_targets, expected_targets);
+            total_hits += hits.len();
+        }
+        assert_eq!(total_hits, 9 * 5);
+        println!(
+            "casts={} hits={} stops={} counts={:?}",
+            skill_turns.len(),
+            total_hits,
+            points.len(),
+            draw_counts(points)
+        );
+    });
 }

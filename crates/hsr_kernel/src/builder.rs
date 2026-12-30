@@ -524,8 +524,11 @@ fn build_skill_set_and_props(
             );
         }
 
-        if sk_cfg.get("FakeSkillConfig").is_some() {
+        if let Some(fake) = sk_cfg.get("FakeSkillConfig").filter(|f| f["IsFakeSkill"] != false) {
             hold_turn_skills.insert(sk_name.to_string());
+            if fake["PendingUltraSkill"] == true {
+                ss.pending_ultra_skills.insert(sk_name.to_string());
+            }
         }
 
         // Skill tags (official ConfigCharacter uses "Tags" with EnumIndex/Value)

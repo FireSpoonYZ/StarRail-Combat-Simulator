@@ -841,6 +841,7 @@ mod tests {
             damaging_skill_keys: Default::default(),
             dynamic_target_skill_keys: Default::default(),
             silent_skill_keys: Default::default(),
+            pending_ultra_skills: Default::default(),
         }
     }
 

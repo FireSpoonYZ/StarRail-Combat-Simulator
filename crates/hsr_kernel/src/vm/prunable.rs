@@ -86,6 +86,8 @@ pub const PRUNABLE_PRESENTATION_TYPES: &[&str] = &[
     "RPG.GameCore.AlignTargetToTeamCenter",
     "RPG.GameCore.AnimSetParameter",
     "RPG.GameCore.ApplyMonsterPhaseOverrideConfig",
+    // March 7th's actual toughness changes are separate OnBeforeHitAll tasks.
+    "RPG.GameCore.AttachPreshowDamageTypeForSkill",
     "RPG.GameCore.AudioSetRTPCValue",
     "RPG.GameCore.AudioSetRTPCValueByRatio",
     "RPG.GameCore.AutoMappingAttachPoint",
@@ -117,6 +119,7 @@ pub const PRUNABLE_PRESENTATION_TYPES: &[&str] = &[
     "RPG.GameCore.ClearTargetTimeSlow",
     "RPG.GameCore.CreateAttachPoint",
     "RPG.GameCore.CreateBattleEventQTEUI",
+    "RPG.GameCore.CreateTeamFormationSnapshot",
     "RPG.GameCore.DebugLog",
     "RPG.GameCore.DecoupleParentTransform",
     "RPG.GameCore.DisableCharacterVO",
@@ -201,7 +204,7 @@ pub const PRUNABLE_PRESENTATION_TYPES: &[&str] = &[
     "RPG.GameCore.ResetCharacterCustomTeamFormation",
     "RPG.GameCore.ResetHeadLookAt",
     "RPG.GameCore.ResetTeammateAttackPerform",
-    "RPG.GameCore.RetargetPerSequence",
+    "RPG.GameCore.RestoreTeamFormationSnapshot",
     "RPG.GameCore.RevertActionEntityToObserveState",
     "RPG.GameCore.SaveModelWhenDead",
     "RPG.GameCore.ScaleCharacterModel",
@@ -340,7 +343,6 @@ pub const PRUNABLE_PRESENTATION_TYPES: &[&str] = &[
     "RPG.GameCore.ShowUIPage",
     "RPG.GameCore.ShowUltraSkillAlternative",
     "RPG.GameCore.SkillExecutionStart",
-    "RPG.GameCore.SkillPerformFinish",
     "RPG.GameCore.SkipPopupUIOffset",
     "RPG.GameCore.SkipTriggerSound",
     "RPG.GameCore.StackAIUpperGroupForSpecified",
@@ -372,7 +374,6 @@ pub const PRUNABLE_PRESENTATION_TYPES: &[&str] = &[
     "RPG.GameCore.TriggerAnimState",
     "RPG.GameCore.TriggerAnimStateOnModifierCustomEvent",
     "RPG.GameCore.TriggerAnimStateWithCallback",
-    "RPG.GameCore.TriggerAnimStateWithMove",
     "RPG.GameCore.TriggerAutoLayoutTransferPerform",
     "RPG.GameCore.TriggerEffect",
     "RPG.GameCore.TriggerEffectList",
@@ -470,9 +471,11 @@ mod tests {
         assert!(is_prunable_presentation_task("RPG.GameCore.SomeEffectClientOnly"));
         assert!(is_known_noop_task("LBMLBLLLMGG"));
         assert!(is_known_noop_task("BIEFKHPDHPI"));
-        // Mechanical nodes must never be in the no-op whitelist
+        // Mechanical / expandable-container nodes must never be in the no-op whitelist
         assert!(!is_known_noop_task("RPG.GameCore.DamageByAttackProperty"));
         assert!(!is_known_noop_task("RPG.GameCore.StackCrazyAIBehavior"));
+        assert!(!is_prunable_presentation_task("RPG.GameCore.TriggerAnimStateWithMove"));
+        assert!(!is_known_noop_task("RPG.GameCore.TriggerAnimStateWithMove"));
         assert!(!is_known_noop_task("HCKGHEOLECJ"));
         assert!(!is_known_noop_task("RPG.GameCore.TotallyUnknownMechanicalNode"));
     }

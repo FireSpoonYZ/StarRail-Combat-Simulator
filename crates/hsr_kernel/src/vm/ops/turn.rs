@@ -652,7 +652,7 @@ impl BattleWorld {
     }
 
     pub(crate) fn default_targets_for(&self, actor_name: &str, actor_is_enemy: bool) -> Vec<String> {
-        let mut candidates: Vec<&Entity> = self
+        let candidates: Vec<&Entity> = self
             .entities
             .iter()
             .filter(|e| {
@@ -664,8 +664,14 @@ impl BattleWorld {
             })
             .collect();
         if candidates.is_empty() {
-            return vec![actor_name.to_string()];
+            return Vec::new();
         }
+        self.choose_default_targets(actor_name, actor_is_enemy, candidates)
+    }
+
+    pub(crate) fn choose_default_targets(
+        &self, actor_name: &str, actor_is_enemy: bool, mut candidates: Vec<&Entity>,
+    ) -> Vec<String> {
         if !actor_is_enemy {
             let cur_wave = self.current_wave;
             let policy = self
@@ -2322,6 +2328,8 @@ impl BattleWorld {
                             self.hp_shared_groups.insert(sid.clone(), main_id.clone());
                             if !can_make_sub_die {
                                 self.hp_shared_no_sub_die.insert(sid.clone());
+                            } else {
+                                self.hp_shared_no_sub_die.remove(sid);
                             }
                         }
                     } else {

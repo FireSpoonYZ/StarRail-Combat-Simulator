@@ -858,6 +858,7 @@ fn record_static_kinds(
         "GLOABNLLLEL" if map.get("ByRandom").and_then(Value::as_bool) == Some(true) => {
             bump(RandomKind::Bounce);
         }
+        "RetargetPerSequence" => bump(RandomKind::Retarget),
         "Retarget" | "RetargetList"
             if map.get("ByRandom").and_then(Value::as_bool) == Some(true) =>
         {

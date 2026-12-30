@@ -466,6 +466,13 @@ fn task_tree_has_attack_damage(tasks: &[Value]) -> bool {
     false
 }
 
+fn normalize_task_slice(tasks: &[Value]) -> Arc<[Value]> {
+    match hsr_data::prunable::expand_trigger_anim_state_with_move_tasks(tasks) {
+        Some(expanded) => Arc::from(expanded),
+        None => Arc::from(tasks),
+    }
+}
+
 fn parse_range_watch(v: &Value) -> Option<RangeWatchDef> {
     let map = v.as_object()?;
     let min = map
@@ -491,7 +498,7 @@ fn parse_range_watch(v: &Value) -> Option<RangeWatchDef> {
     let extract_tasks = |k: &str| -> Arc<[Value]> {
         map.get(k)
             .and_then(Value::as_array)
-            .map(|a| Arc::from(a.as_slice()))
+            .map(|a| normalize_task_slice(a.as_slice()))
             .unwrap_or_else(|| Arc::from([]))
     };
     let on_enter = extract_tasks("OnEnterRange");
@@ -736,7 +743,7 @@ impl ModifierDef {
                 let tasks: Arc<[Value]> = cbm
                     .get("CallbackConfig")
                     .and_then(Value::as_array)
-                    .map(|a| Arc::from(a.as_slice()))
+                    .map(|a| normalize_task_slice(a.as_slice()))
                     .unwrap_or_else(|| Arc::from([]));
                 let has_atk = task_tree_has_attack_damage(&tasks);
                 let compiled_tasks = compile_task_list(&tasks);
@@ -825,7 +832,7 @@ impl ModifierDef {
                         let tasks: Arc<[Value]> = tm
                             .get("TaskList")
                             .and_then(Value::as_array)
-                            .map(|a| Arc::from(a.as_slice()))
+                            .map(|a| normalize_task_slice(a.as_slice()))
                             .unwrap_or_else(|| Arc::from([]));
                         let compiled = compile_task_list(&tasks);
                         def.compiled_templates.insert(tname.to_string(), compiled);
@@ -877,15 +884,15 @@ impl AbilityDef {
             }
         }
         if let Some(Value::Array(arr)) = map.get("OnStart") {
-            ab.on_start = Arc::from(arr.as_slice());
+            ab.on_start = normalize_task_slice(arr.as_slice());
             ab.compiled_on_start = compile_task_list(&ab.on_start);
         }
         if let Some(Value::Array(arr)) = map.get("OnAdd") {
-            ab.on_add = Arc::from(arr.as_slice());
+            ab.on_add = normalize_task_slice(arr.as_slice());
             ab.compiled_on_add = compile_task_list(&ab.on_add);
         }
         if let Some(Value::Array(arr)) = map.get("OnInsertAbort") {
-            ab.on_insert_abort = Arc::from(arr.as_slice());
+            ab.on_insert_abort = normalize_task_slice(arr.as_slice());
             ab.compiled_on_insert_abort = compile_task_list(&ab.on_insert_abort);
         }
         if let Some(Value::Object(mods)) = map.get("Modifiers") {
@@ -902,7 +909,7 @@ impl AbilityDef {
                         let tasks: Arc<[Value]> = tm
                             .get("TaskList")
                             .and_then(Value::as_array)
-                            .map(|a| Arc::from(a.as_slice()))
+                            .map(|a| normalize_task_slice(a.as_slice()))
                             .unwrap_or_else(|| Arc::from([]));
                         let compiled = compile_task_list(&tasks);
                         ab.compiled_templates.insert(tname.to_string(), compiled);
@@ -2505,7 +2512,7 @@ impl CompiledAbilityBundle {
             let source = index.clone();
             let raw = indexed(
                 &self.deferred_postfix,
-                move || Arc::<[Value]>::from(source.global_templates[&name].as_slice()),
+                move || normalize_task_slice(source.global_templates[&name].as_slice()),
                 |tasks, cache| index_slice_postfix(tasks, cache),
             );
             self.global_templates.slots.insert(key.clone(), raw.clone());
@@ -2737,7 +2744,7 @@ impl CompiledAbilityBundle {
     }
 
     pub fn load_global_template_slice(&mut self, name: &str, tasks: &[Value]) {
-        let raw = ready(Arc::<[Value]>::from(tasks));
+        let raw = ready(normalize_task_slice(tasks));
         let compiled = ready(compile_task_list(&raw));
         let replacing = self.global_templates.contains_key(name)
             || self.compiled_global_templates.contains_key(name);
@@ -3454,5 +3461,40 @@ mod tests {
         let s_obj = serde_json::json!({"RawString": "MyKey"});
         assert_eq!(parse_hash_from_value(&s_obj), Some(dotnet_hash("MyKey")));
         assert_eq!(extract_fixed_number(&serde_json::json!({"Value": 3.5}), 0.0), 3.5);
+    }
+
+    #[test]
+    fn raw_bundle_expands_trigger_anim_with_move_without_global_pruning() {
+        let dmg = serde_json::json!({"$type": "RPG.GameCore.DamageByAttackProperty"});
+        let anim = serde_json::json!({
+            "$type": "RPG.GameCore.TriggerAnimStateWithMove",
+            "EventList": [
+                {"NormalizedTime": {"FixedValue": {"Value": 0.5}}, "TaskList": [dmg]},
+                {"NormalizedTime": {"FixedValue": {"Value": 0.1}}, "TaskList": [{"$type": "RPG.GameCore.PlayVideo"}]}
+            ]
+        });
+        let mut bundle = CompiledAbilityBundle::new();
+        bundle.load_ability_value(
+            "Ab_Anim",
+            &serde_json::json!({
+                "OnStart": [anim.clone()],
+                "Modifiers": {
+                    "M_Anim": {
+                        "_CallbackList": [{"Event": "OnAfterAttack", "CallbackConfig": [anim]}]
+                    }
+                }
+            }),
+        );
+        let ab = bundle.abilities.get("Ab_Anim").unwrap();
+        assert_eq!(ab.on_start.len(), 2);
+        assert_eq!(ab.on_start[0]["$type"], "RPG.GameCore.PlayVideo");
+        assert_eq!(ab.on_start[1]["$type"], "RPG.GameCore.DamageByAttackProperty");
+        assert_eq!(ab.compiled_on_start.len(), 2);
+        assert!(matches!(
+            ab.compiled_on_start[1],
+            CompiledTask::DamageByAttackProperty(_)
+        ));
+        let mdef = bundle.lookup_modifier("M_Anim", "Ab_Anim").unwrap();
+        assert!(mdef.callbacks_by_event["OnAfterAttack"][0].has_attack_damage);
     }
 }

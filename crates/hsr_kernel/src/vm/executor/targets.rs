@@ -29,6 +29,7 @@ pub(in crate::vm) enum TargetConsumer {
     List(Arc<Value>),
     Refetch(Arc<Value>),
     Loop(Arc<[Value]>),
+    Projectile(Arc<[Value]>),
     Damage(Task),
     Split(Task),
     Modifier(Task),
@@ -118,6 +119,7 @@ impl PendingTargets {
                 }
                 world.run_visit(&task, ctx, Visit::Retry, true)
             }
+            TargetConsumer::Projectile(body) => world.execute_retarget_tasks(&body, ctx, targets, None, true),
             TargetConsumer::Loop(body) => world.execute_loop_target_list(&body, ctx, targets, true),
             TargetConsumer::Damage(map) => world.run_damage_targets(&map, ctx, targets, true),
             TargetConsumer::Split(map) => {
@@ -349,6 +351,11 @@ impl BattleWorld {
                 });
             }
         }
+        // A bounce reselects from live targets first. Only retry a drained pool
+        // with IncludeLimbo; fixed and all-target visits use the requested mask.
+        if task["$type"] == "GLOABNLLLEL" && matches!(visit, Visit::Each) && !prev.limbo {
+            candidates.retain(|id| self.get_entity(id).is_some_and(|e| e.death_state() == crate::entity::DeathState::Alive));
+        }
         let pred = task.get("Predicate");
         let matched =
             if can_suspend && self.free_run_rng_seed.is_some() && pred_contains_random_chance(pred)
@@ -389,6 +396,16 @@ impl BattleWorld {
         let map = task
             .as_object()
             .ok_or_else(|| "invalid suspended retarget task".to_owned())?;
+        if task["$type"] == "RPG.GameCore.RetargetPerSequence" {
+            let slots = task["SequenceList"].as_array().ok_or_else(|| "missing SequenceList".to_owned())?;
+            if task["RandomTargetOnlyForBackup"] == true {
+                return Err("unsupported RetargetPerSequence backup shuffle".to_owned().into());
+            }
+            if matched.is_empty() || slots.is_empty() {
+                return Ok(());
+            }
+            return self.run_sequence_targets(ctx, slots, matched, Vec::new(), can_suspend);
+        }
         let matched = if matches!(visit, Visit::List) {
             if self.free_run_rng_seed.is_some() && task["ByRandom"] == true {
                 // 4.8 wire 2337, 0x18CF470CD..47167: full shuffle before a positive cap.

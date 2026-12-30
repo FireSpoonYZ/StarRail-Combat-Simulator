@@ -69,6 +69,7 @@ pub fn ability_none_default(hash: i32) -> Option<f64> {
 pub fn avatar_none_default(hash: i32) -> Option<f64> {
     match hash {
         -892802453 => Some(1.0),
+        -866407598 => Some(3.0), // 4.8 Avatar_Rappa_00 reload count (DesignV sections 14595 and 15690)
         1179583071 => Some(100.0), // Mydeimos Vendetta Charge threshold (ReadInfo: None, never written)
         -1111177341 => Some(100.0), // Mydeimos Trace 3 per-100-HP step divisor (ReadInfo: None, never written)
         33837155 => Some(20.0), // DV_PursuedDamage_LimitCount initial count (TurnBasedGameData omits non-zero ReadInfo=None defaults; matches SkillP01 ParamList[3]=20)
@@ -1435,7 +1436,9 @@ mod tests {
     use crate::excel::dotnet_hash;
 
     #[test]
-    fn test_avatar_none_default_pursued_damage_limit_count() {
+    fn test_avatar_none_default_counters() {
+        assert_eq!(avatar_none_default(-866407598), Some(3.0));
+        assert_eq!(avatar_none_default(dotnet_hash("_AMMO")), None);
         assert_eq!(dotnet_hash("DV_PursuedDamage_LimitCount"), 33837155);
         assert_eq!(avatar_none_default(33837155), Some(20.0));
     }

@@ -149,8 +149,9 @@ impl Session<'_> {
             }
             if e.not_in_formation
                 || (e.is_enemy
-                    && (!e.is_living_selectable_enemy()
-                        || e.unselectable_by_teams.contains("TeamLight")))
+                    && (e.unselectable_by_teams.contains("TeamLight")
+                        || (!e.is_living_selectable_enemy() && !d.legal.iter().chain(&d.confirmation)
+                            .any(|c| matches!(c, Command::Cast { targets, .. } if targets.contains(&e.name))))))
             {
                 continue;
             }

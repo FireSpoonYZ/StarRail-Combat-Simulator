@@ -12,16 +12,82 @@ pub(crate) struct Selector {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 enum Selection {
     Target {
-        key: String,
         ctx: Box<ExecutionContext>,
         pending: Box<TargetResolution>,
         pool: Vec<String>,
         inverse: bool,
     },
+    Ties(Box<ModifierTies>),
     Predicate {
         tests: crate::vm::executor::PredicateCursor,
         task: Value,
     },
+}
+
+pub(super) fn append_unique(selected: &mut Vec<String>, ids: Vec<String>) {
+    for id in ids {
+        if !selected.contains(&id) {
+            selected.push(id);
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ModifierTies {
+    ctx: ExecutionContext,
+    pool: Vec<String>,
+    matched: Vec<(String, i32)>,
+    start: usize,
+    next: usize,
+    cap: Option<usize>,
+    inverse: bool,
+}
+
+impl ModifierTies {
+    fn valid_checkpoint(&self, p: &RandomPoint) -> bool {
+        p.id.kind == RandomKind::TargetShuffle && p.id.ability == self.ctx.ability_name
+            && self.start < self.next && self.next < self.matched.len()
+            && p.candidates.len() == self.next + 1 - self.start
+            && self.matched[self.start..=self.next].iter().zip(&p.candidates)
+                .all(|((name, score), c)| name == &c.value && *score == self.matched[self.start].1
+                    && c.probability == 1. / p.candidates.len() as f64)
+    }
+
+    fn run(mut self, sim: &TurnSimulator, selected: &mut Vec<String>, mut resolved: Option<usize>)
+        -> Result<Option<Box<Selector>>, String>
+    {
+        // 4.8 SortByModifierValue: inside-out Fisher-Yates within each tie,
+        // before truncation or inversion, even if inversion erases the order.
+        while self.next < self.matched.len() {
+            let i = self.next;
+            if self.matched[i].1 != self.matched[self.start].1 {
+                self.start = i;
+            } else {
+                let index = if let Some(index) = resolved.take() {
+                    index
+                } else if let Some(index) = sim.world.pick_uniform_index(
+                    &self.ctx, RandomKind::TargetShuffle,
+                    self.matched[self.start..=i].iter().map(|(name, _)| name.clone()), sim.strict.active,
+                )? {
+                    index
+                } else {
+                    return Ok(Some(Box::new(Selector { draw: Selection::Ties(Box::new(self)), rest: Vec::new() })));
+                };
+                self.matched.swap(i, self.start + index);
+            }
+            self.next += 1;
+        }
+        if let Some(cap) = self.cap {
+            self.matched.truncate(cap);
+        }
+        let mut ids: Vec<_> = self.matched.into_iter().map(|(id, _)| id).collect();
+        if self.inverse {
+            self.pool.retain(|id| !ids.contains(id));
+            ids = self.pool;
+        }
+        append_unique(selected, ids);
+        Ok(None)
+    }
 }
 
 impl Selector {
@@ -48,10 +114,11 @@ impl EnemyTargetTail {
 
     pub(crate) fn valid_checkpoint(&self, point: &RandomPoint) -> bool {
         self.actor == point.id.actor && self.cursor.turn == point.id.turn && match &self.draw {
-            EnemyDraw::UseSkill(_, skill) => point.id.kind == RandomKind::EnemyTarget && point.id.ability == skill.entry_ability,
+            EnemyDraw::UseSkill(_, skill, _) => point.id.kind == RandomKind::EnemyTarget && point.id.ability == skill.entry_ability,
             EnemyDraw::Selector(tail) => match &tail.selector.draw {
                 Selection::Target { ctx, pending, .. } =>
                     ctx.ability_name == point.id.ability && pending.valid_checkpoint(point),
+                Selection::Ties(ties) => ties.valid_checkpoint(point),
                 Selection::Predicate { .. } => point.id.kind == RandomKind::ByRandomChance
                     && tail.ctx.ability_name == point.id.ability
                     && tail.ctx.param_entity_id.as_ref().or(tail.ctx.modifier_owner_id.as_ref()) == point.id.target.as_ref(),
@@ -107,31 +174,66 @@ impl TurnSimulator {
     }
 
     pub(super) fn select_shuffled_target(
-        &self, key:&str, selector:&Value, pool:Vec<String>, ctx:ExecutionContext,
-        selected:&mut FxHashMap<String, Vec<String>>,
+        &self, selector:&Value, pool:Vec<String>, ctx:ExecutionContext,
+        selected:&mut Vec<String>,
     ) -> Result<Option<Box<Selector>>, String> {
         let inverse = selector["InverseResultFlag"] == true;
         match self.world.resolve_targets_at_draw(selector.get("TargetType"), &ctx, self.strict.active) {
             Err(TargetStop::Error(err)) => Err(err),
             Err(TargetStop::Paused(pending)) => Ok(Some(Box::new(Selector {
-                draw: Selection::Target { key: key.into(), ctx: Box::new(ctx), pending, pool, inverse },
+                draw: Selection::Target { ctx: Box::new(ctx), pending, pool, inverse },
                 rest: Vec::new(),
             }))),
             Ok(ids) => {
-                self.finish_selector(key, &ctx, pool, inverse, &ids, selected)?;
+                Self::finish_selector(pool, inverse, &ids, selected);
                 Ok(None)
             }
         }
     }
 
-    fn finish_selector(&self, key:&str, ctx:&ExecutionContext, mut pool:Vec<String>, inverse:bool, ids:&[String], selected:&mut FxHashMap<String, Vec<String>>) -> Result<(),String> {
-        // 4.8 0x18D1136BC..77C: filter the original candidate order by entity ID.
+    fn finish_selector(mut pool: Vec<String>, inverse: bool, ids: &[String], selected: &mut Vec<String>) {
         pool.retain(|name| ids.contains(name) != inverse);
-        if pool.len() != 1 {
-            return Err(self.world.random_gap(ctx, RandomKind::EnemyTarget, &format!("unresolved shuffled selector for {key}: {pool:?}")));
+        append_unique(selected, pool);
+    }
+
+    pub(super) fn select_sorted_modifier(
+        &self, pool: Vec<String>, selector: &Value, ctx: ExecutionContext, selected: &mut Vec<String>,
+    ) -> Result<Option<Box<Selector>>, String> {
+        let unsupported = || self.world.random_gap(&ctx, RandomKind::EnemyTarget,
+            &format!("unsupported SelectAISkillTarget selector {selector}"));
+        let mut filter = selector.clone();
+        let obj = filter.as_object_mut().ok_or_else(unsupported)?;
+        let sort = obj.remove("SortConfig").ok_or_else(unsupported)?;
+        let sort = sort.as_object().ok_or_else(unsupported)?;
+        if sort.keys().any(|key| key != "ModifierName") {
+            return Err(unsupported());
         }
-        selected.insert(key.into(), pool);
-        Ok(())
+        let name = match sort.get("ModifierName") {
+            Some(v) => Some(v.as_str().filter(|s| !s.is_empty()).ok_or_else(unsupported)?),
+            None => None,
+        };
+        let inverse = match obj.remove("InverseResultFlag") {
+            Some(v) => v.as_bool().ok_or_else(unsupported)?,
+            None => false,
+        };
+        let ids = self.apply_ai_skill_selector(&pool, &filter, &ctx)?;
+        let engine = &self.world.modifier_engine;
+        let mut matched: Vec<_> = ids.into_iter().map(|id| {
+            let score = name.and_then(|name| engine.owner_modifier_uids_slice(&id, Some(name)).iter()
+                .filter_map(|&uid| engine.get_modifier(uid).filter(|m| !m.destroyed).map(|m| m.layer))
+                .max()).unwrap_or(i32::MIN);
+            (id, score)
+        }).collect();
+        matched.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
+        let cap = if let Some(n) = selector.get("MaxNumber").filter(|_| !matched.is_empty()) {
+            let n = self.world.eval_dynamic_value(Some(n), &ctx, f64::NAN);
+            if !n.is_finite() { return Err(unsupported()); }
+            (n >= 1.).then_some(n as usize)
+        } else {
+            None
+        };
+        let next = if selector["RandomWhenEquals"] == true { 1 } else { matched.len() };
+        ModifierTies { ctx, pool, matched, start: 0, next, cap, inverse }.run(self, selected, None)
     }
 
     pub(super) fn run_decision_tasks(&mut self, actor:&str, state:&mut EnemyAIState, cursor:&mut EnemyTurnCursor, ctx:&mut ExecutionContext, nodes:&Value, dynamic:bool, keys:&mut Vec<String>) -> Result<Option<Box<Selector>>,String> {
@@ -182,17 +284,24 @@ impl TurnSimulator {
                         rest.insert(0, tasks.clone());
                     }
                 }
-                Selection::Target { key, ctx: target, pending, pool, inverse } => {
+                Selection::Ties(ties) => {
+                    if let Some(mut pending) = ties.run(self, &mut state.ai_selected_targets, Some(index))? {
+                        pending.rest = rest;
+                        self.pause_selector(&actor, cursor, pending, ctx, dynamic, name);
+                        return Ok(());
+                    }
+                }
+                Selection::Target { ctx: target, pending, pool, inverse } => {
                     let ids = match pending.resume(&self.world, &target, index) {
                         Err(TargetStop::Error(err)) => return Err(err),
                         Err(TargetStop::Paused(pending)) => {
-                            let draw = Selection::Target { key, ctx: target, pending, pool, inverse };
+                            let draw = Selection::Target { ctx: target, pending, pool, inverse };
                             self.pause_selector(&actor, cursor, Box::new(Selector { draw, rest }), ctx, dynamic, name);
                             return Ok(());
                         }
                         Ok(ids) => ids,
                     };
-                    self.finish_selector(&key, &target, pool, inverse, &ids, &mut state.ai_selected_targets)?;
+                    Self::finish_selector(pool, inverse, &ids, &mut state.ai_selected_targets);
                 }
             }
             let mut keys = std::mem::take(&mut cursor.pending_skills);

@@ -349,20 +349,30 @@ fn moc_30128021_expected_crit_zero_crit_and_real_range_audit() {
 
 #[test]
 #[ignore = "requires fixed 4.8.0 battle data and a large test stack"]
-fn peak_431_native_and_round_robin_all_and_knight_and_unicorn_live_immutability() {
+fn peak_437_native_and_round_robin_all_and_knight_and_unicorn_live_immutability() {
     with_large_stack(|| {
         let (mut loader, peak_cfg) = fixture();
-        let peak_steps = axis_sources::peak_verdict();
-        assert_eq!(peak_steps.len(), 431);
+        let peak_steps = axis_sources::peak_current_verdict();
+        assert_eq!(peak_steps.len(), 437);
 
         let peak = audit_branch_coverage(&peak_cfg, &mut loader, &peak_steps, 71, BranchAuditOptions::default());
         assert_eq!(peak.verdict, AuditVerdict::Clean, "{}", peak.summary_line());
-        assert_eq!((peak.dynamic.baseline.outcome, peak.dynamic.baseline.auto_ultras), (OutcomeLabel::Victory, 1));
-        assert_eq!(peak.kind_stats(RandomKind::Bounce).unwrap().paused, 3128);
-        assert_eq!(peak.kind_stats(RandomKind::Crit).unwrap().paused, 54);
-        assert_eq!(peak.kind_stats(RandomKind::RandomConfig).unwrap().paused, 312);
-        assert_eq!(peak.kind_stats(RandomKind::ByRandomChance).unwrap().paused, 213);
-        assert_eq!(peak.kind_stats(RandomKind::EnemyTarget).unwrap().paused, 2);
+        for run in [&peak.dynamic.baseline, &peak.dynamic.paused] {
+            assert_eq!(run.outcome, OutcomeLabel::Victory);
+            assert_eq!((run.consumed_steps, run.damage_hits, run.auto_ultras), (437, 5890, 2));
+            assert_eq!(run.final_cursor, Some(3645));
+        }
+        assert_eq!((peak.dynamic.baseline.natural_draws, peak.dynamic.paused.paused_stops), (3645, 3645));
+        for (kind, expected) in [
+            (RandomKind::Bounce, 3037),
+            (RandomKind::Crit, 54),
+            (RandomKind::RandomConfig, 325),
+            (RandomKind::ByRandomChance, 216),
+            (RandomKind::EnemyTarget, 13),
+        ] {
+            let stats = peak.kind_stats(kind).unwrap();
+            assert_eq!((stats.natural, stats.paused, stats.uncaught), (expected, expected, 0));
+        }
         assert_eq!(peak.dynamic.immutability_checks.len(), 5);
         assert!(peak.dynamic.immutability_checks.iter().all(|c| c.passed));
 
@@ -396,9 +406,41 @@ fn peak_431_native_and_round_robin_all_and_knight_and_unicorn_live_immutability(
         let knight_steps = record_steps(&knight_cfg, &mut loader, 3301, None, wait_or_basic);
         let knight = audit_branch_coverage(&knight_cfg, &mut loader, &knight_steps, 3301, BranchAuditOptions::default());
         assert_eq!(knight.verdict, AuditVerdict::Clean, "{}", knight.summary_line());
-        assert_eq!(knight.kind_stats(RandomKind::ModifierChance).unwrap().paused, 41);
-        assert_eq!(knight.kind_stats(RandomKind::Retarget).unwrap().paused, 43);
-        assert_eq!(knight.kind_stats(RandomKind::EnemyTarget).unwrap().paused, 19);
+        assert_eq!(
+            (knight.dynamic.baseline.outcome, knight.dynamic.paused.outcome),
+            (OutcomeLabel::Defeat, OutcomeLabel::Defeat)
+        );
+        assert_eq!((knight.dynamic.baseline.consumed_steps, knight.dynamic.paused.consumed_steps), (382, 382));
+        assert_eq!(
+            (
+                knight.dynamic.baseline.natural_draws,
+                knight.dynamic.paused.paused_stops,
+                knight.dynamic.baseline.final_cursor,
+                knight.dynamic.paused.final_cursor,
+            ),
+            (637, 637, Some(637), Some(637))
+        );
+        assert_eq!((knight.dynamic.baseline.damage_hits, knight.dynamic.paused.damage_hits), (797, 797));
+        assert_eq!(knight.dynamic.by_kind.values().filter(|k| k.natural > 0 || k.paused > 0).count(), 6);
+        for (kind, expected) in [
+            (RandomKind::Bounce, 280),
+            (RandomKind::Crit, 125),
+            (RandomKind::ByRandomChance, 26),
+            (RandomKind::EnemyTarget, 32),
+            (RandomKind::ModifierChance, 86),
+            (RandomKind::Retarget, 88),
+        ] {
+            let stats = knight.kind_stats(kind).unwrap();
+            assert_eq!(
+                (stats.natural, stats.paused, stats.uncaught, stats.issues),
+                (expected, expected, 0, 0),
+                "knight kind={kind:?}"
+            );
+        }
+        assert_eq!(knight.dynamic.immutability_checks.len(), 6);
+        assert!(knight.dynamic.immutability_checks.iter().all(|c| {
+            c.passed && c.wrong_anchor_rejected && c.illegal_choice_rejected && c.state_unchanged
+        }));
 
         // Unicorn 30128101 live paused session non-consumption proof.
         let mut unicorn_cfg = peak_cfg;
@@ -424,6 +466,11 @@ fn peak_431_native_and_round_robin_all_and_knight_and_unicorn_live_immutability(
                 other => panic!("unexpected {other:?}"),
             }
         };
+        assert_eq!((live.prefix().len(), retarget_point.cursor), (13, 29));
+        let draw = &live.trace().random[28];
+        assert_eq!(draw.id.kind, RandomKind::EnemyTarget);
+        assert_eq!(draw.id.ability, "Monster_W4_Unicorn_00_Skill03_Phase01");
+        assert_eq!(retarget_point.id.path, [0, 2, 0]);
         let snap_before = serde_json::to_value(live.snapshot()).unwrap();
         let imm = probe_paused_immutability(&live);
         assert!(imm.passed && imm.wrong_anchor_rejected && imm.illegal_choice_rejected && imm.state_unchanged);

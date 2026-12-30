@@ -157,6 +157,7 @@ pub struct ActionScheduler {
     seq_counter: u64,
     pub action_frame_depth: i32,
     pub hold_depth: i32,
+    pub(crate) fake_skill_pending_ultra: bool,
     pub priority_overrides: HashMap<String, String>,
 }
 
@@ -178,6 +179,9 @@ impl ActionScheduler {
     #[inline]
     pub fn release_continuous_action_hold(&mut self) {
         self.hold_depth = (self.hold_depth - 1).max(0);
+        if self.hold_depth == 0 {
+            self.fake_skill_pending_ultra = false;
+        }
     }
 
     pub fn set_priority_overrides(&mut self, overrides: HashMap<String, String>) {
@@ -342,6 +346,9 @@ impl ActionScheduler {
     }
 
     pub fn pop_pending_ultimate(&mut self) -> Option<ScheduledActionIntent> {
+        if self.fake_skill_pending_ultra {
+            return None;
+        }
         if let Some(pos) = self
             .reserved_queue
             .iter()
@@ -707,6 +714,9 @@ impl ActionScheduler {
             }
         }
 
+        if self.fake_skill_pending_ultra && !self.reserved_queue.is_empty() {
+            return PopResult::Blocked;
+        }
         // 4. Tier 2 & Tier 3 wave-clear fence
         if (!self.reserved_queue.is_empty() || !self.voyage_queue.is_empty())
             && world.is_next_wave_ready_for_transition()

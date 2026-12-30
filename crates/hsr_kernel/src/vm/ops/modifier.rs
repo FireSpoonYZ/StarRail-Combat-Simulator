@@ -27,7 +27,7 @@ use crate::vm::target_alias::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
-use std::{cell::LazyCell, sync::Arc};
+use std::{cell::LazyCell, collections::VecDeque, sync::Arc};
 
 const RANGE_KEY_APC: u8 = 0;
 const RANGE_KEY_DVC: u8 = 1;
@@ -178,6 +178,71 @@ impl AddBody {
             &self.effective_ability, self.master.as_deref(), self.parent_dyn.as_ref(),
             self.old_max, self.inserted_defer, &mut callback, self.step, result, true,
         )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+enum DestroyStep {
+    AfterOnDestroy,
+    Children,
+    Dependencies,
+    PostCommit,
+    Departed,
+    DepartedListen,
+    AfterDeparted,
+    DirtyHpListen(f64),
+    AfterDirtyHp,
+    ListenModifierRemove,
+    EchoRemove,
+    PropertyChanges,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(in crate::vm) struct DestroyModifier {
+    step: DestroyStep,
+    uid: u64,
+    prev_state: ModifierState,
+    owner_id: String,
+    caster_id: String,
+    mod_name: String,
+    ab_name: String,
+    flags: Vec<String>,
+    is_single_block: bool,
+    status_type: String,
+    child_uids: VecDeque<u64>,
+    dep_uids: VecDeque<u64>,
+    attached_departed: bool,
+    attached_departed_targets: Vec<String>,
+    departed_returned: VecDeque<String>,
+    attached_unselectable: bool,
+    attached_unselectable_targets: Vec<String>,
+    attached_unselectable_team_entries: Vec<(String, String)>,
+    enabled_negative_hp: bool,
+    enabled_negative_hp_targets: Vec<String>,
+    applied_lock_action_delay: bool,
+    stacked_weakness_targets: Vec<String>,
+    weak_res_targets: Vec<String>,
+    status_res_targets: Vec<String>,
+    had_shield: bool,
+    has_res_delta_prop: bool,
+    stacked_red_stance: (f64, i32),
+    attached_blocked_command_targets: Vec<String>,
+    need_rem_event: bool,
+    removed_echo_pt: f64,
+    had_dirty_hp: bool,
+    had_base_speed: bool,
+    saved_single_block_tdr: Option<f64>,
+    old_max: f64,
+}
+
+impl DestroyModifier {
+    pub(in crate::vm) fn resume(
+        self,
+        world: &mut BattleWorld,
+        ctx: &mut ExecutionContext,
+        result: RunResult,
+    ) -> RunResult {
+        world.resume_destroy_modifier(self, Some(ctx), result, true)
     }
 }
 
@@ -1028,6 +1093,12 @@ impl BattleWorld {
         uid: u64,
         source: ModifierDeathSource,
     ) -> Result<(), String> {
+        self.run_destroy_modifier(uid, source, false).map_err(Stop::error)
+    }
+
+    pub(in crate::vm) fn run_destroy_modifier(
+        &mut self, uid: u64, source: ModifierDeathSource, can_suspend: bool,
+    ) -> RunResult {
         let has_listen_rem = self
             .modifier_engine
             .has_event_listeners("OnListenModifierRemove", None);
@@ -1124,12 +1195,12 @@ impl BattleWorld {
                     String::new()
                 },
                 if m.sub_modifier_links.is_empty() {
-                    Vec::new()
+                    VecDeque::new()
                 } else {
                     m.sub_modifier_links
                         .iter()
                         .map(|(_, _, cuid)| *cuid)
-                        .collect::<Vec<_>>()
+                        .collect::<VecDeque<_>>()
                 },
                 m.attached_departed,
                 if m.attached_departed_targets.is_empty() {
@@ -1192,303 +1263,577 @@ impl BattleWorld {
             m.death_source = source;
             m.state = ModifierState::Destroyed;
         }
+        let mut state = DestroyModifier {
+            step: DestroyStep::Children,
+            uid,
+            prev_state,
+            owner_id,
+            caster_id,
+            mod_name,
+            ab_name,
+            flags,
+            is_single_block,
+            status_type,
+            child_uids,
+            dep_uids: VecDeque::new(),
+            attached_departed,
+            attached_departed_targets,
+            departed_returned: VecDeque::new(),
+            attached_unselectable,
+            attached_unselectable_targets,
+            attached_unselectable_team_entries,
+            enabled_negative_hp,
+            enabled_negative_hp_targets,
+            applied_lock_action_delay,
+            stacked_weakness_targets,
+            weak_res_targets,
+            status_res_targets,
+            had_shield,
+            has_res_delta_prop,
+            stacked_red_stance,
+            attached_blocked_command_targets,
+            need_rem_event,
+            removed_echo_pt,
+            had_dirty_hp: false,
+            had_base_speed: false,
+            saved_single_block_tdr: None,
+            old_max: 0.0,
+        };
         if !on_destroy_tasks.is_empty() {
             let custom_strings = self
                 .modifier_engine
                 .get_modifier_mut_preserving_flags(uid)
                 .map(|m| {
                     m.stats_detached = true;
-                    if prev_state == ModifierState::Active {
+                    if state.prev_state == ModifierState::Active {
                         m.destroy_reentry_depth = m.destroy_reentry_depth.saturating_add(1);
                     }
                     m.custom_strings.clone()
                 })
                 .unwrap_or_default();
-            let mut d_ctx = ExecutionContext::new(&caster_id, &ab_name);
-            d_ctx.modifier_owner_id = Some(owner_id.clone());
+            let mut d_ctx = ExecutionContext::new(&state.caster_id, &state.ab_name);
+            d_ctx.modifier_owner_id = Some(state.owner_id.clone());
             d_ctx.modifier_uid = Some(uid);
             d_ctx.custom_strings = custom_strings;
-            let mut destroy_err: Option<String> = None;
-            for (cb_idx, ctasks, raw_opt) in on_destroy_tasks {
-                d_ctx.listener_site = Some((InsertListener::Callback(cb_idx), self.task_path.len()));
-                let r = if let Some(raw) = raw_opt {
-                    self.execute_tasks(&raw, &mut d_ctx)
-                } else {
-                    self.execute_compiled_tasks(&ctasks, &mut d_ctx)
-                };
-                if let Err(e) = r {
-                    destroy_err = Some(e);
-                    break;
-                }
+            state.step = DestroyStep::AfterOnDestroy;
+            let res = self.run_single_callbacks(on_destroy_tasks.into_iter(), &mut d_ctx, can_suspend);
+            if let Err(Stop::Paused(mut p)) = res {
+                p.push_destroy_modifier(state);
+                return Err(Stop::Paused(p));
             }
-            if prev_state == ModifierState::Active {
-                if let Some(m) = self.modifier_engine.by_uid.get_mut(&uid) {
+            return self.resume_destroy_modifier(state, None, res, can_suspend);
+        }
+        self.resume_destroy_modifier(state, None, Ok(()), can_suspend)
+    }
+
+    fn run_check_property_changes(
+        &mut self,
+        changed_owner: Option<&str>,
+        can_suspend: bool,
+    ) -> RunResult {
+        if can_suspend && self.apc_defer_depth == 0 {
+            self.run_property_changes(changed_owner, true)
+        } else {
+            self.check_property_changes(changed_owner).map_err(Stop::Error)
+        }
+    }
+
+    fn resume_destroy_modifier(
+        &mut self,
+        mut state: DestroyModifier,
+        mut ctx: Option<&mut ExecutionContext>,
+        result: RunResult,
+        can_suspend: bool,
+    ) -> RunResult {
+        if matches!(state.step, DestroyStep::AfterOnDestroy) {
+            if state.prev_state == ModifierState::Active {
+                if let Some(m) = self.modifier_engine.by_uid.get_mut(&state.uid) {
                     m.destroy_reentry_depth = m.destroy_reentry_depth.saturating_sub(1);
                 }
             }
-            if let Some(e) = destroy_err {
-                return Err(e);
-            }
-        }
-        for child_uid in child_uids {
-            if child_uid != uid {
-                self.destroy_modifier_with_lifecycle(child_uid)?;
-            }
-        }
-        // Cascade AdditionConfig.DependencyOnRemove via full lifecycle so OnDestroy,
-        // damage_res/weakness recomputation, and OnModifierRemove run on dependent modifiers.
-        if !self
-            .modifier_engine
-            .has_other_active_modifier(&owner_id, &mod_name, uid, true)
-        {
-            let dep_uids = self
-                .modifier_engine
-                .collect_dependency_on_remove_uids(&owner_id, &mod_name, uid, true);
-            for du in dep_uids {
-                self.destroy_modifier_with_lifecycle(du)?;
-            }
-        }
-        let (had_dirty_hp, had_base_speed, had_extra_sp_cap, saved_single_block_tdr) = self
-            .modifier_engine
-            .get_modifier(uid)
-            .map(|m| {
-                (
-                    m.properties.contains_key("DirtyHPRatio"),
-                    m.properties.contains_key("BaseSpeed"),
-                    m.properties
-                        .get("MaxExtraSpecialSP")
-                        .is_some_and(|&v| v > 0.0),
-                    m.saved_toughness_dmg_reduction,
-                )
-            })
-            .unwrap_or((false, false, false, None));
-        let is_virtual_owner = owner_id == "__LEVEL__" || owner_id == "__LIGHT_TEAM__";
-        let old_max = if is_virtual_owner {
-            0.0
+            result?;
+            state.step = DestroyStep::Children;
         } else {
-            self.calculate_entity_stat(&owner_id, StatType::MaxHpPercent, false, None)
-        };
-        self.modifier_engine.destroy_modifier(&self.bundle, uid);
-        if had_extra_sp_cap {
-            let cap = self
-                .modifier_engine
-                .get_modifier_property_sum(&owner_id, "MaxExtraSpecialSP");
-            // As in ModifyProperty, only a positive remaining maximum bounds the pool.
-            if cap > 0.0 {
-                if let Some(e) = self
-                    .get_entity_mut(&owner_id)
-                    .filter(|e| e.extra_special_sp > cap)
-                {
-                    e.extra_special_sp = cap;
-                    self.check_property_changes(Some(&owner_id))?;
-                }
-            }
+            result?;
         }
-        if owner_id != "__LEVEL__" && is_single_block {
-            let has_other_lock = self
-                .modifier_engine
-                .owner_modifier_uids_slice(&owner_id, None)
-                .iter()
-                .any(|&u| {
-                    u != uid
-                        && self.modifier_engine.get_modifier(u).is_some_and(|m| {
-                            !m.destroyed
-                                && (m.behavior_flags.contains("MuteBreak")
-                                    || m.behavior_flags.contains("SingleBlock"))
+        loop {
+            match state.step {
+                DestroyStep::AfterOnDestroy => {
+                    return Err(Stop::Error("unexpected AfterOnDestroy continuation step".into()));
+                }
+                DestroyStep::Children => {
+                    while let Some(child_uid) = state.child_uids.pop_front() {
+                        if child_uid != state.uid {
+                            let res = self.run_destroy_modifier(
+                                child_uid,
+                                ModifierDeathSource::Remove,
+                                can_suspend,
+                            );
+                            if let Err(Stop::Paused(mut p)) = res {
+                                p.push_destroy_modifier(state);
+                                return Err(Stop::Paused(p));
+                            }
+                            res?;
+                        }
+                    }
+                    // Cascade AdditionConfig.DependencyOnRemove via full lifecycle so OnDestroy,
+                    // damage_res/weakness recomputation, and OnModifierRemove run on dependent modifiers.
+                    state.dep_uids = if !self.modifier_engine.has_other_active_modifier(
+                        &state.owner_id,
+                        &state.mod_name,
+                        state.uid,
+                        true,
+                    ) {
+                        self.modifier_engine
+                            .collect_dependency_on_remove_uids(
+                                &state.owner_id,
+                                &state.mod_name,
+                                state.uid,
+                                true,
+                            )
+                            .into()
+                    } else {
+                        VecDeque::new()
+                    };
+                    state.step = DestroyStep::Dependencies;
+                }
+                DestroyStep::Dependencies => {
+                    if let Some(du) = state.dep_uids.pop_front() {
+                        let res = self.run_destroy_modifier(
+                            du,
+                            ModifierDeathSource::Remove,
+                            can_suspend,
+                        );
+                        if let Err(Stop::Paused(mut p)) = res {
+                            p.push_destroy_modifier(state);
+                            return Err(Stop::Paused(p));
+                        }
+                        res?;
+                        continue;
+                    }
+                    let (had_dirty_hp, had_base_speed, had_extra_sp_cap, saved_single_block_tdr) = self
+                        .modifier_engine
+                        .get_modifier(state.uid)
+                        .map(|m| {
+                            (
+                                m.properties.contains_key("DirtyHPRatio"),
+                                m.properties.contains_key("BaseSpeed"),
+                                m.properties
+                                    .get("MaxExtraSpecialSP")
+                                    .is_some_and(|&v| v > 0.0),
+                                m.saved_toughness_dmg_reduction,
+                            )
                         })
-                });
-            if let Some(e) = self.get_entity_mut(&owner_id) {
-                e.barrier_guarded = false;
-                if !has_other_lock {
-                    e.toughness_locked = false;
+                        .unwrap_or((false, false, false, None));
+                    let is_virtual_owner =
+                        state.owner_id == "__LEVEL__" || state.owner_id == "__LIGHT_TEAM__";
+                    let old_max = if is_virtual_owner {
+                        0.0
+                    } else {
+                        self.calculate_entity_stat(&state.owner_id, StatType::MaxHpPercent, false, None)
+                    };
+                    state.had_dirty_hp = had_dirty_hp;
+                    state.had_base_speed = had_base_speed;
+                    state.saved_single_block_tdr = saved_single_block_tdr;
+                    state.old_max = old_max;
+                    self.modifier_engine.destroy_modifier(&self.bundle, state.uid);
+                    state.step = DestroyStep::PostCommit;
+                    if had_extra_sp_cap {
+                        let cap = self
+                            .modifier_engine
+                            .get_modifier_property_sum(&state.owner_id, "MaxExtraSpecialSP");
+                        // As in ModifyProperty, only a positive remaining maximum bounds the pool.
+                        if cap > 0.0 {
+                            if let Some(e) = self
+                                .get_entity_mut(&state.owner_id)
+                                .filter(|e| e.extra_special_sp > cap)
+                            {
+                                e.extra_special_sp = cap;
+                                let res = self.run_check_property_changes(
+                                    Some(&state.owner_id),
+                                    can_suspend,
+                                );
+                                if let Err(Stop::Paused(mut p)) = res {
+                                    p.push_destroy_modifier(state);
+                                    return Err(Stop::Paused(p));
+                                }
+                                res?;
+                            }
+                        }
+                    }
                 }
-                if let Some(s_tdr) = saved_single_block_tdr {
-                    e.toughness_dmg_reduction = s_tdr;
-                }
-            }
-        }
-        if self.entities.iter().any(|e| !e.locked_hp_thresholds.is_empty()) {
-            let mod_lock_key = format!("__lock_hp_mod_{}", uid);
-            for e in &mut self.entities {
-                if !e.locked_hp_thresholds.is_empty() {
-                    e.locked_hp_thresholds.remove(&mod_lock_key);
-                }
-            }
-        }
-        if attached_departed && !attached_departed_targets.is_empty() {
-            let live_uids = self.modifier_engine.all_active_uids();
-            let mut newly_returned = Vec::new();
-            for tid in attached_departed_targets {
-                let still_held = live_uids.iter().any(|&luid| {
-                    self.modifier_engine.get_modifier(luid).is_some_and(|m| {
-                        m.attached_departed && m.attached_departed_targets.contains(&tid)
-                    })
-                });
-                if !still_held {
-                    if let Some(e) = self.get_entity_mut(&tid) {
-                        if !e.static_departed && e.is_departed {
-                            e.is_departed = false;
-                            if e.distance_remaining >= 1e11 {
-                                if let Some(saved) = e.saved_distance_before_departed.take() {
-                                    e.distance_remaining = saved;
+                DestroyStep::PostCommit => {
+                    if state.owner_id != "__LEVEL__" && state.is_single_block {
+                        let has_other_lock = self
+                            .modifier_engine
+                            .owner_modifier_uids_slice(&state.owner_id, None)
+                            .iter()
+                            .any(|&u| {
+                                u != state.uid
+                                    && self.modifier_engine.get_modifier(u).is_some_and(|m| {
+                                        !m.destroyed
+                                            && (m.behavior_flags.contains("MuteBreak")
+                                                || m.behavior_flags.contains("SingleBlock"))
+                                    })
+                            });
+                        if let Some(e) = self.get_entity_mut(&state.owner_id) {
+                            e.barrier_guarded = false;
+                            if !has_other_lock {
+                                e.toughness_locked = false;
+                            }
+                            if let Some(s_tdr) = state.saved_single_block_tdr {
+                                e.toughness_dmg_reduction = s_tdr;
+                            }
+                        }
+                    }
+                    if self.entities.iter().any(|e| !e.locked_hp_thresholds.is_empty()) {
+                        let mod_lock_key = format!("__lock_hp_mod_{}", state.uid);
+                        for e in &mut self.entities {
+                            if !e.locked_hp_thresholds.is_empty() {
+                                e.locked_hp_thresholds.remove(&mod_lock_key);
+                            }
+                        }
+                    }
+                    if state.attached_departed && !state.attached_departed_targets.is_empty() {
+                        let live_uids = self.modifier_engine.all_active_uids();
+                        let mut newly_returned = VecDeque::new();
+                        for tid in std::mem::take(&mut state.attached_departed_targets) {
+                            let still_held = live_uids.iter().any(|&luid| {
+                                self.modifier_engine.get_modifier(luid).is_some_and(|m| {
+                                    m.attached_departed
+                                        && m.attached_departed_targets.contains(&tid)
+                                })
+                            });
+                            if !still_held {
+                                if let Some(e) = self.get_entity_mut(&tid) {
+                                    if !e.static_departed && e.is_departed {
+                                        e.is_departed = false;
+                                        if e.distance_remaining >= 1e11 {
+                                            if let Some(saved) =
+                                                e.saved_distance_before_departed.take()
+                                            {
+                                                e.distance_remaining = saved;
+                                            }
+                                        }
+                                        newly_returned.push_back(tid);
+                                    }
                                 }
                             }
-                            newly_returned.push(tid);
+                        }
+                        if !newly_returned.is_empty() {
+                            self.mark_entities_dirty();
+                            self.sync_views_fast();
+                            state.departed_returned = newly_returned;
                         }
                     }
+                    state.step = DestroyStep::Departed;
                 }
-            }
-            if !newly_returned.is_empty() {
-                self.mark_entities_dirty();
-                self.sync_views_fast();
-                for tid in newly_returned {
-                    let mut dctx = ExecutionContext::new(&tid, "");
-                    dctx.param_entity_id = Some(tid.clone());
-                    self.dispatch_event("OnDepartedEnd", Some(&tid), &mut dctx)?;
-                    self.dispatch_event("OnListenDepartedEnd", None, &mut dctx)?;
+                DestroyStep::Departed => {
+                    if let Some(tid) = state.departed_returned.pop_front() {
+                        let mut dctx = ExecutionContext::new(&tid, "");
+                        dctx.param_entity_id = Some(tid.clone());
+                        state.step = DestroyStep::DepartedListen;
+                        let res = self.run_event(
+                            "OnDepartedEnd",
+                            Some(&tid),
+                            None,
+                            &mut dctx,
+                            can_suspend,
+                        );
+                        if let Err(Stop::Paused(mut p)) = res {
+                            p.push_destroy_modifier(state);
+                            return Err(Stop::Paused(p));
+                        }
+                        res?;
+                        state.step = DestroyStep::Departed;
+                        let res = self.run_event(
+                            "OnListenDepartedEnd",
+                            None,
+                            None,
+                            &mut dctx,
+                            can_suspend,
+                        );
+                        if let Err(Stop::Paused(mut p)) = res {
+                            p.push_destroy_modifier(state);
+                            return Err(Stop::Paused(p));
+                        }
+                        res?;
+                        continue;
+                    }
+                    state.step = DestroyStep::AfterDeparted;
                 }
-            }
-        }
-        if attached_unselectable && !attached_unselectable_targets.is_empty() {
-            let live_uids = self.modifier_engine.all_active_uids();
-            for tid in attached_unselectable_targets {
-                let still_held = live_uids.iter().any(|&luid| {
-                    self.modifier_engine.get_modifier(luid).is_some_and(|m| {
-                        m.attached_unselectable && m.attached_unselectable_targets.contains(&tid)
-                    })
-                });
-                if !still_held {
-                    if let Some(e) = self.get_entity_mut(&tid) {
-                        if !e.static_unselectable {
-                            e.is_unselectable = false;
+                DestroyStep::DepartedListen => {
+                    state.step = DestroyStep::Departed;
+                    let dctx = ctx
+                        .take()
+                        .ok_or_else(|| Stop::Error("missing context for OnListenDepartedEnd".into()))?;
+                    let res = self.run_event(
+                        "OnListenDepartedEnd",
+                        None,
+                        None,
+                        dctx,
+                        can_suspend,
+                    );
+                    if let Err(Stop::Paused(mut p)) = res {
+                        p.push_destroy_modifier(state);
+                        return Err(Stop::Paused(p));
+                    }
+                    res?;
+                }
+                DestroyStep::AfterDeparted => {
+                    if state.attached_unselectable && !state.attached_unselectable_targets.is_empty() {
+                        let live_uids = self.modifier_engine.all_active_uids();
+                        for tid in std::mem::take(&mut state.attached_unselectable_targets) {
+                            let still_held = live_uids.iter().any(|&luid| {
+                                self.modifier_engine.get_modifier(luid).is_some_and(|m| {
+                                    m.attached_unselectable
+                                        && m.attached_unselectable_targets.contains(&tid)
+                                })
+                            });
+                            if !still_held {
+                                if let Some(e) = self.get_entity_mut(&tid) {
+                                    if !e.static_unselectable {
+                                        e.is_unselectable = false;
+                                    }
+                                }
+                            }
                         }
                     }
-                }
-            }
-        }
-        if !attached_unselectable_team_entries.is_empty() {
-            let live_uids = self.modifier_engine.all_active_uids();
-            for (tid, team) in attached_unselectable_team_entries {
-                let still_held = live_uids.iter().any(|&luid| {
-                    self.modifier_engine.get_modifier(luid).is_some_and(|m| {
-                        m.attached_unselectable_team_entries
+                    if !state.attached_unselectable_team_entries.is_empty() {
+                        let live_uids = self.modifier_engine.all_active_uids();
+                        for (tid, team) in
+                            std::mem::take(&mut state.attached_unselectable_team_entries)
+                        {
+                            let still_held = live_uids.iter().any(|&luid| {
+                                self.modifier_engine.get_modifier(luid).is_some_and(|m| {
+                                    m.attached_unselectable_team_entries
+                                        .iter()
+                                        .any(|(mtid, mteam)| mtid == &tid && mteam == &team)
+                                })
+                            });
+                            if !still_held {
+                                if let Some(e) = self.get_entity_mut(&tid) {
+                                    if !e.static_unselectable_by_teams.contains(&team) {
+                                        e.unselectable_by_teams.remove(&team);
+                                    }
+                                }
+                                self.mark_views_dirty();
+                            }
+                        }
+                    }
+                    if !state.attached_blocked_command_targets.is_empty() {
+                        for tid in std::mem::take(&mut state.attached_blocked_command_targets) {
+                            self.recompute_entity_blocked_commands(&tid);
+                        }
+                    }
+                    if state.enabled_negative_hp && !state.enabled_negative_hp_targets.is_empty() {
+                        let live_uids = self.modifier_engine.all_active_uids();
+                        for tid in std::mem::take(&mut state.enabled_negative_hp_targets) {
+                            let still_held = live_uids.iter().any(|&luid| {
+                                self.modifier_engine.get_modifier(luid).is_some_and(|m| {
+                                    m.enabled_negative_hp
+                                        && m.enabled_negative_hp_targets.contains(&tid)
+                                })
+                            });
+                            if !still_held {
+                                if let Some(e) = self.get_entity_mut(&tid) {
+                                    e.negative_hp_enabled = false;
+                                }
+                            }
+                        }
+                    }
+                    if state.applied_lock_action_delay {
+                        let still_locked = self
+                            .modifier_engine
+                            .owner_modifier_uids_slice(&state.owner_id, None)
                             .iter()
-                            .any(|(mtid, mteam)| mtid == &tid && mteam == &team)
-                    })
-                });
-                if !still_held {
-                    if let Some(e) = self.get_entity_mut(&tid) {
-                        if !e.static_unselectable_by_teams.contains(&team) {
-                            e.unselectable_by_teams.remove(&team);
+                            .any(|&luid| {
+                                self.modifier_engine
+                                    .get_modifier(luid)
+                                    .is_some_and(|m| !m.destroyed && m.applied_lock_action_delay)
+                            });
+                        if !still_locked {
+                            if let Some(e) = self.get_entity_mut(&state.owner_id) {
+                                e.action_delay_locked = false;
+                                e.action_delay_lock_whitelist.clear();
+                                e.action_delay_lock_allow_redirect_decrease = false;
+                                e.action_delay_lock_allow_redirect_increase = false;
+                            }
                         }
                     }
-                    self.mark_views_dirty();
+                    for tid in &state.stacked_weakness_targets {
+                        self.recompute_entity_weaknesses(tid, true);
+                    }
+                    for tid in &state.weak_res_targets {
+                        self.recompute_entity_damage_res(tid);
+                    }
+                    if state.has_res_delta_prop && !state.weak_res_targets.contains(&state.owner_id) {
+                        self.recompute_entity_damage_res(&state.owner_id);
+                    }
+                    if state.had_dirty_hp {
+                        if let Some(lost) = self.apply_dirty_hp_ratio(&state.owner_id) {
+                            let mut hp_ctx = ExecutionContext::new(state.owner_id.clone(), "");
+                            hp_ctx.change_value = -lost;
+                            state.step = DestroyStep::DirtyHpListen(lost);
+                            let res = self.run_event(
+                                "OnHPChange",
+                                Some(&state.owner_id),
+                                None,
+                                &mut hp_ctx,
+                                can_suspend,
+                            );
+                            if let Err(Stop::Paused(mut p)) = res {
+                                p.push_destroy_modifier(state);
+                                return Err(Stop::Paused(p));
+                            }
+                            res?;
+                            continue;
+                        }
+                    }
+                    state.step = DestroyStep::AfterDirtyHp;
                 }
-            }
-        }
-        if !attached_blocked_command_targets.is_empty() {
-            for tid in attached_blocked_command_targets {
-                self.recompute_entity_blocked_commands(&tid);
-            }
-        }
-        if enabled_negative_hp && !enabled_negative_hp_targets.is_empty() {
-            let live_uids = self.modifier_engine.all_active_uids();
-            for tid in enabled_negative_hp_targets {
-                let still_held = live_uids.iter().any(|&luid| {
-                    self.modifier_engine.get_modifier(luid).is_some_and(|m| {
-                        m.enabled_negative_hp && m.enabled_negative_hp_targets.contains(&tid)
-                    })
-                });
-                if !still_held {
-                    if let Some(e) = self.get_entity_mut(&tid) {
-                        e.negative_hp_enabled = false;
+                DestroyStep::DirtyHpListen(lost) => {
+                    let mut listen_ctx = ExecutionContext::new(state.owner_id.clone(), "");
+                    listen_ctx.param_entity_id = Some(state.owner_id.clone());
+                    listen_ctx.change_value = -lost;
+                    state.step = DestroyStep::AfterDirtyHp;
+                    let res = self.run_event(
+                        "OnListenHPChange",
+                        None,
+                        None,
+                        &mut listen_ctx,
+                        can_suspend,
+                    );
+                    if let Err(Stop::Paused(mut p)) = res {
+                        p.push_destroy_modifier(state);
+                        return Err(Stop::Paused(p));
+                    }
+                    res?;
+                }
+                DestroyStep::AfterDirtyHp => {
+                    if state.had_base_speed {
+                        self.recompute_countdown_base_speed(&state.owner_id);
+                    }
+                    for tid in &state.status_res_targets {
+                        self.recompute_entity_debuff_resist(tid);
+                    }
+                    if state.had_shield {
+                        self.sync_entity_shield(&state.owner_id);
+                    }
+                    if state.stacked_red_stance.0 > 0.0 || state.stacked_red_stance.1 > 0 {
+                        if let Some(e) = self.get_entity_mut(&state.owner_id) {
+                            e.max_red_stance =
+                                (e.max_red_stance - state.stacked_red_stance.0).max(0.0);
+                            e.base_red_stance_count =
+                                (e.base_red_stance_count - state.stacked_red_stance.1).max(0);
+                            e.red_stance_count =
+                                e.red_stance_count.min(e.base_red_stance_count);
+                            if e.max_red_stance <= 0.0 {
+                                e.current_red_stance = 0.0;
+                                e.red_stance_active = false;
+                            } else {
+                                e.current_red_stance =
+                                    e.current_red_stance.min(e.max_red_stance);
+                            }
+                        }
+                    }
+                    let is_virtual_owner =
+                        state.owner_id == "__LEVEL__" || state.owner_id == "__LIGHT_TEAM__";
+                    if !is_virtual_owner {
+                        self.sync_entity_hp_after_max_hp_change(
+                            &state.owner_id,
+                            state.old_max,
+                            true,
+                        );
+                    }
+                    if state.need_rem_event {
+                        let caster_id = std::mem::take(&mut state.caster_id);
+                        let mut rem_ctx = ExecutionContext::new(&caster_id, &state.ab_name);
+                        rem_ctx.param_entity_id = Some(state.owner_id.clone());
+                        rem_ctx.param_entity2_id = Some(caster_id);
+                        rem_ctx.callback_modifier_name = std::mem::take(&mut state.mod_name);
+                        rem_ctx.callback_behavior_flags = std::mem::take(&mut state.flags);
+                        rem_ctx.callback_status_type = std::mem::take(&mut state.status_type);
+                        rem_ctx.callback_modifier_uid = Some(state.uid);
+                        state.step = DestroyStep::ListenModifierRemove;
+                        let res = self.run_event(
+                            "OnModifierRemove",
+                            Some(&state.owner_id),
+                            None,
+                            &mut rem_ctx,
+                            can_suspend,
+                        );
+                        if let Err(Stop::Paused(mut p)) = res {
+                            p.push_destroy_modifier(state);
+                            return Err(Stop::Paused(p));
+                        }
+                        res?;
+                        state.step = DestroyStep::EchoRemove;
+                        let res = self.run_event(
+                            "OnListenModifierRemove",
+                            None,
+                            None,
+                            &mut rem_ctx,
+                            can_suspend,
+                        );
+                        if let Err(Stop::Paused(mut p)) = res {
+                            p.push_destroy_modifier(state);
+                            return Err(Stop::Paused(p));
+                        }
+                        res?;
+                    } else {
+                        state.step = DestroyStep::EchoRemove;
                     }
                 }
-            }
-        }
-        if applied_lock_action_delay {
-            let still_locked = self
-                .modifier_engine
-                .owner_modifier_uids_slice(&owner_id, None)
-                .iter()
-                .any(|&luid| {
-                    self.modifier_engine
-                        .get_modifier(luid)
-                        .is_some_and(|m| !m.destroyed && m.applied_lock_action_delay)
-                });
-            if !still_locked {
-                if let Some(e) = self.get_entity_mut(&owner_id) {
-                    e.action_delay_locked = false;
-                    e.action_delay_lock_whitelist.clear();
-                    e.action_delay_lock_allow_redirect_decrease = false;
-                    e.action_delay_lock_allow_redirect_increase = false;
+                DestroyStep::ListenModifierRemove => {
+                    state.step = DestroyStep::EchoRemove;
+                    let rem_ctx = ctx
+                        .take()
+                        .ok_or_else(|| {
+                            Stop::Error("missing context for OnListenModifierRemove".into())
+                        })?;
+                    let res = self.run_event(
+                        "OnListenModifierRemove",
+                        None,
+                        None,
+                        rem_ctx,
+                        can_suspend,
+                    );
+                    if let Err(Stop::Paused(mut p)) = res {
+                        p.push_destroy_modifier(state);
+                        return Err(Stop::Paused(p));
+                    }
+                    res?;
+                }
+                DestroyStep::EchoRemove => {
+                    state.step = DestroyStep::PropertyChanges;
+                    if state.removed_echo_pt > 0.0
+                        && self
+                            .modifier_engine
+                            .has_event_listeners("OnListenElationEchoPointBuffRemove", None)
+                    {
+                        let mut echo_ctx = ExecutionContext::new(&state.owner_id, &state.ab_name);
+                        echo_ctx.param_entity_id = Some(state.owner_id.clone());
+                        echo_ctx.change_value = state.removed_echo_pt;
+                        let res = self.run_event(
+                            "OnListenElationEchoPointBuffRemove",
+                            None,
+                            None,
+                            &mut echo_ctx,
+                            can_suspend,
+                        );
+                        if let Err(Stop::Paused(mut p)) = res {
+                            p.push_destroy_modifier(state);
+                            return Err(Stop::Paused(p));
+                        }
+                        res?;
+                    }
+                }
+                DestroyStep::PropertyChanges => {
+                    return self.run_check_property_changes(Some(&state.owner_id), can_suspend);
                 }
             }
         }
-        for tid in &stacked_weakness_targets {
-            self.recompute_entity_weaknesses(tid, true);
-        }
-        for tid in &weak_res_targets {
-            self.recompute_entity_damage_res(tid);
-        }
-        if has_res_delta_prop && !weak_res_targets.contains(&owner_id) {
-            self.recompute_entity_damage_res(&owner_id);
-        }
-        if had_dirty_hp {
-            self.recompute_dirty_hp_ratio(&owner_id)?;
-        }
-        if had_base_speed {
-            self.recompute_countdown_base_speed(&owner_id);
-        }
-        for tid in &status_res_targets {
-            self.recompute_entity_debuff_resist(tid);
-        }
-        if had_shield {
-            self.sync_entity_shield(&owner_id);
-        }
-        if stacked_red_stance.0 > 0.0 || stacked_red_stance.1 > 0 {
-            if let Some(e) = self.get_entity_mut(&owner_id) {
-                e.max_red_stance = (e.max_red_stance - stacked_red_stance.0).max(0.0);
-                e.base_red_stance_count = (e.base_red_stance_count - stacked_red_stance.1).max(0);
-                e.red_stance_count = e.red_stance_count.min(e.base_red_stance_count);
-                if e.max_red_stance <= 0.0 {
-                    e.current_red_stance = 0.0;
-                    e.red_stance_active = false;
-                } else {
-                    e.current_red_stance = e.current_red_stance.min(e.max_red_stance);
-                }
-            }
-        }
-        if !is_virtual_owner {
-            self.sync_entity_hp_after_max_hp_change(&owner_id, old_max, true);
-        }
-        if need_rem_event {
-            let mut rem_ctx = ExecutionContext::new(&caster_id, &ab_name);
-            rem_ctx.param_entity_id = Some(owner_id.clone());
-            rem_ctx.param_entity2_id = Some(caster_id);
-            rem_ctx.callback_modifier_name = mod_name;
-            rem_ctx.callback_behavior_flags = flags;
-            rem_ctx.callback_status_type = status_type;
-            rem_ctx.callback_modifier_uid = Some(uid);
-            self.dispatch_event_ex("OnModifierRemove", Some(&owner_id), None, &mut rem_ctx)?;
-            self.dispatch_event_ex("OnListenModifierRemove", None, None, &mut rem_ctx)?;
-        }
-        if removed_echo_pt > 0.0
-            && self
-                .modifier_engine
-                .has_event_listeners("OnListenElationEchoPointBuffRemove", None)
-        {
-            let mut echo_ctx = ExecutionContext::new(&owner_id, &ab_name);
-            echo_ctx.param_entity_id = Some(owner_id.clone());
-            echo_ctx.change_value = removed_echo_pt;
-            self.dispatch_event(
-                "OnListenElationEchoPointBuffRemove",
-                None,
-                &mut echo_ctx,
-            )?;
-        }
-        self.check_property_changes(Some(&owner_id))?;
-        Ok(())
     }
 
     pub fn tick_life_step_with_lifecycle(
@@ -1681,22 +2026,16 @@ impl BattleWorld {
         self.mark_views_dirty();
     }
 
-    /// Recompute an entity's elemental `damage_res` from its base `damage_res`,
-    /// all active modifiers' `weak_resistance_deltas`, and owner `*ResistanceDelta` properties.
-    #[inline(never)]
-    pub fn recompute_dirty_hp_ratio(&mut self, owner_id: &str) -> Result<(), String> {
-        let Some((is_enemy, is_infinite_hp, old_hp)) = self
+    fn apply_dirty_hp_ratio(&mut self, owner_id: &str) -> Option<f64> {
+        let (is_enemy, is_infinite_hp, old_hp) = self
             .get_entity(owner_id)
-            .map(|e| (e.is_enemy, e.is_infinite_hp, e.current_hp))
-        else {
-            return Ok(());
-        };
+            .map(|e| (e.is_enemy, e.is_infinite_hp, e.current_hp))?;
         if is_enemy && is_infinite_hp {
             // Training dummies ignore Elation debt / DirtyHPRatio max-HP clamping.
-            return Ok(());
+            return None;
         }
         if !is_enemy && self.modifier_engine.has_behavior_flag(owner_id, "ImmuneDebuff", None) {
-            return Ok(());
+            return None;
         }
         let total_dirty = self
             .modifier_engine
@@ -1726,8 +2065,18 @@ impl BattleWorld {
                 .unwrap_or(old_hp);
             let lost = old_hp - new_hp;
             if lost > 1e-6 {
-                self.emit_hp_change(owner_id, -lost, None, "", false)?;
+                return Some(lost);
             }
+        }
+        None
+    }
+
+    /// Recompute an entity's elemental `damage_res` from its base `damage_res`,
+    /// all active modifiers' `weak_resistance_deltas`, and owner `*ResistanceDelta` properties.
+    #[inline(never)]
+    pub fn recompute_dirty_hp_ratio(&mut self, owner_id: &str) -> Result<(), String> {
+        if let Some(lost) = self.apply_dirty_hp_ratio(owner_id) {
+            self.emit_hp_change(owner_id, -lost, None, "", false)?;
         }
         Ok(())
     }
@@ -3817,6 +4166,7 @@ impl BattleWorld {
         &mut self,
         map: &serde_json::Map<String, Value>,
         ctx: &mut ExecutionContext,
+        by_flag: bool,
     ) -> Result<(), String> {
         self.sync_views_fast();
         let targets = if let Some(tt_spec) = map.get("TargetType") {
@@ -3875,7 +4225,19 @@ impl BattleWorld {
         };
         let reference_default_value = if value_present { val } else { -1.0 };
         let mut uids_to_modify: Vec<u64> = Vec::new();
-        if mname == "ParamModifier" {
+        if by_flag {
+            let flags = map.get("ModifierBehaviorFlags").and_then(Value::as_array)
+                .ok_or_else(|| "SetModifierValueByBehaviorFlag requires ModifierBehaviorFlags".to_owned())?;
+            for tid in &targets {
+                for uid in self.modifier_engine.get_owner_modifier_uids(tid, None) {
+                    if self.modifier_engine.get_modifier(uid).is_some_and(|m| {
+                        flags.iter().filter_map(Value::as_str).any(|f| m.behavior_flags.contains(f))
+                    }) {
+                        uids_to_modify.push(uid);
+                    }
+                }
+            }
+        } else if mname == "ParamModifier" {
             if let Some(cb_uid) = ctx.callback_modifier_uid {
                 uids_to_modify.push(cb_uid);
             }
@@ -3893,6 +4255,7 @@ impl BattleWorld {
         }
         let mut to_destroy: Vec<u64> = Vec::new();
         let trace_enabled = self.internal_trace.is_enabled();
+        let site = if by_flag { "task.SetModifierValueByBehaviorFlag" } else { "task.SetModifierValue" };
         let mut value_trace_events = Vec::new();
         let mut lifetime_shadow_events = Vec::new();
         for uid in uids_to_modify {
@@ -3988,7 +4351,7 @@ impl BattleWorld {
                             {
                                 lifetime_shadow_events.push(
                                     crate::internal_trace::InternalEventKind::ModifierValueSetLifetimeShadow {
-                                        site: "task.SetModifierValue".to_string(),
+                                        site: site.to_owned(),
                                         owner: owner.clone(),
                                         modifier: modifier.clone(),
                                         uid,
@@ -4016,7 +4379,7 @@ impl BattleWorld {
                         }
                     }
                     value_trace_events.push(crate::internal_trace::InternalEventKind::ModifierValueSet {
-                        site: "task.SetModifierValue".to_string(),
+                        site: site.to_owned(),
                         owner,
                         modifier,
                         uid,

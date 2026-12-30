@@ -91,6 +91,7 @@ impl TargetWorld for BattleWorld {
     fn is_pending_dead_enemy(&self, entity_id: &str) -> bool {
         self.pending_dying_entities
             .iter()
+            .chain(&self.pending_skip_dead_enemies)
             .any(|(id, _)| id == entity_id)
     }
 

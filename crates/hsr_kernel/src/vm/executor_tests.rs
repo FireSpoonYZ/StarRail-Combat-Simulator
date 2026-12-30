@@ -11017,3 +11017,138 @@ fn test_random_select_monster_id_from_pool_rejects_missing_table_without_writing
         None
     );
 }
+
+#[test]
+fn test_trigger_anim_state_with_move_raw_matches_pruned_order_rng_pause_and_rejects_unexpanded() {
+    let make_world = |victim_hp: f64| {
+        let mut w = BattleWorld::new();
+        w.set_free_run_rng_seed(Some(71));
+        w.strict_unknown_tasks = true;
+        w.add_entity(Entity::new(EntityId(1), "actor", 100.0, 1000.0, false));
+        w.get_entity_mut("actor").unwrap().base_atk = 1000.0;
+        w.add_entity(Entity::new(EntityId(2), "victim", 100.0, victim_hp, true));
+        w
+    };
+    let dmg = |pct: f64| {
+        serde_json::json!({
+            "$type": "RPG.GameCore.DamageByAttackProperty",
+            "TargetType": {"Alias": "AbilityTargetEntity"},
+            "AttackProperty": {"DamagePercentage": pct}
+        })
+    };
+    let raw = serde_json::json!({
+        "OnStart": [{
+            "$type": "RPG.GameCore.TriggerAnimStateWithMove",
+            "EventList": [
+                {
+                    "NormalizedTime": {"FixedValue": {"Value": 0.8}},
+                    "TaskList": [
+                        {"$type": "RPG.GameCore.SetDynamicValueByAddValue", "DynamicKey": "OrderTrace", "AddValue": {"FixedValue": {"Value": 2.0}}},
+                        dmg(2.0)
+                    ]
+                },
+                {
+                    "NormalizedTime": {"FixedValue": {"Value": 0.2}},
+                    "TaskList": [
+                        {"$type": "RPG.GameCore.SetDynamicValue", "DynamicKey": "OrderTrace", "Value": {"FixedValue": {"Value": 10.0}}},
+                        dmg(1.0)
+                    ]
+                }
+            ]
+        }]
+    });
+
+    // 1. Raw vs pruned parity: NormalizedTime order (0.2 -> 10, then 0.8 -> +2 = 12), hits, damage, HP, and RNG match.
+    let order_hash = dotnet_hash("OrderTrace");
+    let mut raw_world = make_world(5000.0);
+    let mut pruned_world = make_world(5000.0);
+    raw_world.bundle_mut().load_ability_value("move", &raw);
+    let pruned = hsr_data::prunable::prune_ability_value(&raw);
+    pruned_world.bundle_mut().load_ability_value("move", &pruned);
+
+    let mut raw_ctx = ExecutionContext::new("actor", "move");
+    raw_ctx.ability_target_ids.push("victim".into());
+    raw_world.execute_ability("move", raw_ctx, "OnStart").unwrap();
+
+    let mut pruned_ctx = ExecutionContext::new("actor", "move");
+    pruned_ctx.ability_target_ids.push("victim".into());
+    pruned_world
+        .execute_ability("move", pruned_ctx, "OnStart")
+        .unwrap();
+
+    assert_eq!(raw_world.damage_log.len(), 2);
+    assert_eq!(pruned_world.damage_log.len(), 2);
+    assert_eq!(raw_world.random_events(), pruned_world.random_events());
+    assert_eq!(
+        raw_world.get_entity("victim").unwrap().current_hp,
+        pruned_world.get_entity("victim").unwrap().current_hp
+    );
+    assert!(
+        raw_world.damage_log[0].breakdown.final_damage
+            < raw_world.damage_log[1].breakdown.final_damage
+    );
+    assert_eq!(
+        raw_world.entity_dynamics.get_str("actor", order_hash),
+        Some(12.0)
+    );
+    assert_eq!(
+        pruned_world.entity_dynamics.get_str("actor", order_hash),
+        Some(12.0)
+    );
+
+    // 2. Resumable pause/resume over raw TriggerAnimStateWithMove: pauses on each Crit without double execution.
+    let mut paused_world = make_world(5000.0);
+    paused_world.bundle_mut().load_ability_value("move", &raw);
+    paused_world.pause_crits(true).unwrap();
+    let mut pctx = ExecutionContext::new("actor", "move");
+    pctx.ability_target_ids.push("victim".into());
+    let mut stops = 0usize;
+    let mut paused = paused_world
+        .execute_resumable_ability("move", pctx, "OnStart")
+        .unwrap();
+    while let Some(point) = paused_world.pending_random() {
+        stops += 1;
+        paused_world
+            .resume_ability(&mut paused, &point.id, None)
+            .unwrap();
+    }
+    assert!(paused.is_none());
+    assert_eq!(stops, 2);
+    assert_eq!(paused_world.damage_log.len(), 2);
+    assert_eq!(paused_world.random_events(), raw_world.random_events());
+    assert_eq!(
+        paused_world.get_entity("victim").unwrap().current_hp,
+        raw_world.get_entity("victim").unwrap().current_hp
+    );
+    assert_eq!(
+        paused_world.entity_dynamics.get_str("actor", order_hash),
+        Some(12.0)
+    );
+
+    // 3. Unexpanded TriggerAnimStateWithMove (direct execute_task or malformed EventList) is explicitly rejected.
+    let mut direct_world = make_world(1.0);
+    let mut dctx = ExecutionContext::new("actor", "direct");
+    dctx.ability_target_ids.push("victim".into());
+    let err = direct_world
+        .execute_task(&raw["OnStart"][0], &mut dctx)
+        .unwrap_err();
+    assert!(err.contains("TriggerAnimStateWithMove"));
+    assert_eq!(direct_world.damage_log.len(), 0);
+
+    let mut malformed_world = make_world(1.0);
+    malformed_world.bundle_mut().load_ability_value(
+        "bad_move",
+        &serde_json::json!({
+            "OnStart": [{
+                "$type": "RPG.GameCore.TriggerAnimStateWithMove",
+                "EventList": 123
+            }]
+        }),
+    );
+    let mut mctx = ExecutionContext::new("actor", "bad_move");
+    mctx.ability_target_ids.push("victim".into());
+    let err = malformed_world
+        .execute_ability("bad_move", mctx, "OnStart")
+        .unwrap_err();
+    assert!(err.contains("TriggerAnimStateWithMove"));
+}

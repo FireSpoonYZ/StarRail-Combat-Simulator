@@ -9,7 +9,10 @@ use crate::vm::{
     ops::{
         combat::DamageFrame,
         dynamic::DynamicTargets,
-        modifier::{AddBody, DynamicTail, ModifierStep, PreparedModifier, SingleCallbacks, WatchTail},
+        modifier::{
+            AddBody, DestroyModifier, DynamicTail, ModifierStep, PreparedModifier,
+            SingleCallbacks, WatchTail,
+        },
     },
     random::{RandomId, RetargetDraw, RetargetMatches},
 };
@@ -25,6 +28,7 @@ pub struct AbilityContinuation {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 enum PendingTask {
     RandomConfig(Arc<Value>),
+    SequenceTargets { slots: Arc<[Value]>, pool: Vec<String>, selected: Vec<String> },
     Targets(Box<super::targets::PendingTargets>),
     RandomRange {
         task: Arc<serde_json::Map<String, Value>>,
@@ -58,6 +62,7 @@ enum Frame {
     EndAbility,
     Initialize(VecDeque<InitStep>),
     AfterAttack(Box<AfterAttack>),
+    DyingBoundary(Box<crate::vm::death::DyingBatch>),
     Damage(Box<DamageFrame>),
     Parent(Arc<ExecutionContext>),
     TriggerCalls(Vec<TriggerCall>, bool),
@@ -73,7 +78,9 @@ enum Frame {
         #[serde(with = "crate::vm::checkpoint_option")] Option<Option<String>>,
     ),
     PeakTurnEnd(u32, i64),
-    LimboCleanup(String, bool),
+    LimboCleanup(String, bool, Option<String>),
+    DeathModifiers(Box<crate::vm::death::DeathModifiers>),
+    AttackDeaths(Option<String>, Vec<String>, bool),
     BpChange(String, i32, i32),
     LayerHint(Option<(Vec<String>, i32)>),
     AddEvents(Box<AddEvents>),
@@ -86,6 +93,7 @@ enum Frame {
     Derived(String, i32, f64, usize),
     DirtyApc(Vec<String>),
     AddBody(Box<AddBody>),
+    DestroyModifier(Box<DestroyModifier>),
     Callbacks(Box<SingleCallbacks>),
     ModifierEvents(Arc<[u64]>, String),
     ModifierTargets(
@@ -142,6 +150,7 @@ struct TargetListTail {
     retry_parent: Option<Box<ExecutionContext>>,
     loop_locals: Option<FxHashMap<i32, f64>>,
     batch: bool,
+    sequence: Option<bool>,
 }
 
 /// Template locals are scoped; damage, healing and unrelated context writes pass through.
@@ -374,6 +383,9 @@ impl AbilityContinuation {
         let kind = point.id.kind;
         let n = point.candidates.len();
         match &self.task {
+            PendingTask::SequenceTargets { slots, pool, selected } => kind == RandomKind::Retarget
+                && selected.len() < slots.len() && n > 0 && pool.len() == n
+                && pool.iter().zip(&point.candidates).all(|(id, c)| id == &c.value && c.probability == 1. / n as f64),
             PendingTask::Targets(frame) => frame.valid_checkpoint(point),
             PendingTask::Retarget { draw, .. } => matches!(kind, RandomKind::Retarget | RandomKind::Bounce)
                 && draw.valid_checkpoint(point),
@@ -452,6 +464,10 @@ impl AbilityContinuation {
         self.rest.push_back(Frame::Damage(frame));
     }
 
+    pub(super) fn push_dying_boundary(&mut self, batch: crate::vm::death::DyingBatch) {
+        self.rest.push_back(Frame::DyingBoundary(Box::new(batch)));
+    }
+
     pub(super) fn push_after_attack(&mut self, tail: AfterAttack) {
         self.rest.push_back(Frame::AfterAttack(Box::new(tail)));
     }
@@ -480,8 +496,16 @@ impl AbilityContinuation {
         self.rest.push_back(Frame::EventParams(p1, p2));
     }
 
-    pub(in crate::vm) fn push_limbo_cleanup(&mut self, tid: &str, is_memosprite: bool) {
-        self.rest.push_back(Frame::LimboCleanup(tid.to_owned(), is_memosprite));
+    pub(in crate::vm) fn push_death_modifiers(&mut self, tail: crate::vm::death::DeathModifiers) {
+        self.rest.push_back(Frame::DeathModifiers(Box::new(tail)));
+    }
+
+    pub(in crate::vm) fn push_attack_deaths(&mut self, sprite: Option<String>, rest: Vec<String>, flush: bool) {
+        self.rest.push_back(Frame::AttackDeaths(sprite, rest, flush));
+    }
+
+    pub(in crate::vm) fn push_limbo_cleanup(&mut self, tid: &str, is_memosprite: bool, killer: Option<String>) {
+        self.rest.push_back(Frame::LimboCleanup(tid.to_owned(), is_memosprite, killer));
     }
 
     pub(super) fn push_peak_turn_end(&mut self, (avatar, turn): (u32, i64)) {
@@ -502,6 +526,10 @@ impl AbilityContinuation {
 
     pub(in crate::vm) fn push_add_body(&mut self, tail: AddBody) {
         self.rest.push_back(Frame::AddBody(Box::new(tail)));
+    }
+
+    pub(in crate::vm) fn push_destroy_modifier(&mut self, tail: DestroyModifier) {
+        self.rest.push_back(Frame::DestroyModifier(Box::new(tail)));
     }
 
     pub(in crate::vm) fn push_callbacks(&mut self, tail: SingleCallbacks) {
@@ -538,7 +566,7 @@ impl AbilityContinuation {
         self.rest.push_back(Frame::Parent(Arc::new(std::mem::take(ctx))));
     }
 
-    pub(super) fn from_result(result: RunResult) -> Result<Option<Self>, String> {
+    pub(in crate::vm) fn from_result(result: RunResult) -> Result<Option<Self>, String> {
         match result {
             Ok(()) => Ok(None),
             Err(Stop::Paused(p)) => Ok(Some(p)),
@@ -618,6 +646,7 @@ impl BattleWorld {
         let prev_include_pending_dead = self.include_pending_dead_enemies;
         if formula_type != "ByBreakDamage"
             && (!self.pending_dying_entities.is_empty()
+                || !self.pending_skip_dead_enemies.is_empty()
                 || self.entities.iter().any(|e| {
                     e.is_enemy
                         && (e.vm_limbo_pending || (e.in_deathrattle_limbo && e.pending_deathrattle_actions > 0))
@@ -653,6 +682,10 @@ impl BattleWorld {
         let index = self.resolve_random(id, choice)?;
         let mut current = paused.take().unwrap();
         let mut result = match current.task {
+            PendingTask::SequenceTargets { slots, pool, mut selected } => {
+                selected.push(pool[index].clone());
+                self.run_sequence_targets(&mut current.ctx, &slots, pool, selected, true)
+            }
             PendingTask::Targets(pending) => pending.resume(self, &mut current.ctx, index),
             PendingTask::RandomConfig(task) => self.execute_random_branch(&task, index, &mut current.ctx, true),
             PendingTask::RandomRange { task, key, min } => self
@@ -713,6 +746,9 @@ impl BattleWorld {
                 }
                 Frame::Timeline(tail) if result.is_ok() => result = tail.resume(self, &mut current.ctx, None),
                 Frame::EndAbility => result = self.finish_ability(result, true),
+                Frame::DyingBoundary(batch) if result.is_ok() => {
+                    result = self.run_dying_boundary(*batch, true);
+                }
                 Frame::AfterAttack(tail) => {
                     result = self.finish_after_attack(*tail, &mut current.ctx, result, true)
                 }
@@ -732,8 +768,17 @@ impl BattleWorld {
                         current.ctx.param_entity2_id = value;
                     }
                 }
-                Frame::LimboCleanup(tid, is_memosprite) if result.is_ok() => {
-                    result = self.finish_limbo_cleanup(&tid, is_memosprite).map_err(Stop::Error);
+                Frame::DeathModifiers(tail) if result.is_ok() => {
+                    result = self.resume_death_modifiers(*tail, true);
+                }
+                Frame::AttackDeaths(sprite, rest, flush) if result.is_ok() => {
+                    if sprite.is_some() && self.current_turn_entity == sprite {
+                        self.current_turn_entity = None;
+                    }
+                    result = self.finalize_attack_deaths(rest, flush, true);
+                }
+                Frame::LimboCleanup(tid, is_memosprite, killer) if result.is_ok() => {
+                    result = self.finish_limbo_cleanup(&tid, is_memosprite, killer, true);
                 }
                 Frame::PeakTurnEnd(avatar, turn) if result.is_ok() => {
                     if !self.peak_turn_ends.contains(&(avatar, turn)) {
@@ -761,6 +806,7 @@ impl BattleWorld {
                     self.modifier_engine.record_sub_modifier_link(parent, target, name, child);
                 }
                 Frame::AddBody(tail) => result = tail.resume(self, &mut current.ctx, result),
+                Frame::DestroyModifier(tail) => result = tail.resume(self, &mut current.ctx, result),
                 Frame::Callbacks(tail) => result = tail.resume(self, &mut current.ctx, result),
                 Frame::ModifierEvents(uids, event) if result.is_ok() => {
                     result = self.run_event_to_modifiers(&uids, &event, &mut current.ctx, true);
@@ -923,6 +969,7 @@ impl BattleWorld {
             scope: None,
             remaining: matched.into(),
             body: None,
+            sequence: None,
             retry_parent,
             loop_locals: None,
             batch,
@@ -942,11 +989,39 @@ impl BattleWorld {
             scope: None,
             remaining: targets.into(),
             body: None,
+            sequence: None,
             retry_parent: None,
             loop_locals: Some(ctx.local_dynamics.clone()),
             batch: false,
         };
         self.run_target_list(tasks, ctx, tail, can_suspend, Ok(()))
+    }
+
+    // RetargetByCount 0x18f9844d8: draw all slots with replacement before starting any projectile.
+    pub(super) fn run_sequence_targets(
+        &mut self, ctx: &mut ExecutionContext, slots: &[Value], pool: Vec<String>,
+        mut selected: Vec<String>, can_suspend: bool,
+    ) -> RunResult {
+        while selected.len() < slots.len() {
+            let index = if self.free_run_rng_seed.is_some() {
+                let Some(i) = self.pick_uniform_index(ctx, crate::vm::random::RandomKind::Retarget,
+                    pool.iter().cloned(), can_suspend)? else {
+                    return Err(Stop::suspend(PendingTask::SequenceTargets {
+                        slots: Arc::from(slots), pool, selected,
+                    }, ctx));
+                };
+                i
+            } else {
+                return Err("RetargetPerSequence requires battle RNG".to_owned().into());
+            };
+            selected.push(pool[index].clone());
+        }
+        let tail = TargetListTail {
+            scope: None, remaining: selected.into(), body: None, retry_parent: None,
+            loop_locals: None, batch: false,
+            sequence: Some(std::mem::replace(&mut ctx.in_target_sequence, true)),
+        };
+        self.run_target_list(slots, ctx, tail, can_suspend, Ok(()))
     }
 
     fn run_target_list(
@@ -1019,6 +1094,12 @@ impl BattleWorld {
                 strings: ctx.custom_strings.clone(),
             });
             let body = tail.body.as_deref().unwrap_or(tasks);
+            let body = if tail.sequence.is_some() {
+                let index = body.len() - tail.remaining.len() - 1;
+                body[index]["TaskList"].as_array().ok_or_else(|| "missing sequence slot TaskList".to_owned())?.as_slice()
+            } else {
+                body
+            };
             result = self.run_tasks(Tasks::Raw(body), ctx, can_suspend, 0);
             if let Err(Stop::Paused(p)) = &mut result {
                 // The selected target is already running. A single bounce needs no copy of its body.
@@ -1028,6 +1109,9 @@ impl BattleWorld {
                 p.rest.push_back(Frame::TargetList(Box::new(tail)));
                 return result;
             }
+        }
+        if let Some(previous) = tail.sequence {
+            ctx.in_target_sequence = previous;
         }
         if let Some(mut parent) = tail.retry_parent {
             parent.set_delay_zero_batch = std::mem::take(&mut ctx.set_delay_zero_batch);

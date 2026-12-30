@@ -15,9 +15,13 @@ mise x rust@1.99.1 -- cargo run --offline --locked -p hsr_kernel --example axis_
 mise x rust@1.99.1 -- cargo run --offline --locked -p hsr_kernel --example axis_replay -- --peak-431
 ```
 
-最后一条直接用[正式满练输入](../crates/hsr_kernel/examples/axis480-peak-12-extreme-max.json)和冻结 431 步，分别从头自然重放 71、99。预期两行 `summary`：**71 接受 431 步，绝境王棋原生胜利；99 接受 28 步，第 29 步错锚**（银狼主窗预期 a32，实际 a33），不补招。两者是开发回归，不是独立留出样本。
+最后一条用[正式满练输入](../crates/hsr_kernel/examples/axis480-peak-12-extreme-max.json)重放历史 431 步。补齐敌方锁靶抽样后，71 在第 36 步错锚（左杯未救出队友，预期 a43，实际 a42）；99 在第 29 步错锚（预期 a32，实际 a33）。原始输入不改绑。新版胜利及分叉回归用以下命令运行：
 
-在最后一条后加 `--holdouts` 即可重放[带来源的 v2 复核组](axis-replay.md#v2-来源锚与独立复核)。首次运行的 32 个新种子中，31 个仅行动序号不同，返回 `WrongAnchor`；1 个在第 51 步火花连续战技需要 1 BP、实有 0 BP 和 0 额外点，返回 `Illegal`。没有一局到达原生胜败，不能算作 32 次败北或据此估计通关率。另有一批旧版 v1 留出（29 次错锚、3 次非法），只核七个坐标，不验证插入来源；不合并两批样本。
+```sh
+mise x rust@1.99.1 -- cargo test --offline --locked -p hsr_kernel --test axis_random_resume --test axis_branch_audit -- --include-ignored --test-threads=2
+```
+
+在 `axis_replay -- --peak-431` 命令后加 `--holdouts` 即可重放[带来源的 v2 复核组](axis-replay.md#v2-来源锚与独立复核)。首次运行的 32 个新种子中，31 个仅行动序号不同，返回 `WrongAnchor`；1 个在第 51 步火花连续战技需要 1 BP、实有 0 BP 和 0 额外点，返回 `Illegal`。没有一局到达原生胜败，不能算作 32 次败北或据此估计通关率。另有一批旧版 v1 留出（29 次错锚、3 次非法），只核七个坐标，不验证插入来源；不合并两批样本。
 
 [建局示例](../crates/hsr_kernel/examples/axis480.rs)从[正式满练输入](../crates/hsr_kernel/examples/axis480-peak-12-extreme-max.json)分别重建 71、99。检查 `result.Ok.setup` 和 `boundary`；`result.Err` 不是输。`setup` 是入场结算后、自动队列清空前的状态，首窗另看 `players`。第 12 期绝境王棋 `30512022` 为 120 级、精英组 169、事件 30504；`maxTurns=140` 不是三轮裁决。空前缀两局均先到 AV 0 火花 `Insert`（a6，occurrence 0），BP 5/8、笑点 16。严格建局按给定目录只读建索引；若改用自备目录、内存或预建索引，调用方须保证同版且数据完整。
 
@@ -42,8 +46,9 @@ mise x rust@1.99.1 -- cargo test --offline --locked -p hsr_kernel --lib -- stric
 
 - [练度、实例与换装](axis-loadout.md) · [模式裁决和跨路历史](axis-modes.md) · [保留世界与测量口径](axis-performance.md)。`setup.historyGap` 标记缺史或未核对装备占用；不给缺证的整关结果。
 - [八步原件](../crates/hsr_kernel/tests/fixtures/axis480-peak-confirm-8.json)含三次不指定掉落的确认。已实走银狼 100 发和 3 次道具抽取；[逐发对照](../crates/hsr_kernel/tests/axis_bounces.rs)仅在探索中轮询落点。八步耗尽不是胜负。
-- 八步加[319 步阶段后缀](../crates/hsr_kernel/tests/fixtures/axis480-peak-phases-tail.json)到第三阶段，单用这 327 步会在 t41 a332 耗尽。再接[104 步终局后缀](../crates/hsr_kernel/tests/fixtures/axis480-peak-verdict-tail.json)即完整的旧格式命令。加载时逐步绑定[录制种子 71 的来源](../crates/hsr_kernel/tests/fixtures/axis480-peak-verdict-sources.json)，不从复核局补字段；带来源的完整 v2 轴（紧凑 JSON 无尾换行）SHA-256 `8d583766fd5c83af25c1b5fd62ea40950ef79d20a5fd6b564f14e046a91b3a91`。71 的[终局回归](../crates/hsr_kernel/tests/axis_peak.rs)在 t53 a432、AV 410.02050326545003 确认第三阶段本体已死、死亡事件已派发，原生 `Victory`，用 2 轮，无阵亡，3007 达标；`credited_knight_stars=9` 不等于有实际骑士历史。两次抓人使用同版玩家实测支持的特定选择器规则：当前 HP 加个人盾唯一明确最高，非官方通用算法。
-- [全程抽前暂停回归](../crates/hsr_kernel/tests/axis_random_resume.rs)在同轴 71 逐点自然放行 3709 次（3128 弹射、54 暴击、312 配置抽取、213 概率判断、2 敌方选靶）。与从头无控重建的终局快照相同，去除开关记录后的轨迹逐字节一致：432 次行动、另有 1 次自动大招、5774 条伤害。另在骑士 `30512012`（3301）实测 382 步原生超时败北，536 次抽前暂停，含 41 次状态命中和 43 次重定向。相对旧版 510 次，首次差异是 t15 a91 游标 113 的 `SetDynamicEntityParam.ParamTargetType=TauntOrRandomEnemy` 补足 4/3/2 槽洗牌；t110 a297 游标 532 的 `RetargetList.ByRandom` 另补全池洗牌。逐抽自然放行与新版无控轨迹、快照一致。只覆盖这些路径实际抽取。
+- **历史版记录**：八步加[319 步阶段后缀](../crates/hsr_kernel/tests/fixtures/axis480-peak-phases-tail.json)到第三阶段，单用这 327 步会在 t41 a332 耗尽。再接[104 步终局后缀](../crates/hsr_kernel/tests/fixtures/axis480-peak-verdict-tail.json)即完整的旧格式命令。加载时逐步绑定[录制种子 71 的来源](../crates/hsr_kernel/tests/fixtures/axis480-peak-verdict-sources.json)，不从复核局补字段；带来源的完整 v2 轴（紧凑 JSON 无尾换行）SHA-256 `8d583766fd5c83af25c1b5fd62ea40950ef79d20a5fd6b564f14e046a91b3a91`。71 的[终局回归](../crates/hsr_kernel/tests/axis_peak.rs)在 t53 a432、AV 410.02050326545003 确认第三阶段本体已死、死亡事件已派发，原生 `Victory`，用 2 轮，无阵亡，3007 达标；`credited_knight_stars=9` 不等于有实际骑士历史。两次抓人使用同版玩家实测支持的特定选择器规则：当前 HP 加个人盾唯一明确最高，非官方通用算法。
+- [新版 437 步](../crates/hsr_kernel/tests/fixtures/axis480-peak-verdict-437.json)内含录制时的来源锚。种子 71 前 34 步与旧轴相同，第 35 步选择右杯，后续按当局合法菜单重新录制。原生胜利，1 轮，无阵亡。[全程抽前暂停回归](../crates/hsr_kernel/tests/axis_random_resume.rs)自然放行 3645 次（3037 弹射、54 暴击、325 配置抽取、216 概率判断、13 敌方选靶），443 次行动、2 次自动大招、5890 条伤害。去除暂停开关后轨迹与无控重建逐字节相同，终局快照一致。这是开发回归，不是留出样本。
+- 骑士 `30512012`（3301）382 步、7 轮超时败北，637 次抽前暂停，含 86 次状态命中判定和 88 次重定向。9 次五段攻击逐击核对目标。独角兽 `30128101`（3301）在游标 28 消费群攻锁靶，29、30 无放回抽取两人，覆盖 12 种有序分支。
 - 另一条 157 步诊断轴的 16 个留出样本有 15 次错锚、1 次原生超时败北，不是通关率。只有原生裁决才能计胜败，`Unknown` 不算输；未覆盖的暂停祖先仍可能报告缺口。10 万个共享前缀句柄不等于 10 万个已分歧常驻世界。
 
 ### 其他实测与未证边界

@@ -1327,22 +1327,28 @@ impl BattleWorld {
     }
 
     pub fn sync_hp_shared_subtargets(&mut self, main_id: &str) {
-        let sub_ids: Vec<String> = self
-            .hp_shared_groups
-            .iter()
-            .filter_map(|(sid, mid)| (mid == main_id).then(|| sid.clone()))
+        self.update_shared_hp(main_id);
+    }
+
+    // Only the hit that actually crosses zero owns a part's limbo callbacks.
+    pub(in crate::vm) fn update_shared_hp(&mut self, main_id: &str) -> Vec<String> {
+        let mut fallen = Vec::new();
+        if self.hp_shared_groups.is_empty() {
+            return fallen;
+        }
+        let sub_ids: Vec<_> = self.entities.iter()
+            .filter(|e| self.hp_shared_groups.get(&e.name).is_some_and(|main| main == main_id))
+            .map(|e| e.name.clone())
             .collect();
         if sub_ids.is_empty() {
-            return;
+            return fallen;
         }
         let main_max = self.calculate_entity_stat(main_id, StatType::MaxHpPercent, false, None);
         if main_max <= 0.0 {
-            return;
+            return fallen;
         }
-        let (main_cur, main_vm_limbo) = self
-            .get_entity(main_id)
-            .map(|e| (e.current_hp, e.vm_limbo_pending))
-            .unwrap_or((0.0, false));
+        let Some(main) = self.get_entity(main_id) else { return fallen };
+        let (main_cur, main_vm_limbo) = (main.current_hp, main.vm_limbo_pending);
         let hp_ratio = (main_cur / main_max).max(0.0);
         for sid in sub_ids {
             if sid == main_id {
@@ -1364,8 +1370,23 @@ impl BattleWorld {
                 } else if no_sub_die && new_hp < 0.001 {
                     new_hp = 0.001;
                 }
+                let was_alive = sub_ent.death_state() == crate::entity::DeathState::Alive;
                 sub_ent.current_hp = new_hp;
+                if was_alive && new_hp == 0.0 && !sub_ent.is_infinite_hp {
+                    fallen.push(sid);
+                } else if new_hp > 0.0 && sub_ent.in_attack_limbo {
+                    self.cancel_hit_death(&sid);
+                }
             }
+        }
+        fallen
+    }
+
+    pub(in crate::vm) fn cancel_hit_death(&mut self, tid: &str) {
+        if let Some(entity) = self.get_entity_mut(tid).filter(|e| e.current_hp > 0.0 && e.in_attack_limbo) {
+            entity.in_attack_limbo = false;
+            self.pending_dying_entities.retain(|(id, _)| id != tid);
+            self.pending_skip_dead_enemies.retain(|(id, _)| id != tid);
         }
     }
 
@@ -1568,6 +1589,7 @@ impl BattleWorld {
                     self.view_dist_snaps[idx] = e.distance_remaining;
                     v.remaining_av = e.remaining_av(v.speed);
                 }
+                v.in_attack_limbo = e.in_attack_limbo;
                 v.in_revivable_limbo = e.in_revivable_limbo;
                 if v.in_deathrattle_limbo != e.in_deathrattle_limbo {
                     v.in_deathrattle_limbo = e.in_deathrattle_limbo;
@@ -1577,6 +1599,12 @@ impl BattleWorld {
                 }
                 if v.vm_limbo_pending != e.vm_limbo_pending {
                     v.vm_limbo_pending = e.vm_limbo_pending;
+                }
+                if v.vm_phase_change_pending != e.vm_phase_change_pending {
+                    v.vm_phase_change_pending = e.vm_phase_change_pending;
+                }
+                if v.removed_from_battle != e.removed_from_battle {
+                    v.removed_from_battle = e.removed_from_battle;
                 }
                 let fi = Some(idx as f64);
                 if v.formation_index != fi {
@@ -1742,10 +1770,13 @@ impl BattleWorld {
                 v.max_energy = e.max_energy;
                 v.remaining_av = rem_av;
                 v.speed = cur_spd;
+                v.in_attack_limbo = e.in_attack_limbo;
                 v.in_revivable_limbo = e.in_revivable_limbo;
                 v.in_deathrattle_limbo = e.in_deathrattle_limbo;
                 v.in_servant_init = e.in_servant_init;
                 v.vm_limbo_pending = e.vm_limbo_pending;
+                v.vm_phase_change_pending = e.vm_phase_change_pending;
+                v.removed_from_battle = e.removed_from_battle;
                 v.formation_index = Some(idx as f64);
 
                 if !meta_unchanged {
@@ -1853,10 +1884,13 @@ impl BattleWorld {
                     protected_weaknesses: e.protected_weaknesses.iter().cloned().collect(),
                     master_name: e.master_name.clone(),
                     summoner_name: e.master_name.clone(),
+                    in_attack_limbo: e.in_attack_limbo,
                     in_revivable_limbo: e.in_revivable_limbo,
                     in_deathrattle_limbo: e.in_deathrattle_limbo,
                     in_servant_init: e.in_servant_init,
                     vm_limbo_pending: e.vm_limbo_pending,
+                    vm_phase_change_pending: e.vm_phase_change_pending,
+                    removed_from_battle: e.removed_from_battle,
                     spawn_seq: e.spawn_seq,
                     formation_index: Some(idx as f64),
                     custom_value_tags: Vec::new(),

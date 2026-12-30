@@ -65,6 +65,44 @@ fn finished(world: &BattleWorld) {
 }
 
 #[test]
+fn flagged_lifetimes_and_wrapped_projectile_resume_only_their_own_targets() {
+    let mut world = actor();
+    world.add_entity(Entity::new(EntityId(2), "other", 100., 1000., true));
+    let mut ids = Vec::new();
+    for (name, flag, owner) in [
+        ("shock", "STAT_DOT_Electric", "actor"), ("shock2", "STAT_DOT_Electric", "actor"),
+        ("burn", "STAT_DOT_Burn", "actor"), ("remote", "STAT_DOT_Electric", "other"),
+    ] {
+        world.bundle_mut().load_global_modifier_value(name, &json!({
+            "BehaviorFlagList":[flag], "LifeTime":{"FixedValue":{"Value":2}}
+        }));
+        ids.push(world.grant_modifier_simple(owner, "actor", name).unwrap().unwrap());
+    }
+    world.bundle_mut().load_ability_value("wrapper", &json!({"OnStart":[
+        {"$type":"RPG.GameCore.SetModifierValueByBehaviorFlag", "TargetType":{"Alias":"Caster"},
+         "ModifierBehaviorFlags":["STAT_DOT_Electric"],"ModifyFunction":"Add","ValueType":"LifeTime","Value":2},
+        {"$type":"RPG.GameCore.CreateTeamFormationSnapshot","Team":"TeamLight"},
+        {"$type":"RPG.GameCore.AttachPreshowDamageTypeForSkill","SkillNameList":["Skill01"]},
+        {"$type":"RPG.GameCore.RestoreTeamFormationSnapshot","Team":"TeamLight"},
+        {"$type":"RPG.GameCore.TaskConfig"},
+        {"$type":"RPG.GameCore.MakeSuccess","Task":{"$type":"RPG.GameCore.FireProjectile",
+            "OnProjectileHit":[add(1,1), draw(), add(2,1)]}},
+        add(3,1)
+    ]}));
+    world.pause_random_configs(true).unwrap();
+    let mut pending = world.execute_resumable_ability("wrapper", ExecutionContext::new("actor","wrapper"), "OnStart").unwrap();
+    let p = world.pending_random().unwrap();
+    assert_eq!(fields(&world)[..3], [Some(1.), None, None]);
+    world.resume_ability(&mut pending, &p.id, None).unwrap();
+    assert_eq!(fields(&world)[..3], [Some(1.); 3]);
+    assert_eq!(ids.iter().map(|&uid| world.modifier_engine.get_modifier(uid).unwrap().life_time)
+        .collect::<Vec<_>>(), [Some(4.), Some(4.), Some(2.), Some(2.)]);
+    finished(&world);
+    let bad = json!({"$type":"RPG.GameCore.MakeSuccess","Task":{"$type":"RPG.GameCore.UnknownMechanic"}});
+    assert!(world.execute_task(&bad, &mut ExecutionContext::new("actor","wrapper")).is_err());
+}
+
+#[test]
 fn fork_nested_raw_and_compiled_tails_without_replaying_prefix() {
     let mut world = fixture();
     world.pause_random_configs(true).unwrap();
@@ -1406,6 +1444,112 @@ fn strict_missing_references_report_the_call_site_before_running_the_tail() {
 }
 
 #[test]
+fn lethal_shared_hit_resumes_each_fallen_part_once_and_respects_hp_floors() {
+    use crate::entity::DeathState;
+    for target in ["body", "a"] {
+        let mut w = actor();
+        w.get_entity_mut("actor").unwrap().base_atk = 1000.;
+        for (id, name) in [(2, "body"), (3, "a"), (4, "b"), (5, "locked"), (6, "protected")] {
+            w.add_entity(Entity::new(EntityId(id), name, 80., 10., true));
+            if name != "body" {
+                w.hp_shared_groups.insert(name.into(), "body".into());
+            }
+        }
+        w.hp_shared_no_sub_die.insert("protected".into());
+        w.get_entity_mut("locked").unwrap().locked_hp_thresholds.insert("lock".into(), 1.);
+        w.bundle_mut().load_global_modifier_value("watch", &json!({"_CallbackList":[
+            {"Event":"OnTriggerLimbo","CallbackConfig":[add(1,1),draw(),add(2,1)]},
+            {"Event":"OnListenCharacterLimbo","CallbackConfig":[add(3,1)]},
+            {"Event":"OnListenCharacterDie","CallbackConfig":[add(4,1)]}
+        ]}));
+        w.grant_modifier_simple("actor", "actor", "watch").unwrap();
+        w.bundle_mut().load_ability_value("hit", &json!({"OnStart":[
+            {"$type":"RPG.GameCore.DamageByAttackProperty","TargetType":{"Alias":"AbilityTargetEntity"},
+             "AttackProperty":{"DamagePercentage":1.0}},
+            {"$type":"RPG.GameCore.SkillPerformFinish"}
+        ]}));
+        let mut ctx = ExecutionContext::new("actor", "hit");
+        ctx.ability_target_ids.push(target.into());
+        let mut direct = w.clone();
+        direct.execute_ability("hit", ctx.clone(), "OnStart").unwrap();
+        w.pause_random_configs(true).unwrap();
+        let mut paused = w.execute_resumable_ability("hit", ctx, "OnStart").unwrap();
+        for _ in 0..3 {
+            let p = w.pending_random().unwrap();
+            assert!(paused.as_ref().unwrap().valid_checkpoint(&p, &w.task_path));
+            for name in ["body", "a", "b"] {
+                assert_eq!(w.get_entity(name).unwrap().death_state(), DeathState::AttackLimbo);
+            }
+            w.resume_ability(&mut paused, &p.id, None).unwrap();
+        }
+        assert!(paused.is_none());
+        assert_eq!(w.random_events(), direct.random_events());
+        assert_eq!(w.damage_log.len(), 1);
+        assert_eq!(fields(&w)[..4], [Some(3.); 4]);
+        assert_eq!(fields(&w), fields(&direct));
+        for name in ["body", "a", "b"] {
+            let e = w.get_entity(name).unwrap();
+            assert_eq!(e.death_state(), DeathState::Dead);
+            assert!(e.listen_die_dispatched);
+        }
+        assert_eq!(w.get_entity("locked").unwrap().current_hp, 1.);
+        assert_eq!(w.get_entity("protected").unwrap().current_hp, 0.001);
+        assert!(w.pending_dying_entities.is_empty());
+    }
+}
+
+#[test]
+fn skill_finish_separates_limbo_attack_hooks_and_final_death() {
+    use crate::entity::DeathState;
+    for process_end in [false, true] {
+        let mut w = actor();
+        w.get_entity_mut("actor").unwrap().base_atk = 1000.;
+        let mut enemy = Entity::new(EntityId(2), "mob", 80., 1., true);
+        enemy.max_toughness = 10.;
+        enemy.current_toughness = 10.;
+        enemy.weaknesses.push("Fire".into());
+        w.add_entity(enemy);
+        w.bundle_mut().load_global_modifier_value("listener", &json!({"_CallbackList":[
+            {"Event":"OnTriggerLimbo","CallbackConfig":[add(1,1),draw(),add(2,1)]},
+            {"Event":"OnListenCharacterLimbo","CallbackConfig":[add(3,1)]},
+            {"Event":"OnAfterAttack","CallbackConfig":[add(4,1)]},
+            {"Event":"OnListenCharacterDie","CallbackConfig":[add(5,1)]},
+            {"Event":"OnTriggerBreak","CallbackConfig":[add(6,1)]}
+        ]}));
+        w.grant_modifier_simple("actor","actor","listener").unwrap();
+        w.bundle_mut().load_ability_value("first", &json!({"OnStart":[
+            {"$type":"RPG.GameCore.DamageByAttackProperty","TargetType":{"Alias":"AllEnemy"},
+             "AttackProperty":{"DamagePercentage":1.0}},
+            {"$type":"RPG.GameCore.SkillPerformFinish","SkipAttackSettlement":true,"ProcessAttackEnd":process_end},
+            {"$type":"RPG.GameCore.TriggerSkipDeadHandler"}
+        ]}));
+        w.bundle_mut().load_ability_value("last", &json!({"OnStart":[
+            {"$type":"RPG.GameCore.DamageByAttackProperty","TargetType":{"Alias":"AbilityTargetEntity"},
+             "AttackProperty":{"FormulaType":"ByBreakDamage","BreakDamagePercentage":1.0,
+                "StanceValue":10.0,"DamageType":{"DamageType":"Fire"}}},
+            {"$type":"RPG.GameCore.SkillPerformFinish"}
+        ]}));
+        w.pause_random_configs(true).unwrap();
+        let mut paused = w.execute_resumable_ability("first",ExecutionContext::new("actor","first"),"OnStart").unwrap();
+        let p = w.pending_random().unwrap();
+        assert!(paused.as_ref().unwrap().valid_checkpoint(&p, &w.task_path));
+        assert_eq!(w.get_entity("mob").unwrap().death_state(),DeathState::AttackLimbo);
+        w.resume_ability(&mut paused,&p.id,None).unwrap();
+        assert_eq!(fields(&w),[Some(1.),Some(1.),Some(1.),process_end.then_some(1.),None,None]);
+        assert_eq!(w.pending_skip_dead_enemies.len(),1);
+        let mut ctx = ExecutionContext::new("actor","last");
+        ctx.ability_target_ids.push("mob".into());
+        w.execute_ability("last",ctx,"OnStart").unwrap();
+        w.settle_attack_boundary().unwrap();
+        let mob = w.get_entity("mob").unwrap();
+        assert_eq!(mob.death_state(),DeathState::Dead);
+        assert!(mob.is_broken && mob.listen_die_dispatched);
+        assert_eq!(fields(&w),[Some(1.),Some(1.),Some(1.),Some(1.),Some(1.),Some(1.)]);
+        assert!(w.pending_skip_dead_enemies.is_empty());
+    }
+}
+
+#[test]
 fn after_attack_keeps_listener_and_death_tails_at_explicit_or_implicit_settlement() {
     for explicit in [false, true] {
         let mut world = actor();
@@ -2071,5 +2215,196 @@ fn condition_consumers_keep_short_circuits_counts_and_loop_offsets() {
     assert_eq!(world.task_count, direct.task_count);
     assert_eq!(world.random_events(), direct.random_events());
     world.finish_random_controls().unwrap();
+    finished(&world);
+}
+
+fn damage_summary(world: &BattleWorld) -> Vec<(&str, f64, bool)> {
+    world
+        .damage_log
+        .iter()
+        .map(|r| (r.target_id.as_str(), r.breakdown.final_damage, r.breakdown.is_crit))
+        .collect()
+}
+
+#[test]
+fn death_listener_cases_resume_each_event_from_cbor_checkpoint() {
+    use crate::entity::DeathState;
+    use crate::vm::random::RandomKind;
+
+    for event in [
+        "OnBeforeDying",
+        "OnListenCharacterDie",
+        "OnDestroy",
+        "OnListenModifierRemove",
+    ] {
+        let mut world = actor();
+        world.get_entity_mut("actor").unwrap().base_atk = 1000.;
+        world.add_entity(Entity::new(EntityId(2), "victim", 100., 1., true));
+        world.bundle_mut().load_global_modifier_value(
+            "marker",
+            &json!({"_CallbackList":[{"Event":event,"CallbackConfig":[add(1,1),draw(),add(2,1)]}]}),
+        );
+        world.bundle_mut().load_global_modifier_value("removed", &json!({}));
+        let owner = if matches!(event, "OnBeforeDying" | "OnDestroy") { "victim" } else { "actor" };
+        let marker = world.grant_modifier_simple(owner, owner, "marker").unwrap().unwrap();
+        let removed = world.grant_modifier_simple("victim", "victim", "removed").unwrap().unwrap();
+        world.bundle_mut().load_ability_value(
+            "hit",
+            &json!({"OnStart":[
+                {"$type":"RPG.GameCore.DamageByAttackProperty",
+                 "TargetType":{"Alias":"AbilityTargetEntity"},
+                 "AttackProperty":{"DamagePercentage":1.0}},
+                {"$type":"RPG.GameCore.SkillPerformFinish"}
+            ]}),
+        );
+        let mut ctx = ExecutionContext::new("actor", "hit");
+        ctx.ability_target_ids.push("victim".into());
+        let mut direct = world.clone();
+        direct.execute_ability("hit", ctx.clone(), "OnStart").unwrap();
+
+        world.pause_random_configs(true).unwrap();
+        let mut paused = world.execute_resumable_ability("hit", ctx, "OnStart").unwrap();
+        let mut stops = 0usize;
+        while let Some(point) = world.pending_random() {
+            stops += 1;
+            assert_eq!(point.id.kind, RandomKind::RandomConfig, "{event}");
+            assert!(paused.as_ref().unwrap().valid_checkpoint(&point, &world.task_path), "{event}");
+            assert_eq!(world.entity_dynamics.get_str(owner, 1), Some(1.), "{event}");
+            assert_eq!(world.entity_dynamics.get_str(owner, 2), None, "{event}");
+            assert!(world.modifier_engine.get_modifier(marker).is_some(), "{event}: marker visible");
+            assert_eq!(
+                world.modifier_engine.get_modifier(removed).is_some(),
+                event != "OnListenModifierRemove",
+                "{event}: removed visibility",
+            );
+            let mut bytes = Vec::new();
+            ciborium::into_writer(&paused, &mut bytes).unwrap();
+            paused = ciborium::from_reader(bytes.as_slice()).unwrap();
+            world.resume_ability(&mut paused, &point.id, None).unwrap();
+        }
+        assert_eq!(stops, 1, "{event}");
+        assert!(paused.is_none(), "{event}");
+        assert_eq!(world.entity_dynamics.get_str(owner, 1), Some(1.), "{event}");
+        assert_eq!(world.entity_dynamics.get_str(owner, 2), Some(1.), "{event}");
+        assert_eq!(world.entity_dynamics.get_str(owner, 1), direct.entity_dynamics.get_str(owner, 1), "{event}");
+        assert_eq!(world.entity_dynamics.get_str(owner, 2), direct.entity_dynamics.get_str(owner, 2), "{event}");
+        assert!(world.modifier_engine.get_modifier(removed).is_none(), "{event}");
+        assert_eq!(world.modifier_engine.get_modifier(marker).is_some(), owner == "actor", "{event}");
+        assert_eq!(damage_summary(&world).len(), 1, "{event}");
+        assert_eq!(damage_summary(&world), damage_summary(&direct), "{event}");
+        assert_eq!(world.random_events(), direct.random_events(), "{event}");
+        assert_eq!(world.task_count, direct.task_count, "{event}");
+        let victim = world.get_entity("victim").unwrap();
+        assert_eq!((victim.death_state(), victim.current_hp, victim.listen_die_dispatched), (DeathState::Dead, 0., true), "{event}");
+        assert!(world.pending_dying_entities.is_empty(), "{event}");
+        finished(&world);
+    }
+}
+
+#[test]
+fn simultaneous_lethal_hit_resumes_death_destroy_and_remove_listeners_without_duplicates() {
+    use crate::entity::DeathState;
+    use crate::vm::random::RandomKind;
+
+    let mut world = actor();
+    world.get_entity_mut("actor").unwrap().base_atk = 1000.;
+    for (id, name) in [(2, "a"), (3, "b")] {
+        world.add_entity(Entity::new(EntityId(id), name, 100., 1., true));
+    }
+    world.bundle_mut().load_global_modifier_value(
+        "dying",
+        &json!({"_CallbackList":[{"Event":"OnBeforeDying","CallbackConfig":[add(1,1),draw(),add(5,1)]}]}),
+    );
+    world.bundle_mut().load_global_modifier_value(
+        "fragile",
+        &json!({"_CallbackList":[{"Event":"OnDestroy","CallbackConfig":[add(3,1),draw(),add(5,1)]}]}),
+    );
+    world.bundle_mut().load_global_modifier_value(
+        "watch",
+        &json!({"_CallbackList":[
+            {"Event":"OnListenCharacterDie","CallbackConfig":[add(2,1),draw(),add(5,1)]},
+            {"Event":"OnListenModifierRemove","CallbackConfig":[add(4,1),draw(),add(5,1)]}
+        ]}),
+    );
+    let watch = world.grant_modifier_simple("actor", "actor", "watch").unwrap().unwrap();
+    let a_dying = world.grant_modifier_simple("a", "actor", "dying").unwrap().unwrap();
+    let a_fragile = world.grant_modifier_simple("a", "actor", "fragile").unwrap().unwrap();
+    let b_dying = world.grant_modifier_simple("b", "actor", "dying").unwrap().unwrap();
+    let b_fragile = world.grant_modifier_simple("b", "actor", "fragile").unwrap().unwrap();
+    world.bundle_mut().load_ability_value(
+        "sweep",
+        &json!({"OnStart":[
+            local(19),
+            {"$type":"RPG.GameCore.DamageByAttackProperty",
+             "TargetType":{"Alias":"AllDarkTeam"},
+             "AttackProperty":{"DamagePercentage":1.0}},
+            {"$type":"RPG.GameCore.SkillPerformFinish"},
+            copy_local(6)
+        ]}),
+    );
+    let ctx = ExecutionContext::new("actor", "sweep");
+    let mut direct = world.clone();
+    direct.execute_ability("sweep", ctx.clone(), "OnStart").unwrap();
+
+    world.pause_random_configs(true).unwrap();
+    let mut paused = world.execute_resumable_ability("sweep", ctx, "OnStart").unwrap();
+    let tracked = [a_dying, a_fragile, b_dying, b_fragile];
+    let mut stops = 0usize;
+    while let Some(point) = world.pending_random() {
+        assert_eq!(point.id.kind, RandomKind::RandomConfig, "pause {stops}");
+        assert!(paused.as_ref().unwrap().valid_checkpoint(&point, &world.task_path), "pause {stops}");
+        assert_eq!(world.damage_log.len(), 2, "pause {stops}: no duplicate hits");
+        assert!(fields(&world)[5].is_none(), "pause {stops}: tail must wait");
+        let present = tracked.map(|uid| world.modifier_engine.get_modifier(uid).is_some());
+        let expected = match stops {
+            0..=3 => [true, true, true, true],
+            4 | 5 => [false, true, true, true],
+            6 => [false, false, true, true],
+            7 | 8 => [false, false, false, true],
+            9 => [false, false, false, false],
+            _ => panic!("unexpected extra pause {stops}: {point:?}"),
+        };
+        assert_eq!(present, expected, "pause {stops}: {point:?}");
+        if stops == 5 {
+            assert!(world.modifier_engine.has_modifier("a", "fragile", None));
+        } else if stops == 6 {
+            assert!(!world.modifier_engine.has_modifier("a", "fragile", None));
+        } else if stops == 8 {
+            assert!(world.modifier_engine.has_modifier("b", "fragile", None));
+        } else if stops == 9 {
+            assert!(!world.modifier_engine.has_modifier("b", "fragile", None));
+        }
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&paused, &mut bytes).unwrap();
+        let mut fork = world.clone();
+        let mut fork_frame = ciborium::from_reader(bytes.as_slice()).unwrap();
+        fork.resume_ability(&mut fork_frame, &point.id, Some(&point.candidates[0].value)).unwrap();
+        assert_eq!(world.pending_random(), Some(point.clone()));
+        assert_eq!(world.random_cursor(), point.cursor);
+        paused = ciborium::from_reader(bytes.as_slice()).unwrap();
+        world.resume_ability(&mut paused, &point.id, None).unwrap();
+        stops += 1;
+    }
+    assert_eq!(stops, 10);
+    assert!(paused.is_none());
+    assert_eq!(fields(&world), [2., 2., 2., 4., 10., 19.].map(Some));
+    assert_eq!(fields(&world), fields(&direct));
+    assert_eq!(damage_summary(&world).len(), 2);
+    assert_eq!(damage_summary(&world), damage_summary(&direct));
+    assert_eq!(world.random_events(), direct.random_events());
+    assert_eq!(world.task_count, direct.task_count);
+    assert!(world.modifier_engine.get_modifier(watch).is_some());
+    for uid in tracked {
+        assert!(world.modifier_engine.get_modifier(uid).is_none());
+    }
+    for name in ["a", "b"] {
+        let entity = world.get_entity(name).unwrap();
+        assert_eq!(
+            (entity.death_state(), entity.current_hp, entity.listen_die_dispatched),
+            (DeathState::Dead, 0., true),
+            "{name}",
+        );
+    }
+    assert!(world.pending_dying_entities.is_empty());
     finished(&world);
 }

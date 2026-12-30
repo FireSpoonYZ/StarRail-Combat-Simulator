@@ -2658,6 +2658,8 @@ pub fn compile_monster_ai_json(
                 "target_type": tinfo,
                 "skill_target_type": config["TargetInfo"]["TargetType"].as_str().unwrap_or_default(),
                 "allow_enemy_servant": config["TargetInfo"]["AllowEnemyServant"].as_str().unwrap_or_default(),
+                "target_filter": config["TargetInfo"].get("TargetFilter"),
+                "avoid_self": config["TargetInfo"]["AvoidSelf"] == true,
                 "complex_skill_ai": config.get("ComplexSkillAI"),
                 "verified_hp_shield_ai": verified_hp_shield_ai(tables, config)?,
                 "plain_friend_select": plain_friend_select,

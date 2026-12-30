@@ -223,6 +223,13 @@ struct HpLoss {
     dead: bool,
     limbo: bool,
     notified: u8,
+    shared_deaths: Vec<(String, u8)>,
+}
+
+impl HpLoss {
+    fn valid(&self) -> bool {
+        self.notified <= 5 && self.shared_deaths.iter().all(|(_, next)| (2..=5).contains(next))
+    }
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -240,8 +247,8 @@ struct Landing {
 
 impl Landing {
     fn valid(&self, split: bool) -> bool {
-        self.split_barrier.is_some() == split && self.hp.notified <= 2
-            && self.main.as_ref().is_none_or(|(_, hp)| hp.notified <= 2)
+        self.split_barrier.is_some() == split && self.hp.valid()
+            && self.main.as_ref().is_none_or(|(_, hp)| hp.valid())
     }
 
     fn new(damage: DamageBreakdown, split_barrier: Option<bool>) -> Self {
@@ -544,13 +551,46 @@ impl BattleWorld {
         Ok(hp.actual)
     }
 
-    fn queue_hit_death(&mut self, tid: &str, attacker_id: &str) {
-        if self.modifier_engine.has_behavior_flag(tid, "Deathrattle", None) {
-            if let Some(te) = self.get_entity_mut(tid) { te.in_deathrattle_limbo = true; }
+    fn queue_hit_death(&mut self, tid: &str, attacker_id: &str) -> bool {
+        let Some(e) = self.get_entity_mut(tid) else { return false };
+        if e.current_hp > 0.0 || e.is_infinite_hp || e.in_attack_limbo || e.listen_die_dispatched {
+            return false;
         }
-        if !self.pending_dying_entities.iter().any(|(d, _)| d == tid) {
-            self.pending_dying_entities.push((tid.to_owned(), attacker_id.to_owned()));
+        e.in_attack_limbo = true;
+        self.pending_dying_entities.push((tid.to_owned(), attacker_id.to_owned()));
+        true
+    }
+
+    // The hit owns the limbo notifications, not the later death settlement.
+    fn run_hit_limbo(
+        &mut self, tid: &str, attacker: &str, next: &mut u8, can_suspend: bool,
+    ) -> RunResult {
+        while *next < 5 {
+            let (event, owner, param) = match *next {
+                2 => ("OnTriggerLimbo", Some(attacker), tid),
+                3 => ("OnBeingLimbo", Some(tid), attacker),
+                _ => ("OnListenCharacterLimbo", None, tid),
+            };
+            *next += 1;
+            let mut ctx = ExecutionContext::new(owner.unwrap_or(tid), "");
+            ctx.param_entity_id = Some(param.to_owned());
+            self.run_event(event, owner, None, &mut ctx, can_suspend)?;
         }
+        Ok(())
+    }
+
+    fn enter_hit_limbo(&mut self, tid: &str, attacker: &str) -> Result<(), String> {
+        if self.queue_hit_death(tid, attacker) {
+            self.run_hit_limbo(tid, attacker, &mut 2, false).map_err(Stop::error)?;
+        }
+        Ok(())
+    }
+
+    fn sync_damaged_parts(&mut self, main: &str, attacker: &str) -> Result<(), String> {
+        for part in self.update_shared_hp(main) {
+            self.enter_hit_limbo(&part, attacker)?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -635,19 +675,28 @@ impl BattleWorld {
                 self.run_event("OnLockHPThresholdReached", Some(main_id), None, &mut lock_ctx, can_suspend)?;
             }
         }
-        if hp.notified == 0 { self.sync_hp_shared_subtargets(main_id); }
-        self.notify_hit_loss(main_id, attacker_id, attack_type, hp, can_suspend)?;
-        if hp.dead { self.queue_hit_death(main_id, attacker_id); }
+        self.notify_hit_loss(main_id, attacker_id, attack_type, hp, true, can_suspend)?;
         if hp.limbo { self.trigger_or_defer_limbo(main_id, attacker_id)?; }
         Ok(())
     }
 
     fn notify_hit_loss(
-        &mut self, tid: &str, attacker_id: &str, attack_type: &str, hp: &mut HpLoss, can_suspend: bool,
+        &mut self, tid: &str, attacker_id: &str, attack_type: &str, hp: &mut HpLoss,
+        sync_parts: bool, can_suspend: bool,
     ) -> RunResult {
         let loss = if hp.actual > 0.0 { hp.actual } else { hp.negative };
         if loss <= 0.0 { return Ok(()); }
         if hp.notified == 0 {
+            if hp.dead {
+                hp.dead = self.queue_hit_death(tid, attacker_id);
+            }
+            if sync_parts && hp.actual > 0.0 {
+                for part in self.update_shared_hp(tid) {
+                    if self.queue_hit_death(&part, attacker_id) {
+                        hp.shared_deaths.push((part, 2));
+                    }
+                }
+            }
             hp.notified = 1;
             let mut hp_ctx = Self::hp_change_context(tid, -loss, Some(attacker_id), attack_type, true, None);
             self.run_event("OnHPChange", Some(tid), None, &mut hp_ctx, can_suspend)?;
@@ -656,6 +705,12 @@ impl BattleWorld {
             hp.notified = 2;
             let mut listen_ctx = Self::listen_hp_context(tid, -loss, Some(attacker_id), attack_type, true);
             self.run_event("OnListenHPChange", None, None, &mut listen_ctx, can_suspend)?;
+        }
+        if hp.dead {
+            self.run_hit_limbo(tid, attacker_id, &mut hp.notified, can_suspend)?;
+        }
+        for (part, next) in &mut hp.shared_deaths {
+            self.run_hit_limbo(part, attacker_id, next, can_suspend)?;
         }
         Ok(())
     }
@@ -797,11 +852,7 @@ impl BattleWorld {
                 }
             }
         }
-        if hp.notified == 0 {
-            if hp.actual > 0. && hit.main.is_none() { self.sync_hp_shared_subtargets(tid); }
-            if !split && hp.dead { self.queue_hit_death(tid, attacker_id); }
-        }
-        self.notify_hit_loss(tid, attacker_id, attack_type, hp, can_suspend)?;
+        self.notify_hit_loss(tid, attacker_id, attack_type, hp, hit.main.is_none(), can_suspend)?;
         if std::mem::take(&mut hp.watch_overflow) {
             let overflow = hit.shield.remaining - hp.actual;
             if overflow > 1e-6 {
@@ -812,7 +863,6 @@ impl BattleWorld {
             }
         }
         if hp.limbo { self.trigger_or_defer_limbo(tid, attacker_id)?; }
-        if split && hp.dead { self.queue_hit_death(tid, attacker_id); }
         Ok(())
     }
 
@@ -1443,22 +1493,11 @@ impl BattleWorld {
                         self.dispatch_event("OnLockHPThresholdReached", Some(tid), &mut lock_ctx)?;
                     }
                     if actual_hp_loss > 0.0 {
-                        self.sync_hp_shared_subtargets(tid);
+                        self.sync_damaged_parts(tid, &attacker_id)?;
                     }
                 }
                 if became_dead {
-                    if self
-                        .modifier_engine
-                        .has_behavior_flag(tid, "Deathrattle", None)
-                    {
-                        if let Some(te) = self.get_entity_mut(tid) {
-                            te.in_deathrattle_limbo = true;
-                        }
-                    }
-                    if !self.pending_dying_entities.iter().any(|(d, _)| d == tid) {
-                        self.pending_dying_entities
-                            .push((tid.clone(), attacker_id.clone()));
-                    }
+                    self.enter_hit_limbo(tid, &attacker_id)?;
                 }
                 if actual_hp_loss > 0.0 {
                     self.emit_hp_change(
@@ -1748,7 +1787,7 @@ impl BattleWorld {
         } else {
             let Some(e) = self.get_entity(tid) else { return Ok(None) };
             let target_was_alive = e.current_hp > 0.0 || e.is_infinite_hp;
-            if is_break_dmg && (!target_was_alive || e.vm_limbo_pending) {
+            if !e.is_alive_or_limbo() || e.is_departed || e.removed_from_battle {
                 return Ok(None);
             }
             ctx.current_damage_defender = Some(tid.clone());
@@ -2320,7 +2359,6 @@ impl BattleWorld {
                     let eff_toughness_dmg = if tgt_is_enemy
                         && !tgt_barrier
                         && !damage_blocked
-                        && !is_break_dmg
                         && stance_val > 0.0
                         && tgt_can_stance
                     {
@@ -3408,7 +3446,7 @@ impl BattleWorld {
                     }
                 }
                 if !self.hp_shared_groups.contains_key(tid) {
-                    self.sync_hp_shared_subtargets(tid);
+                    self.sync_damaged_parts(tid, attacker_id)?;
                 }
             }
             if break_lock_hp_reached {
@@ -3420,14 +3458,7 @@ impl BattleWorld {
                 self.emit_hp_change(tid, -real_break_loss, Some(attacker_id), "ElementDamage", true)?;
             }
             if break_killed {
-                if self.modifier_engine.has_behavior_flag(tid, "Deathrattle", None) {
-                    if let Some(te) = self.get_entity_mut(tid) {
-                        te.in_deathrattle_limbo = true;
-                    }
-                }
-                if !self.pending_dying_entities.iter().any(|(d, _)| d == tid) {
-                    self.pending_dying_entities.push((tid.to_string(), attacker_id.to_string()));
-                }
+                self.enter_hit_limbo(tid, attacker_id)?;
             }
             if break_limbo_triggered {
                 self.trigger_or_defer_limbo(tid, attacker_id)?;
@@ -4491,7 +4522,12 @@ impl BattleWorld {
                         value,
                     );
                 }
-                self.sync_hp_shared_subtargets(&tid);
+                let killer = if ctx.caster_id == "__LEVEL__" || ctx.caster_id == tid {
+                    ctx.param_entity_id.as_deref().unwrap_or(&ctx.caster_id)
+                } else {
+                    &ctx.caster_id
+                };
+                self.sync_damaged_parts(&tid, killer)?;
                 self.emit_hp_change_ex(&tid, -actual_loss, None, "", false, ctx.modifier_uid)?;
                 let became_dead = is_enemy
                     && !is_inf
@@ -4499,21 +4535,7 @@ impl BattleWorld {
                         .get_entity(&tid)
                         .is_some_and(|e| e.current_hp <= 0.0 && !e.vm_limbo_pending);
                 if became_dead {
-                    if self.modifier_engine.has_behavior_flag(&tid, "Deathrattle", None) {
-                        if let Some(te) = self.get_entity_mut(&tid) {
-                            te.in_deathrattle_limbo = true;
-                        }
-                    }
-                    let eff_killer = if ctx.caster_id == "__LEVEL__" || ctx.caster_id == tid {
-                        ctx.param_entity_id
-                            .clone()
-                            .unwrap_or_else(|| ctx.caster_id.clone())
-                    } else {
-                        ctx.caster_id.clone()
-                    };
-                    if !self.pending_dying_entities.iter().any(|(d, _)| d == &tid) {
-                        self.pending_dying_entities.push((tid.clone(), eff_killer));
-                    }
+                    self.enter_hit_limbo(&tid, killer)?;
                 }
             }
             if limbo_triggered {
@@ -4657,12 +4679,8 @@ impl BattleWorld {
             {
                 if let Some(e) = self.get_entity_mut(&tid) {
                     e.current_hp = 0.0;
-                    e.in_deathrattle_limbo = true;
                 }
-                if !self.pending_dying_entities.iter().any(|(d, _)| d == &tid) {
-                    self.pending_dying_entities
-                        .push((tid.clone(), ctx.caster_id.clone()));
-                }
+                self.enter_hit_limbo(&tid, &ctx.caster_id)?;
                 continue;
             }
             if is_memosprite {
@@ -4701,6 +4719,7 @@ impl BattleWorld {
                 let wd = e.deferred_listen_die;
                 let dk = std::mem::take(&mut e.deferred_listen_die_killer);
                 e.current_hp = 0.0;
+                e.in_attack_limbo = false;
                 e.in_revivable_limbo = false;
                 e.in_deathrattle_limbo = false;
                 e.deferred_listen_die = false;

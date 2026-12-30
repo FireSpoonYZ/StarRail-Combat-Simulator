@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const MAGIC: &[u8; 8] = b"HSR480\0\x01";
+const MAGIC: &[u8; 8] = b"HSR480\0\x03";
 const MAX_BYTES: usize = 128 << 20;
 const MAX_DEPTH: usize = 128;
 const MAX_ITEMS: usize = 1 << 20;

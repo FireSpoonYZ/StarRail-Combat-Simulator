@@ -276,3 +276,37 @@ fn retarget_list_shuffles_before_the_cap_then_runs_one_body_with_a_second_suffix
         settled(&world);
     }
 }
+
+#[test]
+fn sequence_draws_all_slots_before_hits_and_restores_the_parent_target() {
+    let slots: Vec<_> = (0..5).map(|i| {
+        let target = if i == 0 {
+            sequence(json!([{"Alias":"Caster"}, {"$type":"RPG.GameCore.TargetMapDynamicEntityParam","DynamicKey":"first"}]))
+        } else {
+            json!({"Alias":"ParamEntity"})
+        };
+        json!({"TaskList":[{"$type":"RPG.GameCore.FireProjectile", "TargetType":target,
+            "OnProjectileHit":[store(&format!("hit{i}"), json!({"Alias":"ProjectileHitEntity"}))]}]})
+    }).collect();
+    let mut world = actor(json!([store("first", json!({"Alias":"Caster"})),
+        {"$type":"RPG.GameCore.RetargetPerSequence", "Parallel":true,
+         "TargetType":{"Alias":"AllEnemy"}, "SequenceList":slots},
+        store("after", json!({"Alias":"ParamEntity"}))]));
+    world.pause_retargets(true).unwrap();
+    let mut parent = ctx();
+    parent.param_entity_id = Some("d".into());
+    let mut paused = world.execute_resumable_ability("cast", parent, "OnStart").unwrap();
+    for choice in ["a", "b", "b", "a", "c"] {
+        let p = point(&world, RandomKind::Retarget);
+        assert_eq!(candidates(&p), ["a", "b", "c", "d"]);
+        assert!(paused.as_ref().unwrap().valid_checkpoint(&p, &world.task_path));
+        assert!(!world.dynamic_entity_params.contains_key(&("actor".into(), "hit0".into())));
+        resume(&mut world, &mut paused, Some(choice));
+    }
+    for (i, target) in ["actor", "b", "b", "a", "c"].iter().enumerate() {
+        assert_eq!(saved(&world, &format!("hit{i}")), [*target]);
+    }
+    assert_eq!(saved(&world, "after"), ["d"]);
+    assert!(paused.is_none());
+    settled(&world);
+}

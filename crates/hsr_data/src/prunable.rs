@@ -80,6 +80,7 @@ pub const PRUNABLE_PRESENTATION_TYPES: &[&str] = &[
     "RPG.GameCore.AlignTargetToTeamCenter",
     "RPG.GameCore.AnimSetParameter",
     "RPG.GameCore.ApplyMonsterPhaseOverrideConfig",
+    "RPG.GameCore.AttachPreshowDamageTypeForSkill",
     "RPG.GameCore.AudioSetRTPCValue",
     "RPG.GameCore.AudioSetRTPCValueByRatio",
     "RPG.GameCore.AutoMappingAttachPoint",
@@ -111,6 +112,7 @@ pub const PRUNABLE_PRESENTATION_TYPES: &[&str] = &[
     "RPG.GameCore.ClearTargetTimeSlow",
     "RPG.GameCore.CreateAttachPoint",
     "RPG.GameCore.CreateBattleEventQTEUI",
+    "RPG.GameCore.CreateTeamFormationSnapshot",
     "RPG.GameCore.DebugLog",
     "RPG.GameCore.DecoupleParentTransform",
     "RPG.GameCore.DisableCharacterVO",
@@ -194,7 +196,7 @@ pub const PRUNABLE_PRESENTATION_TYPES: &[&str] = &[
     "RPG.GameCore.ResetCharacterCustomTeamFormation",
     "RPG.GameCore.ResetHeadLookAt",
     "RPG.GameCore.ResetTeammateAttackPerform",
-    "RPG.GameCore.RetargetPerSequence",
+    "RPG.GameCore.RestoreTeamFormationSnapshot",
     "RPG.GameCore.RevertActionEntityToObserveState",
     "RPG.GameCore.SaveModelWhenDead",
     "RPG.GameCore.ScaleCharacterModel",
@@ -333,7 +335,6 @@ pub const PRUNABLE_PRESENTATION_TYPES: &[&str] = &[
     "RPG.GameCore.ShowUIPage",
     "RPG.GameCore.ShowUltraSkillAlternative",
     "RPG.GameCore.SkillExecutionStart",
-    "RPG.GameCore.SkillPerformFinish",
     "RPG.GameCore.SkipPopupUIOffset",
     "RPG.GameCore.SkipTriggerSound",
     "RPG.GameCore.StackAIUpperGroupForSpecified",
@@ -431,6 +432,196 @@ fn retain_objects(
     }
 }
 
+const TRIGGER_ANIM_STATE_WITH_MOVE: &str = "RPG.GameCore.TriggerAnimStateWithMove";
+
+fn trigger_anim_event_time(ev_obj: &Map<String, Value>) -> f64 {
+    ev_obj
+        .get("NormalizedTime")
+        .and_then(Value::as_object)
+        .filter(|nt| {
+            !nt.get("IsDynamic")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        })
+        .and_then(|nt| nt.get("FixedValue"))
+        .and_then(|fv| fv.get("Value"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+}
+
+/// Expand a `RPG.GameCore.TriggerAnimStateWithMove` node into its `EventList` tasks
+/// ordered by `NormalizedTime` (stable on ties). Returns `None` if the node cannot be
+/// expanded safely (e.g. malformed `EventList` or event entry).
+pub fn expand_trigger_anim_state_with_move_event_tasks(
+    obj: &Map<String, Value>,
+) -> Option<Vec<Value>> {
+    if obj.get("$type").and_then(Value::as_str) != Some(TRIGGER_ANIM_STATE_WITH_MOVE) {
+        return None;
+    }
+    let Some(event_list) = obj.get("EventList") else {
+        return Some(Vec::new());
+    };
+    if event_list.is_null() {
+        return Some(Vec::new());
+    }
+    let events = event_list.as_array()?;
+    let mut sorted = Vec::with_capacity(events.len());
+    for ev in events {
+        let ev_obj = ev.as_object()?;
+        let tasks = match ev_obj.get("TaskList") {
+            None | Some(Value::Null) => &[][..],
+            Some(Value::Array(tl)) => tl.as_slice(),
+            Some(_) => return None,
+        };
+        sorted.push((trigger_anim_event_time(ev_obj), tasks));
+    }
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out = Vec::new();
+    for (_, tasks) in sorted {
+        out.extend(tasks.iter().cloned());
+    }
+    Some(out)
+}
+
+fn value_has_trigger_anim_state_with_move(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            map.get("$type").and_then(Value::as_str) == Some(TRIGGER_ANIM_STATE_WITH_MOVE)
+                || map.values().any(value_has_trigger_anim_state_with_move)
+        }
+        Value::Array(items) => items.iter().any(value_has_trigger_anim_state_with_move),
+        _ => false,
+    }
+}
+
+fn expand_trigger_anim_in_hook(obj: &mut Map<String, Value>, key: &str) {
+    if let Some(Value::Array(tasks)) = obj.get_mut(key) {
+        if tasks.iter().any(value_has_trigger_anim_state_with_move) {
+            *tasks = expand_trigger_anim_in_list(tasks);
+        }
+    }
+}
+
+fn expand_trigger_anim_in_task(item: &Value) -> Value {
+    if !value_has_trigger_anim_state_with_move(item) {
+        return item.clone();
+    }
+    let mut cloned = item.clone();
+    let Some(obj) = cloned.as_object_mut() else {
+        return cloned;
+    };
+    let t = obj.get("$type").and_then(Value::as_str).unwrap_or("");
+    if t == "RPG.GameCore.RandomConfig" || t == "RandomConfig" {
+        // RandomConfig.TaskList branches correspond 1-to-1 with OddsList.
+        if let Some(Value::Array(branches)) = obj.get_mut("TaskList") {
+            for branch in branches.iter_mut() {
+                match branch {
+                    Value::Array(tasks) => {
+                        if tasks.iter().any(value_has_trigger_anim_state_with_move) {
+                            *tasks = expand_trigger_anim_in_list(tasks);
+                        }
+                    }
+                    Value::Object(bmap)
+                        if bmap.get("$type").and_then(Value::as_str)
+                            == Some(TRIGGER_ANIM_STATE_WITH_MOVE) =>
+                    {
+                        if let Some(expanded) =
+                            expand_trigger_anim_state_with_move_event_tasks(bmap)
+                        {
+                            *branch = Value::Array(expand_trigger_anim_in_list(&expanded));
+                        }
+                    }
+                    _ => {
+                        if value_has_trigger_anim_state_with_move(branch) {
+                            *branch = expand_trigger_anim_in_task(branch);
+                        }
+                    }
+                }
+            }
+        }
+        return cloned;
+    }
+    for key in [
+        "TaskList",
+        "SuccessTaskList",
+        "FailedTaskList",
+        "FailTaskList",
+        "CallbackConfig",
+        "OnProjectileHit",
+        "OnHit",
+        "DefaultTaskList",
+        "OnBattleEventCreate",
+        "OnSuccess",
+        "OnFail",
+        "PerformTaskList",
+        "OnSelect",
+        "OnServantCreate",
+        "OnNewAvatarCreate",
+    ] {
+        expand_trigger_anim_in_hook(obj, key);
+    }
+    for key in ["CaseList", "CaseTaskList", "Cases", "SequenceList"] {
+        if let Some(Value::Array(entries)) = obj.get_mut(key) {
+            for entry in entries.iter_mut() {
+                if let Some(entry_obj) = entry.as_object_mut() {
+                    expand_trigger_anim_in_hook(entry_obj, "TaskList");
+                }
+            }
+        }
+    }
+    if let Some(Value::Object(seqs)) = obj.get_mut("TemplateParamSequences") {
+        for seq_val in seqs.values_mut() {
+            match seq_val {
+                Value::Array(tasks) => {
+                    if tasks.iter().any(value_has_trigger_anim_state_with_move) {
+                        *tasks = expand_trigger_anim_in_list(tasks);
+                    }
+                }
+                Value::Object(seq_obj) => expand_trigger_anim_in_hook(seq_obj, "TaskList"),
+                _ => {}
+            }
+        }
+    }
+    if let Some(child) = obj.get_mut("Task") {
+        if child
+            .as_object()
+            .and_then(|m| m.get("$type"))
+            .and_then(Value::as_str)
+            != Some(TRIGGER_ANIM_STATE_WITH_MOVE)
+            && value_has_trigger_anim_state_with_move(child)
+        {
+            *child = expand_trigger_anim_in_task(child);
+        }
+    }
+    cloned
+}
+
+fn expand_trigger_anim_in_list(tasks: &[Value]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(tasks.len());
+    for item in tasks {
+        if let Some(obj) = item.as_object() {
+            if obj.get("$type").and_then(Value::as_str) == Some(TRIGGER_ANIM_STATE_WITH_MOVE) {
+                if let Some(expanded) = expand_trigger_anim_state_with_move_event_tasks(obj) {
+                    out.extend(expand_trigger_anim_in_list(&expanded));
+                    continue;
+                }
+            }
+        }
+        out.push(expand_trigger_anim_in_task(item));
+    }
+    out
+}
+
+/// Expand `RPG.GameCore.TriggerAnimStateWithMove` nodes in a task list without pruning
+/// other presentation tasks or dropping non-object entries. Returns `None` when no
+/// `TriggerAnimStateWithMove` node appears anywhere in `tasks`.
+pub fn expand_trigger_anim_state_with_move_tasks(tasks: &[Value]) -> Option<Vec<Value>> {
+    if !tasks.iter().any(value_has_trigger_anim_state_with_move) {
+        return None;
+    }
+    Some(expand_trigger_anim_in_list(tasks))
+}
+
 pub(crate) fn pruned_tasks(tasks: Vec<Value>) -> Vec<Value> {
     let mut out = Vec::new();
     for mut item in tasks {
@@ -438,35 +629,11 @@ pub(crate) fn pruned_tasks(tasks: Vec<Value>) -> Vec<Value> {
             continue;
         };
         let t = obj.get("$type").and_then(Value::as_str).unwrap_or("");
-        if t == "RPG.GameCore.TriggerAnimStateWithMove" {
-            if let Some(Value::Array(events)) = obj.get_mut("EventList") {
-                let mut sorted: Vec<_> = events
-                    .iter_mut()
-                    .filter_map(Value::as_object_mut)
-                    .map(|ev_obj| {
-                        let nt_val = ev_obj
-                            .get("NormalizedTime")
-                            .and_then(|nt| nt.as_object())
-                            .filter(|nt| {
-                                !nt.get("IsDynamic")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false)
-                            })
-                            .and_then(|nt| nt.get("FixedValue"))
-                            .and_then(|fv| fv.get("Value"))
-                            .and_then(Value::as_f64)
-                            .unwrap_or(0.0);
-                        (nt_val, ev_obj)
-                    })
-                    .collect();
-                sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
-                for (_, ev_obj) in sorted {
-                    if let Some(Value::Array(tl)) = ev_obj.remove("TaskList") {
-                        out.extend(pruned_tasks(tl));
-                    }
-                }
+        if t == TRIGGER_ANIM_STATE_WITH_MOVE {
+            if let Some(expanded) = expand_trigger_anim_state_with_move_event_tasks(obj) {
+                out.extend(pruned_tasks(expanded));
+                continue;
             }
-            continue;
         }
         if is_prunable_type(t) {
             continue;
@@ -486,7 +653,7 @@ pub(crate) fn pruned_tasks(tasks: Vec<Value>) -> Vec<Value> {
         ] {
             prune_hook(obj, key);
         }
-        for key in ["CaseList", "CaseTaskList"] {
+        for key in ["CaseList", "CaseTaskList", "SequenceList"] {
             retain_objects(obj, key, |entry| prune_hook(entry, "TaskList"));
         }
         out.push(item);
@@ -547,5 +714,65 @@ pub(crate) fn prune_ability(value: &mut Value) {
             prune_modifier(modifier);
             modifier.is_object()
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn expand_trigger_anim_reuses_time_order_without_global_pruning() {
+        let plain = vec![
+            json!({"$type": "RPG.GameCore.PlayVideo"}),
+            json!("non_object_stub"),
+        ];
+        assert!(expand_trigger_anim_state_with_move_tasks(&plain).is_none());
+
+        let raw = vec![
+            json!({
+                "$type": "RPG.GameCore.TriggerAnimStateWithMove",
+                "EventList": [
+                    {"NormalizedTime": {"FixedValue": {"Value": 0.5}}, "TaskList": [{"Id": 3}]},
+                    {"NormalizedTime": {"FixedValue": {"Value": 0.1}}, "TaskList": [{"Id": 1}]},
+                    {"NormalizedTime": {"FixedValue": {"Value": 0.1}}, "TaskList": [{"$type": "RPG.GameCore.PlayVideo"}, {"Id": 2}]}
+                ]
+            }),
+            json!({
+                "$type": "RPG.GameCore.RandomConfig",
+                "OddsList": [1, 1],
+                "TaskList": [
+                    [{"$type": "RPG.GameCore.TriggerAnimStateWithMove", "EventList": [{"TaskList": [{"Id": 4}]}]}],
+                    []
+                ]
+            }),
+        ];
+        let expanded = expand_trigger_anim_state_with_move_tasks(&raw).unwrap();
+        assert_eq!(
+            expanded,
+            vec![
+                json!({"Id": 1}),
+                json!({"$type": "RPG.GameCore.PlayVideo"}),
+                json!({"Id": 2}),
+                json!({"Id": 3}),
+                json!({
+                    "$type": "RPG.GameCore.RandomConfig",
+                    "OddsList": [1, 1],
+                    "TaskList": [[{"Id": 4}], []]
+                }),
+            ]
+        );
+        assert!(expand_trigger_anim_state_with_move_tasks(&expanded).is_none());
+
+        let malformed = vec![json!({
+            "$type": "RPG.GameCore.TriggerAnimStateWithMove",
+            "EventList": 123
+        })];
+        assert_eq!(
+            expand_trigger_anim_state_with_move_tasks(&malformed),
+            Some(malformed.clone())
+        );
+        assert_eq!(prune_task_list(&malformed), malformed);
     }
 }

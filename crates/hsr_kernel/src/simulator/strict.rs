@@ -3,7 +3,7 @@
 use super::{ActionKind, ExecutionContext, FxHashMap, TurnSimulator};
 use crate::scheduler::InsertSource;
 use crate::stage::enemy_ai::EnemyTargetTail;
-use crate::stage::runner::{ControlTail, SuspendedSkill};
+use crate::stage::runner::{ControlTail, SuspendedSkill, UltimateTail};
 use crate::vm::random::{RandomId, RandomPoint};
 use serde::{Deserialize, Serialize};
 
@@ -165,6 +165,7 @@ pub(crate) struct StrictState {
     pub(crate) skill: Option<Box<SuspendedSkill>>,
     pub(crate) enemy_target: Option<Box<EnemyTargetTail>>,
     pub(crate) confirm: Option<Box<ControlTail>>,
+    pub(crate) ultimate: Option<Box<UltimateTail>>,
     pub(crate) receipt: Option<Box<Receipt>>,
     occurrence: u64,
     pub(super) insert_source: Option<(Box<InsertSource>, u64)>,
@@ -174,14 +175,14 @@ pub(crate) struct StrictState {
     enemy: bool,
     ready_events: Vec<String>,
     countdown_ticks: FxHashMap<String, u64>,
-    use_types: crate::vm::executor::Shared<FxHashMap<String, FxHashMap<String, String>>>,
+    pub(crate) use_types: crate::vm::executor::Shared<FxHashMap<String, FxHashMap<String, String>>>,
     held_target: FxHashMap<String, (String, usize)>,
     gap: Option<String>,
 }
 
 impl StrictState {
     pub(crate) fn control_paused(&self) -> bool {
-        self.skill.is_some() || self.confirm.is_some()
+        self.skill.is_some() || self.confirm.is_some() || self.ultimate.is_some()
     }
 
     pub(super) fn begin_turn(&mut self, ctx: ExecutionContext, enemy: bool) {
@@ -263,6 +264,11 @@ impl TurnSimulator {
         Ok(match window {
             Window::Insert => SourceAnchor::Insert(insert.ok_or("missing insert parent")?),
             Window::Continuous => SourceAnchor::Continuous { insert, step },
+            Window::Confirm if self.strict.ultimate.is_some() => SourceAnchor::Confirm {
+                insert,
+                step,
+                press: self.strict.ultimate.as_ref().unwrap().one_more_steps + 1,
+            },
             Window::Confirm => SourceAnchor::Confirm {
                 insert,
                 step: step.checked_sub(1).ok_or("missing confirmation parent")?,
@@ -310,11 +316,12 @@ impl TurnSimulator {
             if let Some(err) = self.strict_error() {
                 return Err(err);
             }
-            if stop(self) {
-                return Ok(None);
-            }
+            // A suspended OnPhase1 may have advanced the level counter but not yet finished its actor tick.
             if let Some(point) = self.world.pending_random() {
                 return Ok(Some(Advance::Chance(point)));
+            }
+            if stop(self) {
+                return Ok(None);
             }
             if let Some(menu) = self.decision() {
                 return Ok(Some(Advance::Decision(menu.clone())));
@@ -333,8 +340,9 @@ impl TurnSimulator {
 
     fn strict_step(&mut self, max_turns: usize) -> Result<Option<Advance>, String> {
         use Phase::*;
-        if let Some(tail) = &self.strict.confirm {
-            let actor = tail.action.actor.clone();
+        if let Some(actor) = self.strict.confirm.as_ref().map(|t| t.action.actor.clone())
+            .or_else(|| self.strict.ultimate.as_ref().map(|t| t.actor.clone()))
+        {
             self.open_menu(Window::Confirm, &actor, None)?;
             return Ok(None);
         }
@@ -488,11 +496,11 @@ impl TurnSimulator {
                         .has_behavior_flag(&actor, "STAT_Crazy", None)
                     || !self.has_living_side(true);
                 if forced {
-                    // With no target, Automatic skips the action and AfterAction returns to Act forever.
                     if self.world.scheduler.continuous_action_hold() && !self.has_living_side(true) {
-                        return Err(format!(
-                            "{actor}: unresolved continuous action after enemy clear"
-                        ));
+                        self.world.scheduler.release_continuous_action_hold();
+                        self.strict.held_target.remove(&actor);
+                        self.strict.phase = EndTurn;
+                        return Ok(None);
                     }
                     self.open_menu(Window::BeforeAction, &actor, Some(Automatic))?;
                 } else {
@@ -616,7 +624,11 @@ impl TurnSimulator {
             targets,
         } = confirmation.as_ref().unwrap_or(command)
         {
-            let (key, ability) = self.skill_binding(actor, *kind).map_err(Reject::Gap)?;
+            let (key, ability) = if self.strict.ultimate.is_some() {
+                self.ultimate_binding(actor, skill_key).map_err(Reject::Gap)?
+            } else {
+                self.skill_binding(actor, *kind).map_err(Reject::Gap)?
+            };
             if key != *skill_key {
                 return Err(Reject::Illegal(format!("skill mapping changed to {key}")));
             }
@@ -635,7 +647,9 @@ impl TurnSimulator {
             }
             receipt.energy_before = self.world.get_entity(actor).map(|e| e.energy);
             self.strict.receipt = Some(Box::new(receipt));
-            let result = if anchor.window == Window::Confirm {
+            let result = if self.strict.ultimate.is_some() {
+                self.confirm_ultimate_skill(actor, &key, &ability, targets)
+            } else if anchor.window == Window::Confirm {
                 self.confirm_control_skill(actor, &key, &ability, targets)
             } else if self.is_event_selection(actor) {
                 self.submit_event_selection(actor, *kind, targets)
@@ -740,7 +754,7 @@ impl TurnSimulator {
             } else {
                 ReceiptPhase::InSkill
             }
-        } else if self.strict.confirm.is_some() {
+        } else if self.strict.confirm.is_some() || self.strict.ultimate.is_some() {
             ReceiptPhase::AwaitConfirm
         } else {
             ReceiptPhase::Resolved

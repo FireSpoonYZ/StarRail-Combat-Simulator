@@ -131,7 +131,11 @@ fn turn_opening_resumes_each_listener_before_the_primary_menu() {
     paused.world.pause_random_chances(true).unwrap();
     let expected = next(&mut direct);
     for _ in 0..2 {
-        let Advance::Chance(p) = paused.advance_strict(5).unwrap() else { panic!("missing turn draw") };
+        let boundary = paused.advance_strict_until(5, |sim| {
+            assert!(sim.world.pending_random().is_none(), "mode judge saw an unfinished action");
+            false
+        }).unwrap();
+        let Some(Advance::Chance(p)) = boundary else { panic!("missing turn draw") };
         assert_eq!(paused.world.current_turn_id, direct.world.current_turn_id);
         assert!(paused.resume_strict(&p.id, None).unwrap().is_none());
     }
@@ -142,7 +146,7 @@ fn turn_opening_resumes_each_listener_before_the_primary_menu() {
 }
 
 #[test]
-fn continuous_turn_without_enemies_reports_a_gap_instead_of_spinning() {
+fn continuous_turn_without_enemies_releases_hold_and_ends_without_spinning() {
     let mut sim = battle(71);
     let opening = next(&mut sim);
     sim.submit_strict(&opening.anchor, &Command::Wait).unwrap();
@@ -152,15 +156,10 @@ fn continuous_turn_without_enemies_reports_a_gap_instead_of_spinning() {
     for target in ["target2", "target3"] {
         sim.world.get_entity_mut(target).unwrap().current_hp = 0.0;
     }
-    let mut ticks = 0;
-    let err = sim
-        .advance_strict_until(5, |_| {
-            ticks += 1;
-            ticks > 10
-        })
-        .unwrap_err();
-    assert!(err.contains("continuous action after enemy clear"), "{err}");
-    assert_eq!(sim.advance_strict(5).unwrap_err(), err);
+    let out = sim.advance_strict(5).unwrap();
+    assert_eq!(out, Advance::SideEnded);
+    assert!(!sim.world.scheduler.continuous_action_hold());
+    assert!(sim.turn_log.is_empty());
 }
 
 #[test]
@@ -247,6 +246,206 @@ fn one_more_selects_a_target_without_paying_or_starting_another_action() {
         assert!(!sim.world.scheduler.continuous_action_hold());
         assert_eq!(sim.turn_log.len(), 1);
     }
+}
+
+#[test]
+fn one_more_holds_the_killed_target_until_the_last_hit_without_friendly_fire() {
+    let mut sim = battle(71);
+    sim.world.get_entity_mut("hero").unwrap().base_atk = 5000.;
+    let old = sim.world.get_entity_mut("target3").unwrap();
+    old.current_hp = 0.;
+    old.listen_die_dispatched = true;
+    for (key, ability, next_key) in [
+        ("Skill01", "attack", Some("Skill12")),
+        ("Skill12", "second", Some("Skill13")),
+        ("Skill13", "last", None),
+    ] {
+        let mut tasks = vec![json!({"$type":"RPG.GameCore.DamageByAttackProperty",
+            "TargetType":{"Alias":"AbilityTargetEntity"},
+            "AttackProperty":{"DamageProperty":"Attack","DamagePercentage":1.0}}),
+            json!({"$type":"RPG.GameCore.SetControlSkillMapping","TargetType":{"Alias":"Caster"},
+                "SkillTriggerKey":next_key.unwrap_or("Skill01")})];
+        if next_key.is_some() {
+            tasks.push(json!({"$type":"RPG.GameCore.UseSkillOneMore","SkillType":"ControlSkill01"}));
+        }
+        tasks.push(json!({"$type":"RPG.GameCore.SkillPerformFinish","SkipAttackSettlement":next_key.is_some()}));
+        sim.world.bundle_mut().load_ability_value(ability, &json!({"OnStart":tasks}));
+        let ss = sim.skill_sets.get_mut("hero").unwrap();
+        ss.skill_abilities_by_key.insert(key.into(), ability.into());
+        ss.skill_sp_bases.insert(key.into(), if next_key.is_none() { 10. } else { 5. });
+        ss.skill_target_infos.insert(key.into(), json!({"TargetType":if next_key.is_none() {
+            "AllEnemy" } else { "EnemySelect" }, "AliveState":"AliveOrLimbo"}));
+        sim.set_skill_use_type("hero", key, "SelectEntity");
+    }
+    sim.world.get_entity_mut("hero").unwrap().energy = 0.;
+    let mut action = None;
+    for (i, key) in ["Skill01","Skill12","Skill13"].into_iter().enumerate() {
+        let menu = next(&mut sim);
+        let cmd = Command::Cast { actor:"hero".into(), kind:ActionKind::Basic,
+            skill_key:key.into(), targets:vec!["target2".into()] };
+        if i > 0 {
+            assert_eq!(menu.anchor.window, Window::Confirm);
+            assert_eq!(menu.legal, [cmd.clone()]);
+            assert_eq!(sim.world.get_entity("target2").unwrap().death_state(), crate::entity::DeathState::AttackLimbo);
+            assert!(!sim.world.get_entity("target2").unwrap().listen_die_dispatched);
+        }
+        let r = sim.submit_strict(&menu.anchor, &cmd).unwrap();
+        assert_eq!(r.action, *action.get_or_insert(r.action));
+        assert_eq!(r.bp_spent, 0);
+        assert_eq!(sim.world.get_entity("hero").unwrap().energy, [5.,10.,20.][i]);
+    }
+    assert_eq!(sim.world.damage_log.len(), 3);
+    assert!(sim.world.damage_log.iter().all(|hit| hit.target_id == "target2"));
+    assert_eq!(sim.world.get_entity("hero").unwrap().current_hp, 1000.);
+    assert!(sim.world.get_entity("target2").unwrap().listen_die_dispatched);
+    assert_eq!(sim.world.control_skill_mapping[&("hero".into(),"ControlSkill01".into())], "Skill01");
+    assert_eq!(sim.turn_log.len(), 1);
+    assert!(!sim.world.scheduler.continuous_action_hold());
+}
+
+#[test]
+fn ultimate_buttons_keep_the_marked_target_and_payment_across_death_and_resume() {
+    let mut sim = battle(71);
+    sim.world.get_entity_mut("hero").unwrap().base_atk = 5000.;
+    sim.world.bundle_mut().load_global_modifier_value("locked", &json!({}));
+    sim.world.bundle_mut().load_ability_value("burst", &json!({"OnStart":[
+        {"$type":"RPG.GameCore.AddModifier","TargetType":{"Alias":"AbilityTargetEntity"},
+         "ModifierName":{"Value":"locked"}},
+        {"$type":"RPG.GameCore.SetControlSkillMapping","ControlSkillType":"ControlSkill03",
+         "TargetType":{"Alias":"Caster"},"SkillTriggerKey":"combo"},
+        {"$type":"RPG.GameCore.UseSkillOneMore","SkillType":"ControlSkill03","ChildSkillIndex":0},
+        {"$type":"RPG.GameCore.SkillPerformFinish","SkipAttackSettlement":true}
+    ]}));
+    let ss = sim.skill_sets.get_mut("hero").unwrap();
+    ss.skill_target_infos.insert("Skill03".into(), json!({"TargetType":"EnemySelect"}));
+    ss.skill_child_lists.insert("combo".into(),vec!["strike".into(),"finish".into()]);
+    for key in ["strike", "finish"] {
+        let mut tasks = vec![json!({"$type":"RPG.GameCore.DamageByAttackProperty",
+            "TargetType":{"Alias":"AbilityTargetEntity"},
+            "AttackProperty":{"DamageProperty":"Attack","DamagePercentage":1.0}})];
+        if key == "strike" {
+            tasks.push(json!({"$type":"RPG.GameCore.UseSkillOneMore","SkillType":"ControlSkill03","ChildSkillIndex":0}));
+        }
+        tasks.push(json!({"$type":"RPG.GameCore.SkillPerformFinish","SkipAttackSettlement":key=="strike"}));
+        sim.world.bundle_mut().load_ability_value(key, &json!({"OnStart":tasks}));
+        let ss = sim.skill_sets.get_mut("hero").unwrap();
+        ss.skill_abilities_by_key.insert(key.into(),key.into());
+        ss.skill_target_infos.insert(key.into(),json!({"TargetType":"EnemySelect","AliveState":"AliveOrLimbo",
+            "TargetFilter":{"$type":"RPG.GameCore.TargetSequence","Sequence":[
+                {"$type":"RPG.GameCore.TargetAlias","Alias":"AllEnemy"},
+                {"$type":"RPG.GameCore.TargetFilter","Predicate":{"$type":"RPG.GameCore.ByIsContainModifier",
+                 "TargetType":{"Alias":"ParamEntity"},"ModifierName":{"Value":"locked"}}}
+            ]}}));
+        sim.set_skill_use_type("hero",key,"UIButtonClick");
+    }
+    let button = |key:&str| Command::Cast {actor:"hero".into(), kind:ActionKind::Ultimate,
+        skill_key:key.into(),targets:vec!["target3".into()]};
+    let d = next(&mut sim);
+    let r = sim.submit_strict(&d.anchor, &button("Skill03")).unwrap();
+    assert_eq!((r.energy_spent,r.phase), (100.,ReceiptPhase::AwaitConfirm));
+    let mut direct = sim.clone();
+    sim.world.pause_crits(true).unwrap();
+    for key in ["strike", "finish"] {
+        let menu = next(&mut sim);
+        assert_eq!(menu, next(&mut direct));
+        assert_eq!(menu.anchor.window, Window::Confirm);
+        assert_eq!(menu.legal, [button("strike"),button("finish")]);
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&sim.strict, &mut bytes).unwrap();
+        sim.strict = ciborium::from_reader(bytes.as_slice()).unwrap();
+        let expected = direct.submit_strict(&menu.anchor,&button(key)).unwrap();
+        let mut actual = sim.submit_strict(&menu.anchor,&button(key)).unwrap();
+        while let Some(point) = sim.world.pending_random() {
+            actual = sim.resume_strict(&point.id,None).unwrap().unwrap();
+        }
+        assert_eq!(actual,expected);
+        assert_eq!((actual.action,actual.energy_spent,actual.bp_spent),(r.action,0.,0));
+        assert_eq!(sim.world.random_events(),direct.world.random_events());
+    }
+    assert_eq!(sim.world.damage_log.len(), 2);
+    assert!(sim.world.damage_log.iter().all(|hit| hit.target_id == "target3"));
+    assert!(sim.world.get_entity("target3").unwrap().listen_die_dispatched);
+    assert_eq!(sim.world.get_entity("target2").unwrap().current_hp, 1000.);
+    assert_eq!(sim.turn_log.len(),1);
+    assert!(sim.strict.ultimate.is_none());
+    assert!(!sim.world.scheduler.continuous_action_hold());
+}
+
+#[test]
+fn fake_skill_pending_ultra_defers_queued_ultimate_until_real_action() {
+    for pending in [false, true] {
+        let mut sim = battle(71);
+        sim.world.entity_hold_turn_skills.entry("hero".into()).or_default().insert("Skill02".into());
+        if pending {
+            sim.skill_sets.get_mut("hero").unwrap().pending_ultra_skills.insert("Skill02".into());
+        }
+        let open = next(&mut sim);
+        sim.submit_strict(&open.anchor, &Command::Wait).unwrap();
+        let primary = next(&mut sim);
+        let skill = primary.legal.iter().find(|c| matches!(c, Command::Cast { kind:ActionKind::Skill,.. })).unwrap();
+        sim.submit_strict(&primary.anchor, skill).unwrap();
+        let menu = next(&mut sim);
+        assert_eq!(menu.anchor.window, Window::Continuous);
+        assert_eq!(menu.legal.iter().any(|c| matches!(c, Command::Cast {kind:ActionKind::Ultimate,..})), !pending);
+        if pending {
+            assert!(sim.request_ultimate("hero", None));
+            assert_eq!(sim.drain_scheduler().unwrap(), 0);
+            assert_eq!(sim.world.get_entity("hero").unwrap().energy, 100.);
+            let basic = menu.legal.iter().find(|c| matches!(c, Command::Cast {kind:ActionKind::Basic,..})).unwrap();
+            sim.submit_strict(&menu.anchor, basic).unwrap();
+            assert_eq!(sim.drain_scheduler().unwrap(), 1);
+            assert_eq!(sim.world.get_entity("hero").unwrap().energy, 0.);
+        }
+    }
+}
+
+#[test]
+fn target_select_restrict_ignores_empty_dead_target_during_continuous_hold() {
+    let mut sim = battle(71);
+    sim.world.bundle_mut().load_ability_value(
+        "taunt_restrict",
+        &json!({
+            "Modifiers": {
+                "MRestrict": {
+                    "TargetSelectRestrictType": "EnemySelect",
+                    "TargetSelectRestrict": {"$type":"RPG.GameCore.TargetAlias","Alias":"AbilityTargetEntity"}
+                }
+            }
+        }),
+    );
+    sim.world
+        .execute_tasks(
+            &[json!({
+                "$type": "RPG.GameCore.AddModifier",
+                "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+                "ModifierName": {"Value": "MRestrict"}
+            })],
+            &mut ExecutionContext::new("hero", "taunt_restrict"),
+        )
+        .unwrap();
+    sim.set_skill_use_type("hero", "Skill01", "UIButtonClick");
+    sim.world
+        .entity_hold_turn_skills
+        .entry("hero".into())
+        .or_default()
+        .insert("Skill02".into());
+    let opening = next(&mut sim);
+    sim.submit_strict(&opening.anchor, &Command::Wait).unwrap();
+    let _primary = next(&mut sim);
+    sim.strict.decision = None;
+    sim.world.scheduler.acquire_continuous_action_hold();
+    sim.remember_control_target("hero", "Skill02", &["target2".into()]);
+    sim.world.get_entity_mut("target2").unwrap().current_hp = 0.0;
+    let menu = next(&mut sim);
+    assert_eq!(menu.anchor.window, Window::Continuous);
+    assert!(menu.legal.iter().any(|cmd| matches!(
+        cmd,
+        Command::Cast {
+            kind: ActionKind::Basic,
+            targets,
+            ..
+        } if targets == &["target3"]
+    )), "{menu:?}");
 }
 
 #[test]

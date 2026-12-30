@@ -67,6 +67,7 @@ pub struct ExecutionContext {
     pub change_clamped_add: f64,
     pub attack_attacker_id: Option<String>,
     pub param_entity_stack: Vec<Option<String>>,
+    pub(crate) in_target_sequence: bool,
     pub template_param_sequences: Option<Arc<FxHashMap<String, Arc<[Value]>>>>,
     pub suppress_damage_retarget_oracle: bool,
     pub retarget_want_mods: Vec<String>,
@@ -152,10 +153,16 @@ pub struct TargetEntityView {
     pub protected_weaknesses: Vec<String>,
     pub master_name: Option<String>,
     pub summoner_name: Option<String>,
+    #[serde(default)]
+    pub in_attack_limbo: bool,
     pub in_revivable_limbo: bool,
     pub in_deathrattle_limbo: bool,
     pub in_servant_init: bool,
     pub vm_limbo_pending: bool,
+    #[serde(default)]
+    pub vm_phase_change_pending: bool,
+    #[serde(default)]
+    pub removed_from_battle: bool,
     pub spawn_seq: usize,
     pub formation_index: Option<f64>,
     pub custom_value_tags: Vec<String>,
@@ -163,6 +170,110 @@ pub struct TargetEntityView {
     pub skill_tags: FxHashMap<String, Vec<(i32, i32)>>,
     pub unique_name: String,
     pub unselectable_by_teams: Vec<String>,
+}
+
+// 4.8 RPG.GameCore.AliveStateMask (resolved-enums.json:6454-6589).
+pub(crate) const ALIVE_NO_ONE: u16 = 0;
+pub(crate) const ALIVE_BIT_ALIVE: u16 = 1;
+pub(crate) const ALIVE_BIT_LIMBO: u16 = 2;
+pub(crate) const ALIVE_BIT_LIMBO_REVIVABLE: u16 = 4;
+pub(crate) const ALIVE_BIT_DEATHRATTLE: u16 = 8;
+pub(crate) const ALIVE_BIT_DYING: u16 = 16;
+pub(crate) const ALIVE_BIT_DIED: u16 = 32;
+pub(crate) const ALIVE_BIT_WILL_BE_DESTROY: u16 = 64;
+pub(crate) const ALIVE_BIT_DESTROYED: u16 = 128;
+pub(crate) const ALIVE_BIT_ON_STAGE: u16 = 256;
+pub(crate) const ALIVE_BIT_UN_STAGE: u16 = 512;
+
+pub(crate) const ALIVE_MASK_ALIVE_ONLY: u16 = ALIVE_BIT_ALIVE;
+pub(crate) const ALIVE_MASK_LIMBO_ONLY: u16 =
+    ALIVE_BIT_LIMBO | ALIVE_BIT_LIMBO_REVIVABLE | ALIVE_BIT_DEATHRATTLE;
+pub(crate) const ALIVE_MASK_DIED_BUT_NOT_DISPOSE: u16 = ALIVE_BIT_DYING | ALIVE_BIT_DIED;
+pub(crate) const ALIVE_MASK_ALIVE_OR_LIMBO: u16 = ALIVE_BIT_ALIVE | ALIVE_MASK_LIMBO_ONLY;
+pub(crate) const ALIVE_MASK_ALIVE_OR_REVIVABLE: u16 =
+    ALIVE_BIT_ALIVE | ALIVE_BIT_LIMBO_REVIVABLE;
+pub(crate) const ALIVE_MASK_LIMBO_OR_DEAD: u16 =
+    ALIVE_MASK_LIMBO_ONLY | ALIVE_MASK_DIED_BUT_NOT_DISPOSE;
+pub(crate) const ALIVE_MASK_NOT_DESTROYED: u16 = ALIVE_BIT_ALIVE | ALIVE_MASK_LIMBO_OR_DEAD;
+pub(crate) const ALIVE_MASK_ALIVE_STATE_CHECK: u16 = 0x00FF;
+pub(crate) const ALIVE_MASK_STAGE_CHECK: u16 = ALIVE_BIT_ON_STAGE | ALIVE_BIT_UN_STAGE;
+pub(crate) const ALIVE_ANYONE: u16 = 0xFFFF;
+
+fn parse_alive_state_mask_token(tok: &str) -> Option<u16> {
+    match tok {
+        "NoOne" => Some(ALIVE_NO_ONE),
+        "Anyone" => Some(ALIVE_ANYONE),
+        "Bit_Alive" | "Mask_AliveOnly" | "Alive" => Some(ALIVE_MASK_ALIVE_ONLY),
+        "Bit_Limbo" => Some(ALIVE_BIT_LIMBO),
+        "Bit_LimboRevivable" | "Revivable" => Some(ALIVE_BIT_LIMBO_REVIVABLE),
+        "Bit_Deathrattle" | "Deathrattle" => Some(ALIVE_BIT_DEATHRATTLE),
+        "Bit_Dying" | "Dying" => Some(ALIVE_BIT_DYING),
+        "Bit_Died" => Some(ALIVE_BIT_DIED),
+        "Bit_WillBeDestroy" => Some(ALIVE_BIT_WILL_BE_DESTROY),
+        "Bit_Destroyed" => Some(ALIVE_BIT_DESTROYED),
+        "Bit_OnStage" => Some(ALIVE_BIT_ON_STAGE),
+        "Bit_UnStage" => Some(ALIVE_BIT_UN_STAGE),
+        "Mask_LimboOnly" | "Limbo" => Some(ALIVE_MASK_LIMBO_ONLY),
+        "Mask_DiedButNotDispose" | "Dead" | "Died" => Some(ALIVE_MASK_DIED_BUT_NOT_DISPOSE),
+        "Mask_AliveOrLimbo" | "AliveOrLimbo" => Some(ALIVE_MASK_ALIVE_OR_LIMBO),
+        "Mask_AliveOrRevivable" => Some(ALIVE_MASK_ALIVE_OR_REVIVABLE),
+        "Mask_LimboOrDead" => Some(ALIVE_MASK_LIMBO_OR_DEAD),
+        "Mask_NotDestroyed" => Some(ALIVE_MASK_NOT_DESTROYED),
+        "Mask_AliveStateCheck" => Some(ALIVE_MASK_ALIVE_STATE_CHECK),
+        "Mask_StageCheck" => Some(ALIVE_MASK_STAGE_CHECK),
+        "-1" => Some(ALIVE_ANYONE),
+        _ => tok.parse::<u16>().ok(),
+    }
+}
+
+pub(crate) fn parse_alive_state_mask_bits(mask: &str) -> Option<u16> {
+    let trimmed = mask.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(bits) = parse_alive_state_mask_token(trimmed) {
+        return Some(bits);
+    }
+    let mut acc = 0u16;
+    let mut any = false;
+    for part in trimmed.split(['|', ',']) {
+        let tok = part.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        acc |= parse_alive_state_mask_token(tok)?;
+        any = true;
+    }
+    any.then_some(acc)
+}
+
+fn parse_alive_state_mask_value(val: Option<&Value>) -> Option<Option<u16>> {
+    match val {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(Value::String(s)) => Some(parse_alive_state_mask_bits(s)),
+        Some(Value::Number(n)) => Some(n.as_i64().map(|v| {
+            if v < 0 {
+                ALIVE_ANYONE
+            } else {
+                (v as u64).min(u16::MAX as u64) as u16
+            }
+        })),
+        Some(_) => Some(None),
+    }
+}
+
+pub(crate) fn resolve_alive_state_mask(
+    primary: Option<&Value>,
+    fallback: Option<&Value>,
+) -> Option<u16> {
+    if let Some(parsed) = parse_alive_state_mask_value(primary) {
+        return parsed;
+    }
+    if let Some(parsed) = parse_alive_state_mask_value(fallback) {
+        return parsed;
+    }
+    Some(ALIVE_MASK_ALIVE_ONLY)
 }
 
 impl TargetEntityView {
@@ -173,7 +284,7 @@ impl TargetEntityView {
 
     #[inline]
     pub fn is_alive(&self) -> bool {
-        if self.vm_limbo_pending {
+        if self.removed_from_battle || self.vm_limbo_pending || self.vm_phase_change_pending {
             return false;
         }
         self.current_hp > 0.0
@@ -182,28 +293,72 @@ impl TargetEntityView {
             || self.in_servant_init
     }
 
-    pub(crate) fn matches_alive_mask(&self, mask: &str) -> Option<bool> {
-        // 4.8 IsMatchedByAliveStateMask/2, 0x18FB220C8..22102: bits 8/9 test
-        // _IsOnStage independently of the low byte, including revivable limbo.
-        match mask {
-            "Bit_OnStage" => Some(!self.is_departed),
-            "Bit_UnStage" => Some(self.is_departed),
-            "Mask_AliveOrLimbo" => Some(self.is_alive() || self.vm_limbo_pending || self.in_revivable_limbo),
-            _ => self.matches_revivable_mask(mask),
+    #[inline]
+    pub(crate) fn alive_state_bit(&self) -> u16 {
+        if self.removed_from_battle {
+            ALIVE_BIT_DESTROYED
+        } else if self.vm_limbo_pending || self.vm_phase_change_pending {
+            ALIVE_BIT_LIMBO
+        } else if self.current_hp > 0.0 || self.is_infinite_hp || self.in_servant_init {
+            ALIVE_BIT_ALIVE
+        } else if self.in_attack_limbo {
+            ALIVE_BIT_LIMBO
+        } else if self.in_revivable_limbo {
+            ALIVE_BIT_LIMBO_REVIVABLE
+        } else if self.in_deathrattle_limbo {
+            ALIVE_BIT_DEATHRATTLE
+        } else {
+            ALIVE_BIT_DIED
         }
     }
 
+    #[inline]
+    pub(crate) fn stage_state_bit(&self) -> u16 {
+        if self.is_departed {
+            ALIVE_BIT_UN_STAGE
+        } else {
+            ALIVE_BIT_ON_STAGE
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_alive_or_limbo(&self) -> bool {
+        self.matches_alive_mask_bits(ALIVE_MASK_ALIVE_OR_LIMBO)
+    }
+
+    #[inline]
+    pub(crate) fn matches_alive_mask_bits(&self, mask: u16) -> bool {
+        if mask == ALIVE_NO_ONE {
+            return false;
+        }
+        // 4.8 IsMatchedByAliveStateMask/2, 0x18FB220C8..22102: bits 8/9 test
+        // _IsOnStage independently of the low byte, including revivable limbo.
+        let alive_req = mask & ALIVE_MASK_ALIVE_STATE_CHECK;
+        let stage_req = mask & ALIVE_MASK_STAGE_CHECK;
+        if alive_req == 0 && stage_req == 0 {
+            return false;
+        }
+        let alive_ok = alive_req == 0 || (self.alive_state_bit() & alive_req) != 0;
+        let stage_ok = stage_req == 0 || (self.stage_state_bit() & stage_req) != 0;
+        alive_ok && stage_ok
+    }
+
+    #[inline]
+    pub(crate) fn matches_alive_mask(&self, mask: &str) -> Option<bool> {
+        parse_alive_state_mask_bits(mask).map(|bits| self.matches_alive_mask_bits(bits))
+    }
+
     // 4.8 AliveStateMask: Bit_LimboRevivable (4) is neither deathrattle (8) nor a death (32).
+    #[inline]
     pub(crate) fn matches_revivable_mask(&self, mask: &str) -> Option<bool> {
         if self.in_revivable_limbo {
-            return Some(matches!(mask,
-                "Mask_AliveOrLimbo" | "Mask_AliveOrRevivable" | "Mask_LimboOnly" | "Mask_LimboOrDead"
-                | "Bit_LimboRevivable" | "Mask_NotDestroyed" | "Anyone" | "Revivable" | "Limbo"
-                | "Alive|Limbo" | "Alive,Limbo" | "Alive, Limbo"));
+            return Some(self.matches_alive_mask(mask).unwrap_or(false));
         }
         match mask {
             "Bit_LimboRevivable" => Some(false),
-            "Mask_AliveOrRevivable" => Some(self.is_alive() && !self.in_deathrattle_limbo),
+            "Mask_AliveOrRevivable" => {
+                Some(self.matches_alive_mask_bits(ALIVE_MASK_ALIVE_OR_REVIVABLE))
+            }
             _ => None,
         }
     }
@@ -382,7 +537,7 @@ pub trait TargetWorld {
 /// Thin wrapper over a `&dyn TargetWorld` that temporarily overrides `include_limbo()` and/or
 /// `include_phase_limbo()` for `TargetSequence` retries (e.g. `Predicate.AddedOrAlive == true`
 /// or `BattleAllEntity` + `ByCompareMonsterUniqueID`/`ByCompareMonsterID` while a boss is in phase limbo).
-struct LimboOverrideWorld<'a>(&'a dyn TargetWorld, bool, bool);
+pub(crate) struct LimboOverrideWorld<'a>(pub(crate) &'a dyn TargetWorld, pub(crate) bool, pub(crate) bool);
 
 impl<'a> TargetWorld for LimboOverrideWorld<'a> {
     fn entities(&self) -> &[TargetEntityView] {
@@ -543,7 +698,7 @@ fn alive_avatars(world: &dyn TargetWorld, ctx: &ExecutionContext, include_unsele
             !e.is_enemy
                 && !e.is_memosprite
                 && !e.is_battle_event_entity()
-                && (e.is_alive() || (world.include_limbo() && e.in_revivable_limbo))
+                && (e.is_alive() || (world.include_limbo() && e.is_alive_or_limbo()))
                 && (include_unselectable || (!e.is_unselectable_for(vie) && !e.is_proxy))
         })
         .map(|e| e.name.clone())
@@ -562,7 +717,7 @@ fn alive_allies(
         .iter()
         .filter(|e| {
             !e.is_enemy
-                && (e.is_alive() || (world.include_limbo() && e.in_revivable_limbo))
+                && (e.is_alive() || (world.include_limbo() && e.is_alive_or_limbo()))
                 && (include_countdown || !e.is_battle_event_entity())
                 && (include_unselectable || (!e.is_unselectable_for(vie) && !e.is_proxy))
         })
@@ -611,11 +766,6 @@ fn alive_enemies_full(
     let vie = viewer_is_enemy(world, ctx);
     let include_limbo = world.include_limbo();
     let include_phase_limbo = world.include_phase_limbo() || has_limbo_suffix;
-    let has_living_wave_enemy = include_limbo
-        && world
-            .entities()
-            .iter()
-            .any(|x| x.is_enemy && !x.is_battle_event_entity() && x.is_alive());
     let mut matched: Vec<(usize, &TargetEntityView)> = world
         .entities()
         .iter()
@@ -625,22 +775,13 @@ fn alive_enemies_full(
                 return false;
             }
             if !e.is_alive() {
-                let pending_dead_ok = include_pending_dead
-                    && (world.is_pending_dead_enemy(&e.name)
-                        || e.vm_limbo_pending
-                        || (e.in_deathrattle_limbo && world.has_pending_deathrattle_action(&e.name)))
-                    && !e.not_in_formation;
-                let limbo_ok = pending_dead_ok
-                    || ((has_living_wave_enemy
-                        || (include_limbo
-                            && (world.is_pending_dead_enemy(&e.name)
-                                || e.in_deathrattle_limbo
-                                || e.vm_limbo_pending))
-                        || (include_phase_limbo
-                            && (e.vm_limbo_pending
-                                || (has_limbo_suffix && e.in_deathrattle_limbo))))
-                        && world.has_any_modifier(&e.name));
-                if !limbo_ok {
+                // A modifier surviving cleanup is not evidence that a dead target is in limbo.
+                let pending = include_pending_dead
+                    && (e.in_attack_limbo || e.vm_limbo_pending || world.is_pending_dead_enemy(&e.name));
+                if e.not_in_formation || !(pending
+                    || ((include_limbo || has_limbo_suffix) && e.is_alive_or_limbo())
+                    || (include_phase_limbo && e.vm_limbo_pending))
+                {
                     return false;
                 }
             }
@@ -865,7 +1006,7 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
                             && !e.is_battle_event_entity()
                             && (e.summoner_name.as_deref() == Some(ctx.caster_id.as_str())
                                 || e.master_name.as_deref() == Some(ctx.caster_id.as_str()))
-                            && (e.is_alive() || (inc_limbo && world.has_any_modifier(&e.name)))
+                            && (e.is_alive() || (inc_limbo && e.is_alive_or_limbo()))
                     })
                     .collect();
                 minions.sort_by_key(|(idx, e)| (e.spawn_seq, *idx));
@@ -1488,15 +1629,7 @@ fn apply_suffix<'a>(
                 });
             }
             "GetAliveOrLimbo" => {
-                cur.retain(|eid| {
-                    world.get_entity(eid).is_some_and(|e| {
-                        e.current_hp > 0.0
-                            || e.is_infinite_hp
-                            || e.vm_limbo_pending
-                            || e.in_revivable_limbo
-                            || e.in_deathrattle_limbo
-                    })
-                });
+                cur.retain(|eid| world.get_entity(eid).is_some_and(TargetEntityView::is_alive_or_limbo));
             }
             "RemoveServant" => {
                 cur.retain(|eid| {
@@ -1919,15 +2052,17 @@ fn resolve_inner(
             }
             if t == "RPG.GameCore.TargetQuery" {
                 let team_mask = map.get("TeamTypeMask").and_then(Value::as_str).unwrap_or("");
-                let alive_mask = map.get("AliveStateMask").and_then(Value::as_str).unwrap_or("");
+                let mask_bits = resolve_alive_state_mask(map.get("AliveStateMask"), None);
                 let want_enemy = if team_mask.is_empty() {
                     None
                 } else {
                     Some(team_mask.contains("TeamDark"))
                 };
-                let dying = alive_mask.contains("Bit_Dying")
-                    || alive_mask.contains("Bit_Deathrattle")
-                    || alive_mask == "Dead";
+                let allow_unstage = mask_bits.is_some_and(|b| (b & ALIVE_BIT_UN_STAGE) != 0);
+                let sort_dying = mask_bits.is_some_and(|b| {
+                    (b & (ALIVE_BIT_DEATHRATTLE | ALIVE_BIT_DYING)) != 0
+                        && (b & ALIVE_BIT_ALIVE) == 0
+                });
                 let vie = viewer_is_enemy(world, ctx);
                 let mut matched: Vec<(usize, &TargetEntityView)> = world
                     .entities()
@@ -1942,17 +2077,28 @@ fn resolve_inner(
                                 return false;
                             }
                         }
-                        if let Some(matches) = e.matches_alive_mask(alive_mask) {
-                            return matches && !e.is_unselectable_for(vie);
+                        let Some(bits) = mask_bits else {
+                            return false;
+                        };
+                        if !e.matches_alive_mask_bits(bits) {
+                            return false;
                         }
-                        if dying {
-                            e.current_hp <= 0.0 && (e.in_deathrattle_limbo || e.vm_limbo_pending)
+                        if allow_unstage
+                            || (e.alive_state_bit()
+                                & (ALIVE_BIT_DEATHRATTLE
+                                    | ALIVE_BIT_DYING
+                                    | ALIVE_BIT_DIED
+                                    | ALIVE_BIT_WILL_BE_DESTROY
+                                    | ALIVE_BIT_DESTROYED))
+                                != 0
+                        {
+                            true
                         } else {
-                            (e.current_hp > 0.0 || e.is_infinite_hp) && !e.is_unselectable_for(vie)
+                            !e.is_unselectable_for(vie)
                         }
                     })
                     .collect();
-                if dying && matched.len() >= 2 {
+                if sort_dying && matched.len() >= 2 {
                     matched.sort_by_key(|(i, e)| (e.spawn_seq, *i));
                 }
                 return Ok(matched.into_iter().map(|(_, e)| e.name.clone()).collect());
@@ -2219,16 +2365,16 @@ fn resolve_inner(
                                 });
                             }
                             "RPG.GameCore.TargetFilterAliveState" => {
-                                let mask = sm.get("Mask").and_then(Value::as_str).unwrap_or("Mask_AliveOnly");
-                                cur.retain(|tid| world.get_entity(tid).is_some_and(|e| {
-                                    e.matches_alive_mask(mask).unwrap_or_else(|| {
-                                        if mask.contains("Dead") || mask.contains("Died") {
-                                            e.current_hp <= 0.0
-                                        } else {
-                                            !e.vm_limbo_pending && (e.current_hp > 0.0 || e.is_infinite_hp)
-                                        }
+                                let mask_bits = resolve_alive_state_mask(
+                                    sm.get("Mask").or_else(|| sm.get("AliveStateMask")),
+                                    None,
+                                );
+                                cur.retain(|tid| {
+                                    world.get_entity(tid).is_some_and(|e| {
+                                        mask_bits
+                                            .is_some_and(|bits| e.matches_alive_mask_bits(bits))
                                     })
-                                }));
+                                });
                             }
                             "RPG.GameCore.TargetFetchActualOwner" => {
                                 cur = dedup_preserve(
@@ -2960,5 +3106,105 @@ mod tests {
             resolve_target_alias(&w, "AllUnselectableWithAllTeammate", &ctx),
             vec!["PartSel".to_string(), "PartUnsel".to_string()]
         );
+    }
+
+    #[test]
+    fn test_alive_state_mask_query_and_filter_match_48_bits() {
+        let mut victim = mk_ent("victim", true, 10.0, false, None);
+        victim.spawn_seq = 1;
+        let mut attack = mk_ent("attack", true, 0.0, false, None);
+        attack.in_attack_limbo = true;
+        attack.spawn_seq = 2;
+        let mut phase = mk_ent("phase", true, 0.0, false, None);
+        phase.vm_limbo_pending = true;
+        phase.spawn_seq = 3;
+        let mut phase_change = mk_ent("phase_change", true, 10.0, false, None);
+        phase_change.vm_phase_change_pending = true;
+        phase_change.spawn_seq = 4;
+        let mut revivable = mk_ent("revivable", true, 0.0, false, None);
+        revivable.in_revivable_limbo = true;
+        revivable.spawn_seq = 5;
+        let mut deathrattle = mk_ent("deathrattle", true, 0.0, false, None);
+        deathrattle.in_deathrattle_limbo = true;
+        deathrattle.spawn_seq = 6;
+        let mut dead = mk_ent("dead", true, 0.0, false, None);
+        dead.spawn_seq = 7;
+        let mut destroyed = mk_ent("destroyed", true, 0.0, false, None);
+        destroyed.removed_from_battle = true;
+        destroyed.spawn_seq = 8;
+        let mut departed = mk_ent("departed", true, 10.0, false, None);
+        departed.is_departed = true;
+        departed.spawn_seq = 9;
+
+        let all = [
+            "victim",
+            "attack",
+            "phase",
+            "phase_change",
+            "revivable",
+            "deathrattle",
+            "dead",
+            "destroyed",
+            "departed",
+        ];
+        let w = MockWorld {
+            entities: vec![
+                mk_ent("actor", false, 100.0, false, None),
+                victim,
+                attack,
+                phase,
+                phase_change,
+                revivable,
+                deathrattle,
+                dead,
+                destroyed,
+                departed,
+            ],
+            has_mods: Vec::new(),
+        };
+        let mut ctx = ExecutionContext::new("actor", "mask");
+        ctx.ability_target_ids = all.iter().map(|s| (*s).to_string()).collect();
+
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            ("NoOne", &[], &[]),
+            ("Bit_Alive", &["victim"], &["victim", "departed"]),
+            ("Mask_AliveOnly", &["victim"], &["victim", "departed"]),
+            ("Bit_Limbo", &["attack", "phase", "phase_change"], &["attack", "phase", "phase_change"]),
+            ("Bit_LimboRevivable", &["revivable"], &["revivable"]),
+            ("Bit_Deathrattle", &["deathrattle"], &["deathrattle"]),
+            ("Bit_Dying", &[], &[]),
+            ("Bit_Died", &["dead"], &["dead"]),
+            ("Bit_Destroyed", &["destroyed"], &["destroyed"]),
+            ("Mask_AliveOrRevivable", &["victim", "revivable"], &["victim", "revivable", "departed"]),
+            ("Mask_LimboOnly", &["attack", "phase", "phase_change", "revivable", "deathrattle"], &["attack", "phase", "phase_change", "revivable", "deathrattle"]),
+            ("Mask_AliveOrLimbo", &["victim", "attack", "phase", "phase_change", "revivable", "deathrattle"], &["victim", "attack", "phase", "phase_change", "revivable", "deathrattle", "departed"]),
+            ("Mask_DiedButNotDispose", &["dead"], &["dead"]),
+            ("Mask_LimboOrDead", &["attack", "phase", "phase_change", "revivable", "deathrattle", "dead"], &["attack", "phase", "phase_change", "revivable", "deathrattle", "dead"]),
+            ("Mask_NotDestroyed", &["victim", "attack", "phase", "phase_change", "revivable", "deathrattle", "dead"], &["victim", "attack", "phase", "phase_change", "revivable", "deathrattle", "dead", "departed"]),
+            ("Anyone", &all, &all),
+            ("Bit_UnStage", &["departed"], &["departed"]),
+            ("Bit_Alive, Bit_OnStage", &["victim"], &["victim"]),
+            ("Bit_Alive | Bit_Deathrattle", &["victim", "deathrattle"], &["victim", "deathrattle", "departed"]),
+            ("UnknownBogusMask", &[], &[]),
+        ];
+
+        for &(mask, want_query, want_filter) in cases {
+            let q = serde_json::json!({
+                "$type": "RPG.GameCore.TargetQuery",
+                "TeamTypeMask": "TeamDark",
+                "AliveStateMask": mask
+            });
+            let f = serde_json::json!({
+                "$type": "RPG.GameCore.TargetSequence",
+                "Sequence": [
+                    {"$type": "RPG.GameCore.TargetAlias", "Alias": "AbilityTargetEntity"},
+                    {"$type": "RPG.GameCore.TargetFilterAliveState", "Mask": mask}
+                ]
+            });
+            let exp_q: Vec<String> = want_query.iter().map(|s| (*s).to_string()).collect();
+            let exp_f: Vec<String> = want_filter.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(resolve_target_type(&w, Some(&q), &ctx), exp_q, "query {mask}");
+            assert_eq!(resolve_target_type(&w, Some(&f), &ctx), exp_f, "filter {mask}");
+        }
     }
 }

@@ -53,6 +53,7 @@ pub struct ActorSkillSet {
     pub skill_target_infos: FxHashMap<String, Value>,
     pub skill_usable_conditions: FxHashMap<String, Vec<Value>>,
     pub skill_child_lists: FxHashMap<String, Vec<String>>,
+    pub pending_ultra_skills: FxHashSet<String>,
     pub skill_ids_by_key: FxHashMap<String, i32>,
     /// Skill keys / entry abilities whose Excel `SkillEffect` deals damage.
     pub damaging_skill_keys: FxHashSet<String>,
@@ -83,6 +84,7 @@ impl ActorSkillSet {
             skill_target_infos: FxHashMap::default(),
             skill_usable_conditions: FxHashMap::default(),
             skill_child_lists: FxHashMap::default(),
+            pending_ultra_skills: FxHashSet::default(),
             skill_ids_by_key: FxHashMap::default(),
             damaging_skill_keys: FxHashSet::default(),
             dynamic_target_skill_keys: FxHashSet::default(),
@@ -583,7 +585,7 @@ impl TurnSimulator {
                         .entities
                         .iter()
                         .find(|l| &l.name == leader_name)
-                        .is_some_and(|l| l.current_hp <= 0.0 && !l.is_infinite_hp && !l.vm_limbo_pending);
+                        .is_some_and(|l| !l.is_alive_or_limbo());
                     if leader_dead {
                         continue;
                     }
@@ -595,7 +597,7 @@ impl TurnSimulator {
                         .iter()
                         .find(|l| &l.name == owner_name)
                         .is_some_and(|l| {
-                            l.current_hp <= 0.0 && !l.is_infinite_hp && !l.vm_limbo_pending
+                            !l.is_alive_or_limbo()
                         });
                     if owner_dead {
                         continue;
@@ -605,7 +607,7 @@ impl TurnSimulator {
                     has_infinite = true;
                 } else {
                     has_any_finite = true;
-                    if e.current_hp > 0.0 || e.vm_limbo_pending {
+                    if e.is_alive_or_limbo() {
                         has_living_finite = true;
                     }
                 }
@@ -620,7 +622,7 @@ impl TurnSimulator {
                 && !e.is_countdown
                 && !e.is_stage_controller
                 && !e.is_battle_event
-                && (e.current_hp > 0.0 || e.is_infinite_hp)
+                && e.is_alive_or_limbo()
         })
     }
 
@@ -1096,6 +1098,24 @@ impl TurnSimulator {
         vec![targets[0].clone()]
     }
 
+    pub(crate) fn choose_enemy_targets(
+        &self, actor: &str, mut options: Vec<Vec<String>>, prefer_minion: bool,
+    ) -> Option<Vec<String>> {
+        if options.len() <= 1 {
+            return options.pop();
+        }
+        let mut candidates: Vec<_> = options.iter()
+            .filter_map(|ids| self.world.get_entity(&ids[0])).collect();
+        if candidates.iter().any(|e| e.current_hp > 0.0 || e.is_infinite_hp) {
+            candidates.retain(|e| e.current_hp > 0.0 || e.is_infinite_hp);
+        }
+        if prefer_minion {
+            let selected = candidates.iter().find(|e| !e.is_boss).unwrap_or(&candidates[0]);
+            return Some(vec![selected.name.clone()]);
+        }
+        Some(self.world.choose_default_targets(actor, false, candidates))
+    }
+
     pub(crate) fn resolve_skill_targets(
         &self,
         actor_name: &str,
@@ -1130,6 +1150,13 @@ impl TurnSimulator {
             .and_then(Value::as_str)
             .unwrap_or("");
         match t_type {
+            "EnemySelect" | "DarkSelect" | "AllEnemy" if !actor_is_enemy
+                && self.skill_sets.get(actor_name).is_some_and(|s| s.skill_target_infos.contains_key(sk_key)) =>
+            {
+                self.player_targets(actor_name, sk_key, ability_name).ok()
+                    .and_then(|options| self.choose_enemy_targets(actor_name, options, dummy_prefer_minion))
+                    .unwrap_or_default()
+            }
             "FriendSelect" if !actor_is_enemy => {
                 let t_info = t_info.unwrap();
                 let avoid_self = t_info

@@ -14,6 +14,7 @@ pub struct EntityId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DeathState {
     Alive,
+    AttackLimbo,
     PhaseLimbo,
     RevivableLimbo,
     DeathrattleLimbo,
@@ -153,6 +154,8 @@ pub struct Entity {
     pub follow_up_phase: Option<FollowUpPhase>,
     pub extra_immediate_action: bool,
     pub custom_reset_distance: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_attack_limbo: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub in_revivable_limbo: bool,
     pub in_deathrattle_limbo: bool,
@@ -310,6 +313,7 @@ impl Entity {
             follow_up_phase: None,
             extra_immediate_action: false,
             custom_reset_distance: None,
+            in_attack_limbo: false,
             in_revivable_limbo: false,
             in_deathrattle_limbo: false,
             elation_insert_limbo: false,
@@ -365,6 +369,8 @@ impl Entity {
             DeathState::PhaseLimbo
         } else if self.current_hp > 0.0 || self.is_infinite_hp {
             DeathState::Alive
+        } else if self.in_attack_limbo {
+            DeathState::AttackLimbo
         } else if self.in_revivable_limbo {
             DeathState::RevivableLimbo
         } else if self.in_deathrattle_limbo {
@@ -378,6 +384,7 @@ impl Entity {
 
     #[inline]
     pub fn clear_limbo_flags(&mut self) {
+        self.in_attack_limbo = false;
         self.in_revivable_limbo = false;
         self.in_deathrattle_limbo = false;
         self.elation_insert_limbo = false;
@@ -389,7 +396,7 @@ impl Entity {
     pub fn is_alive_or_limbo(&self) -> bool {
         matches!(
             self.death_state(),
-            DeathState::Alive | DeathState::PhaseLimbo | DeathState::RevivableLimbo | DeathState::DeathrattleLimbo
+            DeathState::Alive | DeathState::AttackLimbo | DeathState::PhaseLimbo | DeathState::RevivableLimbo | DeathState::DeathrattleLimbo
         )
     }
 

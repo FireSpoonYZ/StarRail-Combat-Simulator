@@ -197,8 +197,8 @@ fn run_suite(args: &Args, loader: &mut GameDataLoader, opts: BranchAuditOptions)
     };
     push("moc_30128021_expected_crit".into(), audit_branch_coverage(&moc_exp, loader, &[], 117, exp_opts));
 
-    let peak_steps = axis_sources::peak_verdict();
-    push("peak_431_native".into(), audit_branch_coverage(&peak_cfg, loader, &peak_steps, 71, opts));
+    let peak_steps = axis_sources::peak_current_verdict();
+    push("peak_437_native".into(), audit_branch_coverage(&peak_cfg, loader, &peak_steps, 71, opts));
 
     let rr_opts = BranchAuditOptions {
         entry_controls: EntryControls { expected_crit: false, round_robin_all: true },

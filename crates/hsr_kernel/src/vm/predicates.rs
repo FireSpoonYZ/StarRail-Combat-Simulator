@@ -404,6 +404,7 @@ fn entity_type_mask_bits(want: &str) -> u8 {
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn parse_alive_state_mask(mask: &str, alive_state: Option<&str>) -> (bool, bool) {
     let alive_is_dead = alive_state.is_some_and(|s| s.len() == 4 && s.as_bytes() == b"Dead");
@@ -914,25 +915,9 @@ fn eval_compiled_pred(
 ) -> Option<bool> {
     use crate::vm::ir::{CompiledPred as CP, TeamMatchKind as TK};
     match cp {
-        CP::TargetAliveState {
-            target,
-            want_dead,
-            allow_limbo,
-            inverse,
-        } => {
-            let res = match resolve_compiled_alias(world, *target, ctx, param_override) {
-                SimpleTarget::None => false,
-                SimpleTarget::One(tid) => {
-                    let e = world.get_entity(tid)?;
-                    // The compact two-boolean form loses the exact limbo mask. Use the raw leaf.
-                    if e.in_revivable_limbo || (*allow_limbo && (e.in_deathrattle_limbo || e.vm_limbo_pending)) {
-                        return None;
-                    }
-                    *want_dead != e.is_alive()
-                },
-                SimpleTarget::Fallback => return None,
-            };
-            Some(if *inverse { !res } else { res })
+        CP::TargetAliveState { .. } => {
+            // The compact two-boolean IR loses exact 4.8 AliveStateMask bits; use the raw leaf.
+            return None;
         }
         CP::TargetTeam {
             target,
@@ -1706,36 +1691,24 @@ fn eval_predicate_map_inner(
 
         (18, Some(b'B')) if sb == b"ByTargetAliveState" => {
             let mut target_type: Option<&Value> = None;
-            let mut mask = "";
-            let mut alive_state: Option<&str> = None;
+            let mut mask_val: Option<&Value> = None;
+            let mut alive_state_val: Option<&Value> = None;
             let mut inverse = false;
             for (k, v) in pred {
                 let kb = k.as_bytes();
                 match (kb.len(), kb.first().copied()) {
                     (10, Some(b'T')) if kb == b"TargetType" => target_type = Some(v),
-                    (14, Some(b'A')) if kb == b"AliveStateMask" => mask = v.as_str().unwrap_or(""),
-                    (10, Some(b'A')) if kb == b"AliveState" => alive_state = v.as_str(),
+                    (14, Some(b'A')) if kb == b"AliveStateMask" => mask_val = Some(v),
+                    (10, Some(b'A')) if kb == b"AliveState" => alive_state_val = Some(v),
                     (7, Some(b'I')) if kb == b"Inverse" => inverse = v.as_bool().unwrap_or(false),
                     _ => {}
                 }
             }
-            let (want_dead, allow_limbo) = parse_alive_state_mask(mask, alive_state);
+            let mask_bits =
+                crate::vm::target_alias::resolve_alive_state_mask(mask_val, alive_state_val);
             let check = |tid: &str| {
                 world.get_entity(tid).is_some_and(|e| {
-                    if let Some(matches) = e.matches_alive_mask(mask) {
-                        return matches;
-                    }
-                    // `Bit_Alive` means positive/effective HP, not merely a
-                    // selectable deathrattle target. Limbo states only enter
-                    // the alive class when the mask explicitly permits them
-                    // (Alive|Limbo / Dying / Limbo); this lets fallback loops
-                    // distinguish "all targets are in limbo" from real alive
-                    // targets. Target selection itself still uses view.is_alive.
-                    let hp_alive = !e.vm_limbo_pending
-                        && (e.current_hp > 0.0 || e.is_infinite_hp || e.in_servant_init);
-                    let alive = hp_alive
-                        || (allow_limbo && (e.in_deathrattle_limbo || e.vm_limbo_pending));
-                    want_dead != alive
+                    mask_bits.is_some_and(|bits| e.matches_alive_mask_bits(bits))
                 })
             };
             let res = match resolve_simple_target(world, target_type, ctx, param_override) {
@@ -4181,7 +4154,7 @@ fn eval_predicate_rare(
             Ok(!cid.is_empty()
                 && world
                     .get_entity(cid)
-                    .is_some_and(|e| e.is_alive() || e.in_revivable_limbo || e.in_deathrattle_limbo))
+                    .is_some_and(|e| e.is_alive_or_limbo()))
         }
 
         "EMGMPMKEKOD" => {
@@ -5458,5 +5431,117 @@ mod tests {
             "Predicate": {"$type": "RPG.GameCore.ByCheckModifierCallBackIsSelf"}
         });
         assert!(eval_predicate(&w, Some(&is_self_any), &ctx_owner).unwrap());
+    }
+
+    #[test]
+    fn test_alive_state_mask_parity_across_query_filter_and_predicates() {
+        use crate::entity::{Entity, EntityId};
+        use crate::vm::ir::CompiledPredNode;
+        use crate::vm::target_alias::resolve_target_type;
+        use crate::vm::world::BattleWorld;
+
+        let mut world = BattleWorld::new();
+        world.add_entity(Entity::new(EntityId(1), "actor", 100.0, 1000.0, false));
+        world.add_entity(Entity::new(EntityId(2), "victim", 100.0, 1.0, true));
+        for (i, name) in [
+            "attack",
+            "phase",
+            "revivable",
+            "deathrattle",
+            "dead",
+            "destroyed",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut e = Entity::new(EntityId(3 + i as u32), name, 100.0, 10.0, true);
+            e.current_hp = 0.0;
+            match name {
+                "attack" => e.in_attack_limbo = true,
+                "phase" => e.vm_limbo_pending = true,
+                "revivable" => e.in_revivable_limbo = true,
+                "deathrattle" => e.in_deathrattle_limbo = true,
+                "destroyed" => e.removed_from_battle = true,
+                _ => {}
+            }
+            world.add_entity(e);
+        }
+        world.sync_views();
+
+        let names = [
+            "victim",
+            "attack",
+            "phase",
+            "revivable",
+            "deathrattle",
+            "dead",
+            "destroyed",
+        ];
+        let mut ctx = ExecutionContext::new("actor", "mask");
+        ctx.ability_target_ids = names.iter().map(|s| (*s).to_string()).collect();
+
+        let cases: &[(&str, &[&str])] = &[
+            ("NoOne", &[]),
+            ("Bit_Alive", &["victim"]),
+            ("Bit_Limbo", &["attack", "phase"]),
+            ("Bit_LimboRevivable", &["revivable"]),
+            ("Bit_Deathrattle", &["deathrattle"]),
+            ("Bit_Dying", &[]),
+            ("Bit_Died", &["dead"]),
+            ("Bit_Destroyed", &["destroyed"]),
+            ("Mask_AliveOnly", &["victim"]),
+            ("Mask_AliveOrRevivable", &["victim", "revivable"]),
+            ("Mask_LimboOnly", &["attack", "phase", "revivable", "deathrattle"]),
+            ("Mask_AliveOrLimbo", &["victim", "attack", "phase", "revivable", "deathrattle"]),
+            ("Mask_DiedButNotDispose", &["dead"]),
+            ("Mask_LimboOrDead", &["attack", "phase", "revivable", "deathrattle", "dead"]),
+            ("Mask_NotDestroyed", &["victim", "attack", "phase", "revivable", "deathrattle", "dead"]),
+            ("Anyone", &names),
+            ("Bit_OnStage", &names),
+            ("Bit_UnStage", &[]),
+        ];
+
+        for &(mask, expected) in cases {
+            let exp: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+            let q = json!({
+                "$type": "RPG.GameCore.TargetQuery",
+                "TeamTypeMask": "TeamDark",
+                "AliveStateMask": mask
+            });
+            let f = json!({
+                "$type": "RPG.GameCore.TargetSequence",
+                "Sequence": [
+                    {"$type": "RPG.GameCore.TargetAlias", "Alias": "AbilityTargetEntity"},
+                    {"$type": "RPG.GameCore.TargetFilterAliveState", "Mask": mask}
+                ]
+            });
+            assert_eq!(resolve_target_type(&world, Some(&q), &ctx), exp, "query {mask}");
+            assert_eq!(resolve_target_type(&world, Some(&f), &ctx), exp, "filter {mask}");
+
+            let pred = json!({
+                "$type": "RPG.GameCore.ByTargetAliveState",
+                "TargetType": {"Alias": "ParamEntity"},
+                "AliveStateMask": mask
+            });
+            let compiled = CompiledPredNode::from_json(Some(&pred));
+            let raw_hits: Vec<String> = names
+                .iter()
+                .filter(|&&n| {
+                    let sub = ctx.clone_with_param(Some(n.to_string()));
+                    eval_predicate(&world, Some(&pred), &sub).unwrap()
+                })
+                .map(|s| (*s).to_string())
+                .collect();
+            let compiled_hits: Vec<String> = names
+                .iter()
+                .filter(|&&n| {
+                    let sub = ctx.clone_with_param(Some(n.to_string()));
+                    eval_compiled_pred_node(&world, &compiled, &sub).unwrap()
+                })
+                .map(|s| (*s).to_string())
+                .collect();
+            assert_eq!(raw_hits, exp, "raw predicate {mask}");
+            assert_eq!(compiled_hits, exp, "compiled predicate {mask}");
+        }
     }
 }

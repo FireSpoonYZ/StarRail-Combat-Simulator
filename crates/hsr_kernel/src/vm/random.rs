@@ -1078,8 +1078,8 @@ impl BattleWorld {
         if !total.is_finite() || total <= 0.0 || weights.iter().any(|(_, w)| *w < 0.0) {
             return Err(self.random_gap(ctx, kind, &format!("invalid random weights {weights:?}")));
         }
-        // Keep the existing dev-seed stream for deterministic nonnegative pools.
-        if weights.iter().filter(|(_, w)| *w > 0.0).count() == 1 {
+        // UseSkill calls NextDouble even when only one aggro weight is positive.
+        if kind != RandomKind::EnemyTarget && weights.iter().filter(|(_, w)| *w > 0.0).count() == 1 {
             return Ok(weights.iter().position(|(_, w)| *w > 0.0));
         }
         let point = RandomPoint {
@@ -2219,11 +2219,12 @@ mod tests {
         let ordinary = sim.world.clone();
         sim.world.pause_enemy_targets(true).unwrap();
         assert!(sim.world.require_natural_rng().is_err());
-        assert_eq!(
-            sim.pick_enemy_skill_targets("enemy", &sk, &["actor".into()], 0, None, true),
-            Ok(Some(vec!["actor".into()]))
-        );
-        assert!(sim.world.pending_random().is_none());
+        let mut single = sim.clone();
+        assert_eq!(single.pick_enemy_skill_targets("enemy", &sk, &["actor".into()], 0, None, true), Ok(None));
+        let p = single.world.pending_random().unwrap();
+        assert_eq!(p.candidates.len(), 1);
+        assert_eq!(single.world.resolve_enemy_target(&p.id, None).unwrap(), ["actor"]);
+        assert_eq!(single.world.random_cursor(), 1);
         assert_eq!(
             sim.pick_enemy_skill_targets("enemy", &sk, &[], 0, None, true),
             Ok(None)
@@ -2276,8 +2277,14 @@ mod tests {
         sk.entry_ability = "entry".into();
         sim.world.get_entity_mut("partner").unwrap().shield = 42.5;
         let before = sim.world.clone();
+        let mut preselected = sim.clone();
+        preselected.world.pause_enemy_targets(true).unwrap();
+        preselected.pick_enemy_skill_targets("enemy", &sk, &["partner".into(), "actor".into()], 1, None, true).unwrap();
+        let pre = preselected.world.pending_random().unwrap();
+        assert_eq!(pre.candidates[0].value, "partner");
+        assert_eq!(pre.candidates[0].probability, 0.5);
         assert!(sim
-            .resolve_enemy_skill_targets("enemy", &sk, &["actor".into(), "partner".into()], 1, None)
+            .resolve_enemy_skill_targets("enemy", &sk, &[], 1, None)
             .unwrap_err()
             .contains("BattleEvent20030_Ultra"));
         let gap = sim.world.unresolved_target().unwrap();
@@ -2318,10 +2325,10 @@ mod tests {
             assert!(branch.turn_log.is_empty());
             assert_eq!(branch.world.random_cursor(), 0);
         };
-        // 4.8 Config/ConfigAI/Monster_W1_Mecha04_00_AI.json:22–29.
+        // Reject unsupported property/strategy, empty ID list, and unsupported SortConfig.
         for (selector, detail) in [
             (
-                json!({"$type":"RPG.GameCore.AIPropertySelector", "Property":"CurrentHP", "PropertyStrategy":"MaxRatio"}),
+                json!({"$type":"RPG.GameCore.AIPropertySelector", "Property":"MaxHP", "PropertyStrategy":"Max"}),
                 "AIPropertySelector",
             ),
             (
@@ -2331,7 +2338,7 @@ mod tests {
                 "unsupported SelectAISkillTarget selector",
             ),
             (
-                json!({"$type":"RPG.GameCore.AIModifierNameSelector", "ModifierName":"mark", "SortConfig":{}}),
+                json!({"$type":"RPG.GameCore.AIModifierNameSelector", "ModifierName":"mark", "SortConfig":{"SortRule":"Unknown"}}),
                 "SortConfig",
             ),
         ] {
@@ -2360,7 +2367,7 @@ mod tests {
     }
 
     #[test]
-    fn friend_select_intersects_exact_monster_ids_and_marks_before_rejecting_ambiguity() {
+    fn friend_select_intersects_exact_monster_ids_and_marks_before_use_skill() {
         use crate::simulator::{EnemySkillMeta, TurnSimulator};
         let mut sim = TurnSimulator::new();
         sim.world = seeded();
@@ -2398,7 +2405,7 @@ mod tests {
         );
         let select = |s: &mut TurnSimulator, selector: Value| {
             let task = json!({"$type":"RPG.GameCore.SelectAISkillTarget","SkillName":"Skill02","Selector":selector});
-            let mut selected = FxHashMap::default();
+            let mut selected = Vec::new();
             s.eval_ai_root_task(
                 "actor",
                 &task,
@@ -2410,7 +2417,7 @@ mod tests {
                 &mut 1,
                 &mut selected,
             )?;
-            Ok::<_, String>(selected.remove("Skill02").unwrap())
+            Ok::<_, String>(selected)
         };
         let ids =
             |list: Value| json!({"$type":"RPG.GameCore.AIMonsterIDSelector", "MonsterIDList":list});
@@ -2442,21 +2449,7 @@ mod tests {
         let mut one = sim.clone();
         one.world.get_entity_mut("second").unwrap().is_departed = true;
         assert_eq!(select(&mut one, compose.clone()).unwrap(), ["first"]);
-        assert!(select(&mut sim, compose.clone())
-            .unwrap_err()
-            .contains("FriendSelect"));
-        let gap = sim.world.unresolved_target().unwrap();
-        assert_eq!(gap.config["Selector"], compose);
-        assert_eq!(gap.id.ability, "entry");
-        assert_eq!(gap.skill, "Skill02");
-        assert_eq!(
-            gap.candidates
-                .iter()
-                .map(|c| c.entity.as_str())
-                .collect::<Vec<_>>(),
-            ["first", "second"]
-        );
-        assert!(gap.candidates.iter().all(|c| c.probability.is_none()));
+        assert_eq!(select(&mut sim, compose).unwrap(), ["first", "second"]);
         assert_eq!(sim.world.random_cursor(), 0);
         assert!(sim.world.pending_random().is_none());
         assert!(sim.world.target_selections().is_empty());
@@ -2484,12 +2477,12 @@ mod tests {
         let resolve = |sim: &mut TurnSimulator, sk: &EnemySkillMeta, targets: &[String]| {
             sim.resolve_enemy_skill_targets("actor", sk, targets, 0, None)
         };
-        assert_eq!(resolve(&mut sim, &sk, &[]).unwrap(), ["actor", "other"]);
+        assert_eq!(resolve(&mut sim.clone(), &sk, &[]).unwrap(), ["actor", "other"]);
         sk.skill_target_type = "FriendSelect".into();
         sk.friend_select_caster = true;
         assert!(resolve(&mut sim.clone(), &sk, &[]).is_err());
         assert_eq!(
-            resolve(&mut sim, &sk, &["other".into()]).unwrap(),
+            resolve(&mut sim.clone(), &sk, &["other".into()]).unwrap(),
             ["other"]
         );
         let mut plain = sk.clone();
@@ -2512,7 +2505,7 @@ mod tests {
         sk.friend_select_caster = true;
         sim.world.get_entity_mut("actor").unwrap().is_unselectable = true;
         assert!(resolve(&mut sim, &sk, &[]).is_err());
-        assert_eq!(sim.world.random_cursor(), 0);
+        assert_eq!(sim.world.random_cursor(), 1);
     }
 
     #[test]
@@ -2548,7 +2541,7 @@ mod tests {
         let select = |s: &mut TurnSimulator, source: &str| {
             let task = json!({"$type":"RPG.GameCore.SelectAISkillTarget", "SkillName":"grab",
                 "Selector":{"$type":"RPG.GameCore.AIComplexSkillAISelector", "UseSourceInSkillConfig":source}});
-            let mut selected = FxHashMap::default();
+            let mut selected = Vec::new();
             s.eval_ai_root_task(
                 "enemy",
                 &task,
@@ -2560,7 +2553,7 @@ mod tests {
                 &mut 1,
                 &mut selected,
             )?;
-            Ok::<_, String>(selected.remove("grab").unwrap())
+            Ok::<_, String>(selected)
         };
         assert_eq!(select(&mut sim, "grab").unwrap(), ["first"]);
         sim.world.get_entity_mut("second").unwrap().shield = 125.5;

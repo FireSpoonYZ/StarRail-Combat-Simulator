@@ -75,9 +75,10 @@ impl TurnSimulator {
         run(w, cursor)
     }
 
-    fn probe_targets(&self, spec: &Value, ctx: &ExecutionContext) -> Option<Vec<String>> {
+    pub(crate) fn probe_targets(&self, spec: &Value, ctx: &ExecutionContext, limbo: bool) -> Option<Vec<String>> {
         self.probe_menu(|probe, cursor| {
-            let ids = resolve_target_type(probe, Some(spec), ctx);
+            let view = crate::vm::target_alias::LimboOverrideWorld(probe, limbo, limbo);
+            let ids = resolve_target_type(&view, Some(spec), ctx);
             (probe.random_cursor() == cursor && probe.random_error().is_none()).then_some(ids)
         })
     }
@@ -104,7 +105,12 @@ impl TurnSimulator {
             confirmation: None,
             unavailable: Vec::new(),
         };
-        if window == Window::Confirm {
+        if window == Window::Confirm && self.strict.ultimate.is_some() {
+            for key in self.ultimate_buttons(actor)? {
+                let (key, ability) = self.ultimate_binding(actor, &key)?;
+                self.offer_skill(&mut menu, actor, ActionKind::Ultimate, key, ability)?;
+            }
+        } else if window == Window::Confirm {
             self.offer(&mut menu, actor, ActionKind::Basic)?;
             let select_entity = menu.legal.first().is_some_and(|command| {
                 matches!(command, Command::Cast { skill_key, .. }
@@ -133,7 +139,9 @@ impl TurnSimulator {
                 }
             }
         }
-        if window != Window::Confirm && self.has_living_side(true) && self.has_living_side(false) {
+        if window != Window::Confirm && !self.world.scheduler.fake_skill_pending_ultra
+            && self.has_living_side(true) && self.has_living_side(false)
+        {
             for e in self.world.entities.iter().filter(|e| player(e)) {
                 self.offer(&mut menu, &e.name, ActionKind::Ultimate)?;
             }
@@ -157,6 +165,12 @@ impl TurnSimulator {
 
     fn offer(&self, menu: &mut Decision, actor: &str, kind: ActionKind) -> Result<(), String> {
         let (key, ability) = self.skill_binding(actor, kind)?;
+        self.offer_skill(menu, actor, kind, key, ability)
+    }
+
+    fn offer_skill(
+        &self, menu: &mut Decision, actor: &str, kind: ActionKind, key: String, ability: String,
+    ) -> Result<(), String> {
         let mut reason = self.cast_blocker(actor, kind, &key, &ability)?;
         if reason.is_none() {
             let options = self.player_targets(actor, &key, &ability)?;
@@ -183,6 +197,34 @@ impl TurnSimulator {
         Ok(())
     }
 
+    // ChildSkillIndex is the automatic choice, not a replacement for player input.
+    pub(crate) fn ultimate_buttons(&self, actor: &str) -> Result<Vec<String>, String> {
+        let (control, child, _) = self.world.pending_use_skill_one_more.get(actor)
+            .and_then(|q| q.first()).ok_or("missing ultimate continuation")?;
+        let Some(parent) = self.world.control_skill_mapping.get(&(actor.into(), control.clone())) else {
+            return Ok(Vec::new());
+        };
+        let skills = &self.skill_sets[actor];
+        let keys = match (child, skills.skill_child_lists.get(parent)) {
+            (Some(_), Some(list)) => list.as_slice(),
+            (Some(i), None) => return Err(format!("{actor}/{parent}: missing child {i}")),
+            (None, _) => std::slice::from_ref(parent),
+        };
+        let types = self.strict.use_types.get(actor);
+        if keys.iter().all(|key| types.and_then(|t| t.get(key))
+            .is_some_and(|ty| matches!(ty.as_str(), "UIButtonClick" | "SelectEntity")))
+        {
+            return Ok(keys.to_vec());
+        }
+        Ok(Vec::new())
+    }
+
+    pub(super) fn ultimate_binding(&self, actor: &str, key: &str) -> Result<(String, String), String> {
+        self.skill_sets[actor].skill_abilities_by_key.get(key).filter(|ab| !ab.is_empty())
+            .map(|ab| (key.to_owned(), ab.clone()))
+            .ok_or_else(|| format!("missing {actor}/{key} ultimate child ability"))
+    }
+
     pub(crate) fn requires_confirmation(&self, actor: &str) -> Result<bool, String> {
         let (control, child, refresh) = self
             .world
@@ -203,12 +245,32 @@ impl TurnSimulator {
             .map(String::as_str);
         match use_type {
             Some("AutoUse") => Ok(false),
-            Some("SelectEntity") if control == "ControlSkill01" && child.is_none() && !refresh
-                && self.skill_sets.get(actor).and_then(|ss| ss.skill_target_infos.get(key))
-                    .is_some_and(|info| matches!(info["TargetType"].as_str(), Some("EnemySelect" | "AllEnemy"))) => Ok(true),
-            Some("UIButtonClick") if control == "ControlSkill01" && child.is_none() && !refresh
-                && self.skill_sets.get(actor).and_then(|ss| ss.skill_target_infos.get(key))
-                    .is_some_and(|info| info["TargetType"] == "AllEnemy") => Ok(true),
+            Some("SelectEntity")
+                if control == "ControlSkill01"
+                    && child.is_none()
+                    && !refresh
+                    && self
+                        .skill_sets
+                        .get(actor)
+                        .and_then(|ss| ss.skill_target_infos.get(key))
+                        .is_some_and(|info| {
+                            matches!(info["TargetType"].as_str(), Some("EnemySelect" | "AllEnemy"))
+                        }) =>
+            {
+                Ok(true)
+            }
+            Some("UIButtonClick")
+                if control == "ControlSkill01"
+                    && child.is_none()
+                    && !refresh
+                    && self
+                        .skill_sets
+                        .get(actor)
+                        .and_then(|ss| ss.skill_target_infos.get(key))
+                        .is_some_and(|info| info["TargetType"] == "AllEnemy") =>
+            {
+                Ok(true)
+            }
             _ => Err(format!("{actor}: unresolved UseSkillOneMore {control}/{key} child={child:?} refresh={refresh} UseType={use_type:?}")),
         }
     }
@@ -302,7 +364,7 @@ impl TurnSimulator {
             return Ok(None);
         }
         let ss = &self.skill_sets[actor];
-        if kind == ActionKind::Ultimate {
+        if kind == ActionKind::Ultimate && self.strict.ultimate.is_none() {
             if self
                 .paused_insert_action
                 .as_ref()
@@ -320,7 +382,7 @@ impl TurnSimulator {
                     e.energy
                 )));
             }
-        } else {
+        } else if kind != ActionKind::Ultimate {
             if kind == ActionKind::Skill
                 && self
                     .world
@@ -414,7 +476,7 @@ impl TurnSimulator {
         let filter = if let Some(spec) = info.get("TargetFilter") {
             let mut ctx = ExecutionContext::new(actor, ability);
             ctx.ability_target_ids.push(actor.into());
-            Some(self.probe_targets(spec, &ctx).ok_or_else(|| {
+            Some(self.probe_targets(spec, &ctx, limbo).ok_or_else(|| {
                 format!("{actor}/{key}: stochastic TargetFilter requires a random boundary")
             })?)
         } else {
@@ -469,27 +531,11 @@ impl TurnSimulator {
         }
     }
 
-    fn player_targets(
-        &self,
-        actor: &str,
-        key: &str,
-        ability: &str,
-    ) -> Result<Vec<Vec<String>>, String> {
-        let mut options = self.cast_targets(actor, key, ability)?;
-        let Some(info) = self
-            .skill_sets
-            .get(actor)
-            .and_then(|ss| ss.skill_target_infos.get(key))
-        else {
-            // Battle events supply their own TargetInfo and selection conditions.
-            return Ok(options);
-        };
-        let ty = info["TargetType"].as_str().unwrap_or_default();
-        if !matches!(ty, "EnemySelect" | "FriendSelect") {
-            return Ok(options);
-        }
+    pub(crate) fn restricted_target(
+        &self, actor: &str, ty: &str, limbo: bool, eligible: impl Fn(&String) -> bool,
+    ) -> Result<Option<String>, String> {
         let engine = &self.world.modifier_engine;
-        let mut restricted = false;
+        let mut restricted = None;
         for &uid in engine.owner_modifier_uids_slice(actor, None) {
             let Some(m) = engine.get_modifier(uid).filter(|m| !m.destroyed) else {
                 continue;
@@ -512,22 +558,52 @@ impl TurnSimulator {
             let mut ctx = ExecutionContext::new(&m.caster_id, &m.ability_name);
             ctx.modifier_owner_id = Some(actor.into());
             ctx.modifier_uid = Some(uid);
-            let ids = self.probe_targets(spec, &ctx).ok_or_else(|| {
+            let ids = self.probe_targets(spec, &ctx, limbo).ok_or_else(|| {
                 format!(
                     "{}: stochastic TargetSelectRestrict needs a random boundary",
                     m.name
                 )
             })?;
-            if restricted || ids.len() != 1 {
+            let ids: Vec<_> = ids.into_iter().filter(|id| eligible(id)).collect();
+            if ids.is_empty() {
+                continue;
+            }
+            if restricted.is_some() || ids.len() != 1 {
                 return Err(format!(
                     "{}: ambiguous TargetSelectRestrict {spec}: {ids:?}",
                     m.name
                 ));
             }
-            options.retain(|ts| ts == &ids);
-            restricted = true;
+            restricted = ids.into_iter().next();
         }
-        if self.world.scheduler.continuous_action_hold()
+        Ok(restricted)
+    }
+
+    pub(crate) fn player_targets(
+        &self,
+        actor: &str,
+        key: &str,
+        ability: &str,
+    ) -> Result<Vec<Vec<String>>, String> {
+        let mut options = self.cast_targets(actor, key, ability)?;
+        let Some(info) = self
+            .skill_sets
+            .get(actor)
+            .and_then(|ss| ss.skill_target_infos.get(key))
+        else {
+            // Battle events supply their own TargetInfo and selection conditions.
+            return Ok(options);
+        };
+        let ty = info["TargetType"].as_str().unwrap_or_default();
+        if !matches!(ty, "EnemySelect" | "FriendSelect") {
+            return Ok(options);
+        }
+        if let Some(lock) = self.restricted_target(actor, ty, info["AliveState"] == "AliveOrLimbo",
+            |id| options.iter().any(|v| v.first() == Some(id)))?
+        {
+            options.retain(|v| v.first() == Some(&lock));
+        }
+        if self.world.scheduler.continuous_action_hold() && self.strict.ultimate.is_none()
             && self
                 .strict
                 .use_types
@@ -535,19 +611,14 @@ impl TurnSimulator {
                 .and_then(|m| m.get(key))
                 .is_some_and(|s| matches!(s.as_str(), "UIButtonClick" | "UIButtonPress"))
         {
-            let valid = self
-                .strict
-                .held_target
-                .get(actor)
-                .is_some_and(|(target, spawn)| {
-                    self.world
-                        .get_entity(target)
-                        .is_some_and(|e| e.spawn_seq == *spawn)
-                        && options.len() == 1
-                        && options[0].as_slice() == std::slice::from_ref(target)
-                });
-            if !restricted || !valid {
-                return Err(format!("{actor}/{key}: held target invalid or TargetSelectRestrict removed; retargeting is unresolved"));
+            if let Some((target, spawn)) = self.strict.held_target.get(actor) {
+                if self.world.get_entity(target).is_some_and(|e| e.spawn_seq == *spawn)
+                    && options.iter().any(|ts| ts.first() == Some(target))
+                {
+                    options.retain(|ts| ts.first() == Some(target));
+                } else if options.len() > 1 {
+                    return Err(format!("{actor}/{key}: held target lost; automatic lock is unresolved"));
+                }
             }
         }
         Ok(options)

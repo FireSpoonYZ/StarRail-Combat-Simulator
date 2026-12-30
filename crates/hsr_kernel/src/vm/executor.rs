@@ -38,7 +38,8 @@ struct AfterAttack {
     previous_targets: Vec<String>,
     previous_in_after: bool,
     next: AfterAttackStep,
-    finalized_dead: Vec<String>,
+    dying: crate::vm::death::DyingBatch,
+    defer_deaths: bool,
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -47,6 +48,7 @@ enum AfterAttackStep {
     Attacked(usize),
     AttackedEnd(usize),
     Finish,
+    Cleaned,
 }
 
 impl BattleWorld {
@@ -162,7 +164,11 @@ impl BattleWorld {
     }
 
     pub(in crate::vm) fn run_attack_boundary(&mut self, can_suspend: bool) -> RunResult {
-        if self.attack_scope_depth == 0 && !self.pending_skip_dead_enemies.is_empty() {
+        self.run_attack_hooks(can_suspend, false)
+    }
+
+    fn run_attack_hooks(&mut self, can_suspend: bool, defer_deaths: bool) -> RunResult {
+        if !defer_deaths && !self.pending_skip_dead_enemies.is_empty() {
             let skip_batch = std::mem::take(&mut self.pending_skip_dead_enemies);
             let cur_batch = std::mem::take(&mut self.pending_dying_entities);
             let mut merged: Vec<(String, String)> = Vec::with_capacity(skip_batch.len() + cur_batch.len());
@@ -174,10 +180,11 @@ impl BattleWorld {
             self.pending_dying_entities = merged;
         }
         let Some(pending) = self.pending_after_attack.take() else {
+            if defer_deaths {
+                return Ok(());
+            }
             if !self.pending_dying_entities.is_empty() {
-                let mut finalized_dead: Vec<String> = Vec::new();
-                self.drain_dying_entities(&mut finalized_dead)?;
-                self.finalize_attack_deaths(finalized_dead)?;
+                return self.run_dying_boundary(Default::default(), can_suspend);
             }
             self.flush_pending_limbo()?;
             return Ok(());
@@ -202,7 +209,8 @@ impl BattleWorld {
             previous_targets: prev_settling_targets,
             previous_in_after: prev_in_after,
             next: AfterAttackStep::Listen,
-            finalized_dead: Vec::new(),
+            dying: Default::default(),
+            defer_deaths,
         };
         let mut result = self.run_event(
             "OnAfterAttack", Some(&tail.attacker), None, &mut after_ctx, can_suspend,
@@ -233,8 +241,7 @@ impl BattleWorld {
                     ("OnAfterBeingAttacked", Some(tail.targets[i].as_str()))
                 }
                 Attacked(_) => {
-                    self.drain_dying_entities(&mut tail.finalized_dead)?;
-                    self.flush_pending_limbo()?;
+                    self.settle_dying_batch(&mut tail, ctx, can_suspend)?;
                     tail.next = AttackedEnd(0);
                     continue;
                 }
@@ -247,11 +254,11 @@ impl BattleWorld {
                     ("OnListenAfterAttackEnd", None)
                 }
                 Finish => {
-                    self.drain_dying_entities(&mut tail.finalized_dead)?;
-                    self.flush_pending_limbo()?;
-                    self.finalize_attack_deaths(std::mem::take(&mut tail.finalized_dead))?;
-                    break Ok(());
+                    self.settle_dying_batch(&mut tail, ctx, can_suspend)?;
+                    tail.next = Cleaned;
+                    break self.finalize_attack_deaths(std::mem::take(&mut tail.dying.finalized), false, can_suspend);
                 }
+                Cleaned => break Ok(()),
             };
             self.run_event_with_params(event, owner, ctx, &tail.attacker, None, can_suspend)?;
         });
@@ -267,19 +274,49 @@ impl BattleWorld {
         result
     }
 
-    fn finalize_attack_deaths(&mut self, finalized_dead: Vec<String>) -> Result<(), String> {
-        for dead_tid in finalized_dead {
+    fn settle_dying_batch(&mut self, tail: &mut AfterAttack, ctx: &mut ExecutionContext, can_suspend: bool) -> RunResult {
+        if tail.defer_deaths {
+            return Ok(());
+        }
+        let mut result = self.run_dying_batch(&mut tail.dying, can_suspend);
+        if let Err(Stop::Paused(p)) = &mut result {
+            p.push_parent(ctx);
+        }
+        result?;
+        self.flush_pending_limbo()?;
+        Ok(())
+    }
+
+    fn run_dying_boundary(&mut self, mut batch: crate::vm::death::DyingBatch, can_suspend: bool) -> RunResult {
+        let mut result = self.run_dying_batch(&mut batch, can_suspend);
+        if let Err(Stop::Paused(p)) = &mut result {
+            p.push_dying_boundary(batch);
+            return result;
+        }
+        result?;
+        self.finalize_attack_deaths(batch.finalized, true, can_suspend)
+    }
+
+    fn finalize_attack_deaths(&mut self, finalized_dead: Vec<String>, flush: bool, can_suspend: bool) -> RunResult {
+        let mut dead = finalized_dead.into_iter();
+        while let Some(dead_tid) = dead.next() {
             let still_dead = self
                 .get_entity(&dead_tid)
                 .is_some_and(|e| e.current_hp <= 0.0 && !e.is_infinite_hp && !e.in_deathrattle_limbo);
             if still_dead {
                 let is_memosprite = self.get_entity(&dead_tid).is_some_and(|e| e.is_memosprite);
-                self.destroy_all_modifiers_with_lifecycle(&dead_tid)?;
+                let mut result = self.run_death_modifiers(&dead_tid, can_suspend);
+                if let Err(Stop::Paused(p)) = &mut result {
+                    p.push_attack_deaths(is_memosprite.then_some(dead_tid), dead.collect(), flush);
+                    return result;
+                }
+                result?;
                 if is_memosprite && self.current_turn_entity.as_deref() == Some(dead_tid.as_str()) {
                     self.current_turn_entity = None;
                 }
             }
         }
+        if flush { self.flush_pending_limbo()?; }
         Ok(())
     }
 
@@ -318,6 +355,11 @@ impl BattleWorld {
         ctx: &mut ExecutionContext,
         can_suspend: bool,
     ) -> RunResult {
+        if event_name == "OnHPChange" && ctx.change_value > 0.0 {
+            if let Some(tid) = owner_id {
+                self.cancel_hit_death(tid);
+            }
+        }
         if self.native_challenge {
             match event_name {
                 "OnListenTurnEnd" if self.current_turn_id > 0 => {
@@ -1397,6 +1439,14 @@ impl BattleWorld {
                     self.execute_tasks(list, ctx)?;
                 }
             }
+            // TaskConfig is the empty base task. A wrapper's child must still execute:
+            // MakeSuccess normalizes gameplay failure, not VM errors or pending draws.
+            "TaskConfig" if map.keys().all(|key| matches!(key.as_str(), "$type" | "TaskEnabled")) => {}
+            "MakeSuccess" => {
+                let child = map.get("Task").filter(|v| v["$type"].is_string())
+                    .ok_or_else(|| self.record_task_error(ctx, "MakeSuccess requires a child task"))?;
+                return self.run_task(child, ctx, can_suspend);
+            }
             "PerformDelayExecute" => {
                 if let Some(Value::Array(tasks)) = map.get("PerformTaskList").or_else(|| map.get("TaskList")) {
                     if let Some(spec) = map.get("TargetType") {
@@ -1759,7 +1809,7 @@ impl BattleWorld {
                     self.run_loop(tl, Some(&task["Predicate"]), max_iter, ctx, can_suspend)?;
                 }
             }
-            "Retarget" | "GLOABNLLLEL" => self.run_visit(task, ctx, targets::Visit::Each, can_suspend)?,
+            "Retarget" | "RetargetPerSequence" | "GLOABNLLLEL" => self.run_visit(task, ctx, targets::Visit::Each, can_suspend)?,
             "RetargetList" => self.run_visit(task, ctx, targets::Visit::List, can_suspend)?,
             "LoopTargetList" => {
                 self.sync_views_fast();
@@ -1776,6 +1826,13 @@ impl BattleWorld {
                 }
             }
             "Remodifier" => self.exec_arm_remodifier(map, ctx)?,
+            "FireProjectile" if ctx.in_target_sequence && map.contains_key("TargetType") => {
+                let body = task["OnProjectileHit"].as_array().ok_or_else(|| "missing sequence projectile hit list".to_owned())?;
+                let targets = self.task_targets(map.get("TargetType"), ctx, can_suspend, || {
+                    TargetConsumer::Projectile(std::sync::Arc::from(body.as_slice()))
+                })?;
+                self.execute_retarget_tasks(body, ctx, targets, None, can_suspend)?;
+            }
             "FireProjectile"
             | "NewFireProjectile"
             | "FireMultiProjectile"
@@ -2208,8 +2265,16 @@ impl BattleWorld {
             "DamageByAttackProperty" => {
                 return self.run_damage_task(map, ctx, can_suspend);
             }
-            "DamagePerformFinish" => {
-                let mut result = self.run_attack_boundary(can_suspend);
+            "SkillPerformFinish" | "DamagePerformFinish" => {
+                // SkipAttackSettlement holds the dying batch; ProcessAttackEnd can
+                // still request the attack callbacks while the victims are in limbo.
+                let skip = map.get("SkipAttackSettlement").or_else(|| map.get("SkipDeathSettlement"))
+                    .and_then(Value::as_bool).unwrap_or(false);
+                self.merged_attack_scope_active = skip;
+                if skip && map.get("ProcessAttackEnd").and_then(Value::as_bool) != Some(true) {
+                    return Ok(());
+                }
+                let mut result = self.run_attack_hooks(can_suspend, skip);
                 if let Err(Stop::Paused(p)) = &mut result {
                     p.push_parent(ctx);
                 }
@@ -2677,14 +2742,6 @@ impl BattleWorld {
                     if tid.is_empty() || tid == "__LEVEL__" {
                         continue;
                     }
-                    if self.attack_scope_depth > 0
-                        && self
-                            .pending_after_attack
-                            .as_ref()
-                            .is_some_and(|p| p.attacker_id == tid)
-                    {
-                        self.merged_attack_scope_active = true;
-                    }
                     self.pending_use_skill_one_more
                         .entry(tid)
                         .or_default()
@@ -2694,29 +2751,8 @@ impl BattleWorld {
                     }
                 }
             }
-            "KJNHIELIFEK" => {
-                let is_close = map
-                    .get("FLONKDDGCFC")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if !is_close {
-                    self.merged_attack_scope_active = true;
-                } else {
-                    let actor_id = if !ctx.caster_id.is_empty() {
-                        ctx.caster_id.as_str()
-                    } else {
-                        ctx.modifier_owner_id.as_deref().unwrap_or("")
-                    };
-                    let has_pending = !actor_id.is_empty()
-                        && self
-                            .pending_use_skill_one_more
-                            .get(actor_id)
-                            .is_some_and(|q| !q.is_empty());
-                    if !has_pending {
-                        self.merged_attack_scope_active = false;
-                    }
-                }
-            }
+            // Client notification and death-animation wait flag, not settlement barriers.
+            "KJNHIELIFEK" | "TriggerSkipDeadHandler" => {}
             "LockActionDelayChange" => self.exec_arm_lock_action_delay_change(map, ctx)?,
             "SetDynamicValueByWeaknessCount" => self.exec_arm_set_dynamic_value_by_weakness_count(map, ctx)?,
             "SetDynamicValueByBattleTargetID" => self.exec_arm_set_dynamic_value_by_battle_target_id(map, ctx)?,
@@ -4067,7 +4103,9 @@ impl BattleWorld {
                 }
             }
 
-            "SetModifierValue" => self.exec_arm_set_modifier_value(map, ctx)?,
+            "SetModifierValue" | "SetModifierValueByBehaviorFlag" => {
+                self.exec_arm_set_modifier_value(map, ctx, short_t == "SetModifierValueByBehaviorFlag")?;
+            }
             "LAJIKDENEOO" => {
                 self.sync_views_fast();
                 let targets = if map.contains_key("HILNFHCPEAD") {
@@ -4312,30 +4350,6 @@ impl BattleWorld {
                     .unwrap_or(0);
                 let val = self.charm_skill_max_hit_count.max(1.0);
                 self.write_dynamic_scoped(map, ctx, kh, val)?;
-            }
-            "TriggerSkipDeadHandler" => {
-                if !self.pending_skip_dead_enemies.is_empty() {
-                    let skip_batch = std::mem::take(&mut self.pending_skip_dead_enemies);
-                    for item in skip_batch {
-                        if !self.pending_dying_entities.iter().any(|x| x.0 == item.0) {
-                            self.pending_dying_entities.push(item);
-                        }
-                    }
-                }
-                let mut finalized_dead: Vec<String> = Vec::new();
-                self.drain_dying_entities(&mut finalized_dead)?;
-                for dead_tid in finalized_dead {
-                    let still_dead = self
-                        .get_entity(&dead_tid)
-                        .is_some_and(|e| e.current_hp <= 0.0 && !e.is_infinite_hp && !e.in_deathrattle_limbo);
-                    if still_dead {
-                        let is_memosprite = self.get_entity(&dead_tid).is_some_and(|e| e.is_memosprite);
-                        self.destroy_all_modifiers_with_lifecycle(&dead_tid)?;
-                        if is_memosprite && self.current_turn_entity.as_deref() == Some(dead_tid.as_str()) {
-                            self.current_turn_entity = None;
-                        }
-                    }
-                }
             }
             "NIEELAKBEKI" => {
                 self.sync_views_fast();

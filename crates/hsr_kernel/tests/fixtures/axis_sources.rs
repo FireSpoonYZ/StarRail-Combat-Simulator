@@ -5,6 +5,12 @@ fn steps(json: &str) -> Vec<Step> {
     serde_json::from_str(json).unwrap()
 }
 
+/// Seed 71, with enemy lock-on draws. Sources were recorded at submission time.
+pub fn peak_current_verdict() -> Vec<Step> {
+    steps(include_str!("axis480-peak-verdict-437.json"))
+}
+
+/// Historical 431-step recording, before group and single-candidate target draws.
 pub fn peak_verdict() -> Vec<Step> {
     let mut axis = steps(include_str!("axis480-peak-confirm-8.json"));
     axis.extend(steps(include_str!("axis480-peak-phases-tail.json")));
