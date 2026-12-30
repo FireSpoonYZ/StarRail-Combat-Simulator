@@ -29,7 +29,7 @@ use std::cell::RefCell;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ReplayOracleState {
     /// Optional V2 GT crit oracle queues keyed by `(round(av * 100), attacker_base)` -> `Vec<(is_crit, ability_name, target_name)>`.
     pub crit_oracle_queues: FxHashMap<(i64, String), Vec<(bool, String, String)>>,

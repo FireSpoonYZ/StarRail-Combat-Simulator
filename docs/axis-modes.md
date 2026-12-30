@@ -89,7 +89,7 @@ RUST_MIN_STACK=33554432 mise x rust@1.99.1 -- cargo test --offline --locked -p h
 
 **同关的其他操作、其他种子不能合并算成绩。**
 
-- 混沌上路两条旧路线首步均普攻，槽 2、3 收 22 步，槽 0、1 收 7 步。`Monster_W1_Soldier01_03_AI.json:47–81` 的「鼓舞」经过实际过滤仍有 3 个友方候选（`Monster_1013010`、`Monster_1012021_1`、`Monster_1012021_2`）。没有选择优先级或分布证据，保留 `Unknown` 与 `Gap.unresolved_target`，不取首项、不均分。先前 108 步胜、56 步败不再是现行结果。
+- 混沌上路两条旧路线首步均普攻，槽 2、3 收 22 步，槽 0、1 收 7 步。`Monster_W1_Soldier01_03_AI.json:47–81` 的「鼓舞」经过实际过滤仍有 3 个友方候选（`Monster_1013010`、`Monster_1012021_1`、`Monster_1012021_2`）。4.8 `SelectAISkillTarget` 去重追加，普通 `UseSkill` 选择时才在该池等概率抽 1 个，不按仇恨。两处现均在 `EnemyTarget` 抽前分叉，三个强制分支分别给对应实体挂鼓舞；自然恢复与无控冷重放同到下一合法菜单。未证强制改靶、复杂配置或过滤为空仍报缺口。先前 108 步胜、56 步败不是现版成绩。
 - [虚照首步战技的旧 71 步](../crates/hsr_kernel/tests/fixtures/axis480-moc-5701-node1.json)在引入真实嘲讽抽取后收 54 步。t14 a27 的两次施加（概率 0.286、约 0.117603）都被抵抗，但实际消耗两次抽取。第 55 步 t20 a37 期望 `Monster_1013010 BeforeAction`，实际 `UID_1511 Primary`，`WrongAnchor`。上表新 60 步是另一次实走的记录，与旧轴恰有相同前 54 步，再接[新 6 步](../crates/hsr_kernel/tests/fixtures/axis480-moc-5701-node1-tail.json)。下路仅取[原件](../crates/hsr_kernel/tests/fixtures/axis480-moc-5701-node2.json)的 `steps`，不导入其中旧上路历史。
 - [末日单真珠 36 步](../crates/hsr_kernel/tests/fixtures/axis480-shadow-420601-timeout.json)的旧录制种子 3301 在首次决策前、71 在第 2 步后就触发怒噪。`Monster_W2_Xuanlu_01_Ability.json:329–353` 施加 `MCommon_CTRL_Crazy`，此时强制技能与随机选靶规则未证，均为 `Unknown`。种子 99 按当时的合法菜单另录，七个原坐标及命令恰好相同；它的超时不代表旧录制或独立验证。`Monster_W2_Xuanlu_00_AI_IF.json:56–97,139–180` 用 `ByAny` 表示 1 或 3、2 或 5，不是固定 1、2；实走 t12 的 3→4、t18 的 5→6 依次执行 `Skill05→07`、`Skill06→09`。
 

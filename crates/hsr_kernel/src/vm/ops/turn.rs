@@ -13,8 +13,9 @@ use crate::vm::executor::{
     BattleWorld, CommonSkillDef, DamageEventRecord, ElationSkillSpec, PendingAfterAttack,
     PendingElationEchoAdd, PendingElationStart, PendingElationUnit, PendingInsertAbility,
     PendingInsertAction, PendingInsertElationUnit, RunResult, ScheduledPayload, ServantBlueprint,
-    SkillPropertyOverride, SummonMonsterBlueprint, TemplateScope,
+    SkillPropertyOverride, Stop, SummonMonsterBlueprint, TemplateScope,
 };
+use crate::vm::random::RandomKind;
 use crate::vm::ir::{
     parse_hash_from_value, parse_postfix_expr, CompiledAbilityBundle, DynamicFloatSpec,
 };
@@ -110,233 +111,6 @@ impl BattleWorld {
 
     pub(crate) fn tasks_have_wait_timestamp(tasks: &[Value]) -> bool {
         tasks.iter().any(Self::value_has_wait_timestamp)
-    }
-
-    pub(crate) fn exec_trigger_parallel_ability(
-        &mut self,
-        map: &serde_json::Map<String, Value>,
-        ctx: &ExecutionContext,
-    ) -> Result<(), String> {
-        let mut entries: Vec<&serde_json::Map<String, Value>> = Vec::new();
-        if let Some(Value::Array(plist)) = map.get("ParallelAbilityList") {
-            for item in plist {
-                if let Some(im) = item.as_object() {
-                    entries.push(im);
-                }
-            }
-        }
-        if entries.is_empty() && map.get("AbilityName").is_some() {
-            entries.push(map);
-        }
-        let mut resolved_calls: Vec<(String, String, Vec<String>, f64)> = Vec::new();
-        for entry in entries {
-            let ab_name = str_val(entry.get("AbilityName"));
-            if ab_name.is_empty() {
-                self.missing_reference("ConfigAbility", &ab_name, ctx)?;
-                continue;
-            }
-            if ab_name.ends_with("_Camera") || ab_name.contains("_Camera_") {
-                continue;
-            }
-            self.sync_views_fast();
-            let targets = resolve_target_type(self, entry.get("TargetType"), ctx);
-            if targets.is_empty() {
-                continue;
-            }
-            if self.strict_unknown_tasks && !self.bundle.abilities.contains_key(&ab_name) {
-                return self.missing_reference("ConfigAbility", &ab_name, ctx);
-            }
-            let inherent = if entry.get("AbilityInherentTargetType").is_some() {
-                resolve_target_type(self, entry.get("AbilityInherentTargetType"), ctx)
-            } else {
-                Vec::new()
-            };
-            let delay = if entry.contains_key("Delay") {
-                self.eval_dynamic_value(entry.get("Delay"), ctx, 0.0)
-            } else {
-                0.0
-            };
-            for tid in targets {
-                let child_targets = if !inherent.is_empty() {
-                    inherent.clone()
-                } else {
-                    vec![tid.clone()]
-                };
-                resolved_calls.push((ab_name.clone(), tid, child_targets, delay));
-            }
-        }
-        if resolved_calls.is_empty() {
-            return Ok(());
-        }
-        let mut need_timeline = resolved_calls.iter().any(|(_, _, _, d)| *d > 0.0);
-        if !need_timeline {
-            for (ab_name, _, _, _) in &resolved_calls {
-                if let Some(ab) = self.bundle.abilities.get(ab_name) {
-                    if Self::tasks_have_wait_timestamp(&ab.on_start) {
-                        need_timeline = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if !need_timeline {
-            for (ab_name, tid, child_targets, _) in resolved_calls {
-                let mut sub = ExecutionContext::new(tid, ab_name.clone());
-                sub.ability_target_ids = child_targets;
-                sub.skill_target_ids = ctx.skill_target_ids.clone();
-                sub.attack_target_ids = ctx.attack_target_ids.clone();
-                sub.current_skill_type = ctx.current_skill_type.clone();
-                sub.current_attack_type = ctx.current_attack_type.clone();
-                self.execute_ability(&ab_name, sub, "OnStart")?;
-            }
-            return Ok(());
-        }
-
-        struct ParallelBranch {
-            order: usize,
-            base_time: f64,
-            cur_time: f64,
-            wake_time: f64,
-            ab_name: String,
-            tid: String,
-            on_add: std::sync::Arc<[Value]>,
-            on_start: std::sync::Arc<[Value]>,
-            branch_ctx: ExecutionContext,
-            frames: Vec<(std::sync::Arc<[Value]>, usize, ExecutionContext)>,
-            started: bool,
-        }
-
-        let mut queue: Vec<ParallelBranch> = Vec::new();
-        for (idx_call, (ab_name, tid, child_targets, delay)) in resolved_calls.into_iter().enumerate() {
-            let Some(ab) = self.bundle.abilities.get(&ab_name) else {
-                continue;
-            };
-            let eff_targets = if ab.target_info_type == "SkillTargetEntityList" && !ctx.skill_target_ids.is_empty() {
-                ctx.skill_target_ids.clone()
-            } else {
-                child_targets
-            };
-            let mut b_ctx = ExecutionContext::new(tid.clone(), ab_name.clone());
-            for &(dh, dv) in &ab.default_dynamic_floats {
-                b_ctx.local_dynamics.entry(dh).or_insert(dv);
-            }
-            b_ctx.ability_target_ids = eff_targets.clone();
-            b_ctx.skill_target_ids = if !ctx.skill_target_ids.is_empty() {
-                ctx.skill_target_ids.clone()
-            } else {
-                eff_targets
-            };
-            b_ctx.current_skill_type = ctx.current_skill_type.clone();
-            b_ctx.current_attack_type = ctx.current_attack_type.clone();
-            queue.push(ParallelBranch {
-                order: idx_call,
-                base_time: delay,
-                cur_time: delay,
-                wake_time: delay,
-                ab_name,
-                tid,
-                on_add: ab.on_add.clone(),
-                on_start: ab.on_start.clone(),
-                branch_ctx: b_ctx,
-                frames: Vec::new(),
-                started: false,
-            });
-        }
-
-        while !queue.is_empty() {
-            let mut best_idx = 0usize;
-            for i in 1..queue.len() {
-                let ord = queue[i]
-                    .wake_time
-                    .total_cmp(&queue[best_idx].wake_time)
-                    .then_with(|| queue[i].order.cmp(&queue[best_idx].order));
-                if ord.is_lt() {
-                    best_idx = i;
-                }
-            }
-            let mut br = queue.swap_remove(best_idx);
-            br.cur_time = br.wake_time;
-            if !br.started {
-                br.started = true;
-                if !br.on_add.is_empty() && self.added_abilities.insert((br.tid.clone(), br.ab_name.clone())) {
-                    self.execute_tasks(&br.on_add, &mut br.branch_ctx)?;
-                }
-                if !br.on_start.is_empty() {
-                    br.frames.push((br.on_start.clone(), 0, br.branch_ctx.clone()));
-                }
-            }
-            let mut requeued = false;
-            while let Some(frame) = br.frames.last_mut() {
-                if frame.1 >= frame.0.len() {
-                    br.frames.pop();
-                    continue;
-                }
-                let t_item = frame.0[frame.1].clone();
-                frame.1 += 1;
-                let Some(tm) = t_item.as_object() else {
-                    continue;
-                };
-                let tt = tm.get("$type").and_then(Value::as_str).unwrap_or("");
-                if tt == "RPG.GameCore.WaitParallelTimeStamp" {
-                    let target_t = br.base_time + self.eval_dynamic_value(tm.get("WaitTime"), &frame.2, 0.0);
-                    if target_t > br.cur_time + 1e-9 {
-                        br.cur_time = target_t;
-                        br.wake_time = target_t;
-                        requeued = true;
-                        break;
-                    }
-                    continue;
-                }
-                if tt == "RPG.GameCore.PredicateTaskList" && Self::value_has_wait_timestamp(&t_item) {
-                    self.sync_views_fast();
-                    let cond = eval_predicate(self, tm.get("Predicate"), &frame.2)?; 
-                    let sub_list = if cond {
-                        tm.get("SuccessTaskList")
-                    } else {
-                        tm.get("FailedTaskList").or_else(|| tm.get("FailTaskList"))
-                    };
-                    if let Some(Value::Array(arr)) = sub_list {
-                        if !arr.is_empty() {
-                            let f_ctx_clone = frame.2.clone();
-                            br.frames.push((std::sync::Arc::from(arr.as_slice()), 0, f_ctx_clone));
-                        }
-                    }
-                    continue;
-                }
-                if tt == "RPG.GameCore.IncludeTaskListTemplate" {
-                    let owned_tpl;
-                    let tpl_name = match tm.get("Name").or_else(|| tm.get("TemplateName")) {
-                        Some(Value::String(s)) => s.as_str(),
-                        other => {
-                            owned_tpl = str_val(other);
-                            owned_tpl.as_str()
-                        }
-                    };
-                    if !tpl_name.is_empty() {
-                        let mod_name_opt = frame
-                            .2
-                            .modifier_uid
-                            .and_then(|u| self.modifier_engine.get_modifier(u))
-                            .map(|m| m.name.as_str());
-                        if let Some(tpl_tasks) = self
-                            .bundle
-                            .find_template(tpl_name, &frame.2.ability_name, mod_name_opt)
-                        {
-                            if Self::tasks_have_wait_timestamp(&tpl_tasks) {
-                                let sub_ctx = self.build_template_sub_ctx(tm, &frame.2, tpl_name);
-                                br.frames.push((tpl_tasks, 0, sub_ctx));
-                                continue;
-                            }
-                        }
-                    }
-                }
-                self.execute_task(&t_item, &mut frame.2)?;
-            }
-            if requeued {
-                queue.push(br);
-            }
-        }
-        Ok(())
     }
 
     pub(crate) fn build_template_sub_ctx(
@@ -2385,6 +2159,129 @@ impl BattleWorld {
         Ok(())
     }
 
+    pub(in crate::vm) fn run_random_range(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+        can_suspend: bool,
+    ) -> RunResult {
+        self.sync_views_fast();
+        let key = map.get("DynamicKey").and_then(parse_hash_from_value);
+        if self.free_run_rng_seed.is_none() {
+            if let Some(key) = key {
+                let dk_str = map.get("DynamicKey")
+                    .and_then(|v| {
+                        v.as_str()
+                            .or_else(|| v.get("Value").and_then(Value::as_str))
+                    })
+                    .unwrap_or("");
+                let lo = self.eval_dynamic_value(map.get("Min"), ctx, 0.0);
+                let hi = self.eval_dynamic_value(map.get("Max"), ctx, lo);
+                let is_int = map.get("IsInt").and_then(Value::as_bool).unwrap_or(false);
+                let val = if let Some(ov) = self.pick_random_value_oracle(&ctx.caster_id, dk_str)
+                {
+                    if is_int {
+                        let max_int = (hi - 1.0).max(lo);
+                        ov.clamp(lo, max_int).round_ties_even()
+                    } else {
+                        ov.clamp(lo, hi.max(lo))
+                    }
+                } else if is_int {
+                    (lo as i64) as f64
+                } else {
+                    (lo + hi) * 0.5
+                };
+                self.write_dynamic_scoped(map, ctx, key, val)?;
+            }
+            return Ok(());
+        }
+        let kind = RandomKind::SetDynamicValueByRandom;
+        let key = key
+            .filter(|_| map["DynamicKey"] != "")
+            .ok_or_else(|| self.random_gap(ctx, kind, "missing random dynamic key"))?;
+        let scope = map.get("ContextScope").and_then(Value::as_str);
+        if map.get("IsInt").is_some_and(|v| !v.is_boolean())
+            || (map.contains_key("ContextScope")
+                && !matches!(
+                    scope,
+                    Some(
+                        "ContextAbility"
+                            | "ContextCaster"
+                            | "ContextModifier"
+                            | "ContextTaskTemplate"
+                    )
+                ))
+            || (scope == Some("ContextModifier")
+                && ctx
+                    .modifier_uid
+                    .and_then(|uid| self.modifier_engine.get_modifier(uid))
+                    .is_none())
+            || map.contains_key("TargetType")
+        {
+            return Err(self
+                .random_gap(ctx, kind, "unsupported random range type or scope")
+                .into());
+        }
+        let bound = |name| match map.get(name) {
+            Some(Value::Object(m)) if m.is_empty() => Ok(0.0),
+            Some(Value::Bool(_)) => Err(self.random_gap(ctx, kind, "invalid random bound")),
+            spec => self.random_number(ctx, kind, spec),
+        };
+        let min = bound("Min")?;
+        let max = bound("Max")?;
+        // 4.8 wire 2971, 0x18C9AE7AB..851: invalid raw interval writes zero, no roll.
+        let value = if min >= max {
+            0.0
+        } else if map.get("IsInt").and_then(Value::as_bool) == Some(true) {
+            // 0x18C9AE8AA..AEA4A -> 0x19E2542CC: ties-even then Next(min, maxExclusive).
+            let (lo, hi) = (min.round_ties_even(), max.round_ties_even());
+            // shortcut: bound eager enumeration; replace with a range event for larger pools.
+            if lo < i32::MIN as f64 || hi > i32::MAX as f64 || hi - lo > 65_536.0 {
+                return Err(self
+                    .random_gap(ctx, kind, "integer random range exceeds enumeration limit")
+                    .into());
+            }
+            let min = lo as i32;
+            let len = ((hi - lo) as usize).max(1);
+            let values = (0..len).map(|i| (min + i as i32).to_string());
+            let Some(index) = self.pick_uniform_index(ctx, kind, values, can_suspend)? else {
+                return Err(Stop::pause_random_range(map, key, min, ctx));
+            };
+            lo + index as f64
+        } else {
+            self.sample_continuous_range(ctx, min, max)?
+        };
+        self.run_dynamic_scoped(map, ctx, key, value, can_suspend)
+    }
+
+    pub(in crate::vm) fn run_random_target_index(
+        &self,
+        ctx: &mut ExecutionContext,
+        can_suspend: bool,
+    ) -> RunResult {
+        if self.free_run_rng_seed.is_none() {
+            return Ok(());
+        }
+        // 4.8 wire 2207, 0x18D156B50..6CA2: OwnerAbilityInstance +28h list,
+        // +80h index and +30h current entity. ParamEntity is a separate target.
+        let kind = RandomKind::RandomSelectInTargetList;
+        let pool = ctx.owner_ability_targets();
+        if pool
+            .iter()
+            .any(|name| name.is_empty() || self.get_entity(name).is_none())
+        {
+            return Err(self
+                .random_gap(ctx, kind, "invalid ability target list")
+                .into());
+        }
+        let values = crate::vm::random::target_slot_values(pool);
+        let Some(index) = self.pick_uniform_index(ctx, kind, values, can_suspend)? else {
+            return Err(Stop::pause_random_target_index(ctx));
+        };
+        ctx.ability_target_selection = Some(index);
+        Ok(())
+    }
+
     #[inline(never)]
     pub(crate) fn execute_batch4_task(
         &mut self,
@@ -2393,40 +2290,6 @@ impl BattleWorld {
         ctx: &mut ExecutionContext,
     ) -> Result<(), String> {
         match ttype {
-            "RPG.GameCore.SetDynamicValueByRandom" => {
-                if self.free_run_rng_seed.is_some() {
-                    return Err(self.random_gap(ctx, crate::vm::random::RandomKind::SetDynamicValueByRandom,
-                        "unknown random range distribution and endpoint convention"));
-                }
-                self.sync_views_fast();
-                let dk_val = map.get("DynamicKey");
-                if let Some(kh) = dk_val.and_then(parse_hash_from_value) {
-                    let dk_str = dk_val
-                        .and_then(|v| {
-                            v.as_str()
-                                .or_else(|| v.get("Value").and_then(Value::as_str))
-                        })
-                        .unwrap_or("");
-                    let lo = self.eval_dynamic_value(map.get("Min"), ctx, 0.0);
-                    let hi = self.eval_dynamic_value(map.get("Max"), ctx, lo);
-                    let is_int = map.get("IsInt").and_then(Value::as_bool).unwrap_or(false);
-                    let val = if let Some(ov) = self.pick_random_value_oracle(&ctx.caster_id, dk_str)
-                    {
-                        if is_int {
-                            let max_int = (hi - 1.0).max(lo);
-                            ov.clamp(lo, max_int).round_ties_even()
-                        } else {
-                            ov.clamp(lo, hi.max(lo))
-                        }
-                    } else if is_int {
-                        (lo as i64) as f64
-                    } else {
-                        (lo + hi) * 0.5
-                    };
-                    self.write_dynamic_scoped(map, ctx, kh, val)?;
-                }
-            }
-
             "RPG.GameCore.SetEntityRelationGroup" => {
                 self.sync_views_fast();
                 let rel = map
@@ -3071,16 +2934,6 @@ impl BattleWorld {
                             self.set_equip_dynamic(tid, ctx.ability_name.clone(), kh, val);
                         }
                     }
-                }
-            }
-
-            "RPG.GameCore.RandomSelectInTargetList" => {
-                // Bounce_SelectTarget may already have resolved the only possible destination.
-                if self.free_run_rng_seed.is_some() && !(ctx.ability_target_ids.len() == 1
-                    && ctx.param_entity_id.as_ref() == ctx.ability_target_ids.first())
-                {
-                    return Err(self.random_gap(ctx, crate::vm::random::RandomKind::RandomSelectInTargetList,
-                        "unknown target-list selection semantics"));
                 }
             }
 
@@ -3877,13 +3730,13 @@ impl BattleWorld {
         Ok(())
     }
 
-    pub(crate) fn exec_arm_turn_insert(
+    pub(in crate::vm) fn exec_arm_turn_insert(
         &mut self,
         map: &serde_json::Map<String, Value>,
         ctx: &mut ExecutionContext,
-    ) -> Result<(), String> {
+        can_suspend: bool,
+    ) -> RunResult {
         self.sync_views_fast();
-        let ab_name = str_val(map.get("AbilityName"));
         let mut prio = map
             .get("InsertAbilityPriority")
             .or_else(|| map.get("InsertActionPriority"))
@@ -3904,7 +3757,9 @@ impl BattleWorld {
             }
         }
         let actors = if let Some(tt_spec) = map.get("TargetType") {
-            resolve_target_type(self, Some(tt_spec), ctx)
+            self.task_targets(Some(tt_spec), ctx, can_suspend, || {
+                crate::vm::executor::TargetConsumer::InsertActors(std::sync::Arc::new(map.clone()), prio.clone())
+            })?
         } else if ctx.modifier_owner_id.is_some()
             && (prio.starts_with("Monster")
                 || map
@@ -3919,13 +3774,36 @@ impl BattleWorld {
         } else {
             vec![ctx.caster_id.clone()]
         };
-        let targets = if map.contains_key("AbilityTarget") {
-            resolve_target_type(self, map.get("AbilityTarget"), ctx)
-        } else if map.contains_key("AutoCastTargetType") {
-            resolve_target_type(self, map.get("AutoCastTargetType"), ctx)
+        self.resolve_insert_targets(map, ctx, prio, actors, can_suspend)
+    }
+
+    pub(in crate::vm) fn resolve_insert_targets(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+        prio: String,
+        actors: Vec<String>,
+        can_suspend: bool,
+    ) -> RunResult {
+        let targets = if let Some(spec) = map.get("AbilityTarget").or_else(|| map.get("AutoCastTargetType")) {
+            self.task_targets(Some(spec), ctx, can_suspend, || {
+                crate::vm::executor::TargetConsumer::InsertTargets(std::sync::Arc::new(map.clone()), prio.clone(), actors.clone())
+            })?
         } else {
             Vec::new()
         };
+        Ok(self.insert_with_targets(map, ctx, prio, actors, targets)?)
+    }
+
+    pub(in crate::vm) fn insert_with_targets(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+        prio: String,
+        actors: Vec<String>,
+        targets: Vec<String>,
+    ) -> Result<(), String> {
+        let ab_name = str_val(map.get("AbilityName"));
         let mut dvals = FxHashMap::default();
         if let Some(Value::Object(dmap)) = map.get("DynamicValues") {
             for (dk, dv) in dmap {

@@ -360,7 +360,7 @@ fn eval_fixed_num_fast(v: &Value, default: f64) -> Option<f64> {
 }
 
 #[inline]
-fn eval_num_fast(
+pub(super) fn eval_num_fast(
     world: &dyn PredicateWorld,
     spec: Option<&Value>,
     ctx: &ExecutionContext,
@@ -485,7 +485,7 @@ fn resolve_simple_alias<'a>(
             Some(eid) => SimpleTarget::One(eid),
             None => SimpleTarget::None,
         },
-        (19, Some(b'A')) if b == b"AbilityTargetEntity" => match ctx.ability_target_ids.as_slice() {
+        (19, Some(b'A')) if b == b"AbilityTargetEntity" => match ctx.current_ability_targets() {
             [one] => SimpleTarget::One(one.as_str()),
             [] if !ctx.caster_id.is_empty() => SimpleTarget::One(ctx.caster_id.as_str()),
             [] => SimpleTarget::None,
@@ -730,6 +730,9 @@ pub trait PredicateWorld: TargetWorld {
     fn has_active_battle_event_id(&self, _event_id: i32) -> bool {
         false
     }
+    fn expected_crit_gap(&self, _ctx: &ExecutionContext) -> String {
+        "IsCrit on expected damage requires native replay".into()
+    }
     fn eval_random_chance(&self, _ctx: &ExecutionContext, _chance: f64) -> Option<bool> {
         None
     }
@@ -865,7 +868,12 @@ fn resolve_compiled_alias<'a>(
             None => SimpleTarget::None,
         },
         A::AbilityTargetEntity | A::InherentTargetEntity => {
-            match ctx.ability_target_ids.as_slice() {
+            let targets = if alias == A::AbilityTargetEntity {
+                ctx.current_ability_targets()
+            } else {
+                ctx.ability_target_ids.as_slice()
+            };
+            match targets {
                 [one] => SimpleTarget::One(one.as_str()),
                 [] if !ctx.caster_id.is_empty() => SimpleTarget::One(ctx.caster_id.as_str()),
                 [] => SimpleTarget::None,
@@ -1115,11 +1123,7 @@ fn eval_compiled_pred(
             Some(if *inverse { !res } else { res })
         }
         CP::IsDamageCritical { inverse } => {
-            let res = ctx
-                .damage_data
-                .as_ref()
-                .and_then(|d| d.get("IsCrit"))
-                .is_some_and(|&v| v > 0.5);
+            let res = damage_critical(ctx)?;
             Some(if *inverse { !res } else { res })
         }
         CP::IsConvertDamage { inverse } => {
@@ -1210,6 +1214,16 @@ fn eval_compiled_pred(
             Some(if *inverse { !res } else { res })
         }
     }
+}
+
+// Late-installed listeners or templates can escape the pre-hit callback check. A
+// missing boolean on an averaged hit must not activate either side of a predicate.
+fn damage_critical(ctx: &ExecutionContext) -> Option<bool> {
+    let data = ctx.damage_data.as_ref();
+    if data.is_some_and(|d| d.contains_key("ExpectedCritRate")) {
+        return None;
+    }
+    Some(data.and_then(|d| d.get("IsCrit")).is_some_and(|&v| v > 0.5))
 }
 
 /// Evaluate a pre-compiled `CompiledPredNode` directly with zero pointer-hash lookup.
@@ -1708,7 +1722,7 @@ fn eval_predicate_map_inner(
             let (want_dead, allow_limbo) = parse_alive_state_mask(mask, alive_state);
             let check = |tid: &str| {
                 world.get_entity(tid).is_some_and(|e| {
-                    if let Some(matches) = e.matches_revivable_mask(mask) {
+                    if let Some(matches) = e.matches_alive_mask(mask) {
                         return matches;
                     }
                     // `Bit_Alive` means positive/effective HP, not merely a
@@ -2764,11 +2778,7 @@ fn eval_predicate_map_inner(
 
         (18, Some(b'B')) if sb == b"ByIsDamageCritical" => {
             let inverse = pred_has_inverse_true(pred);
-            let res = ctx
-                .damage_data
-                .as_ref()
-                .and_then(|d| d.get("IsCrit"))
-                .is_some_and(|&v| v > 0.5);
+            let res = damage_critical(ctx).ok_or_else(|| world.expected_crit_gap(ctx))?;
             Ok(if inverse { !res } else { res })
         }
 
@@ -3049,9 +3059,16 @@ fn eval_predicate_map_inner(
             if elem.is_empty() {
                 return Ok(inverse);
             }
+            let only_default = pred.get("WeaknessFilter").and_then(Value::as_str) == Some("AllDefault")
+                || pred.get("OnlyDefault").and_then(Value::as_bool) == Some(true);
             let has_weak = |tid: &str| {
                 world.get_entity(tid).is_some_and(|e| {
-                    e.weaknesses.iter().any(|w| normalize_element(w) == elem)
+                    let weaknesses = if only_default {
+                        e.base_weaknesses.as_ref().unwrap_or(&e.weaknesses)
+                    } else {
+                        &e.weaknesses
+                    };
+                    weaknesses.iter().any(|w| normalize_element(w) == elem)
                         && !e
                             .protected_weaknesses
                             .iter()
@@ -4778,6 +4795,7 @@ mod tests {
                 element: "Quantum".to_string(),
                 current_toughness: 30.0,
                 max_toughness: 120.0,
+                base_weaknesses: Some(vec!["Quantum".into()]),
                 weaknesses: vec!["Quantum".to_string(), "Ice".to_string()],
                 ..Default::default()
             }],
@@ -4785,6 +4803,19 @@ mod tests {
             dyns: Default::default(),
         };
         let ctx = ExecutionContext::new("Sparkle", "Ab");
+
+        for (filter, element, expected) in [
+            ("All", "Ice", true),
+            ("AllDefault", "Ice", false),
+            ("AllDefault", "Quantum", true),
+        ] {
+            let pred = json!({
+                "$type": "RPG.GameCore.ByHasStanceWeak",
+                "TargetType": {"Alias": "Caster"},
+                "WeaknessFilter": filter, "WeakType": element
+            });
+            assert_eq!(eval_predicate(&w, Some(&pred), &ctx).unwrap(), expected);
+        }
 
         // ByCharacterDamageType：本体量子，命中量子、不命中火。
         let hit = json!({

@@ -112,6 +112,9 @@ fn new_compact_keeps_early_setup_gap_sources() {
     let index = Arc::get_mut(loader.ability_index.as_mut().unwrap()).unwrap();
     index.symbol_sources.insert("elationDamage".into(), "source".into());
     let ordinary = Session::new(&config, &mut loader, 71).err().unwrap();
+    let expected = Session::new_expected(&config, &mut loader, 71).err().unwrap();
+    assert_eq!(ordinary.detail, expected.detail);
+    assert_eq!(expected.controls[0].control, Control::ExpectedCrit);
     let compact = Session::new_compact(&config, loader, 71).err().unwrap();
     assert_eq!(ordinary, compact);
     assert_eq!(compact.data_sources["elationDamage"], "source");
@@ -164,6 +167,202 @@ fn new_compact_keeps_entry_lookups_and_unregistered_gap_sources() {
     assert_eq!(gap.data_sources["UnregisteredInner"], "first");
     assert_eq!(compact.advance(), window);
     assert_eq!(observation(&compact), expected);
+}
+
+#[test]
+#[ignore = "requires the fixed 4.8.0 battle data and a large Rust test stack"]
+fn before_entry_forks_the_first_three_maze_crits_and_finishes_bootstrap_once() {
+    let data = std::env::var_os("HSR_AXIS_DATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tbg-480"));
+    let index = AbilityIndex::load_with_cache(&data, None).unwrap();
+    let mut loader = GameDataLoader::with_ability_index(data, index.into());
+    let config = axis_sources::moc_30128041(input());
+    let prepared = config.prepare(&mut loader).unwrap();
+    let controls = EntryControls::default();
+    let mut direct = Session::new(&config, &mut loader, 117).unwrap();
+    let mut cold = Session::new_before_entry(&config, &mut loader, 117, controls).unwrap();
+    let root = Session::from_prepared_before_entry(&prepared, 117, controls).unwrap();
+    assert!(root.trace().random.is_empty() && root.trace().damage.is_empty());
+    assert_eq!(root.sim.world.task_count, 0);
+    assert_eq!(observation(&cold), observation(&root));
+    let draws = direct.trace().random;
+    assert_eq!(draws.len(), 3);
+    let mut paused = root.fork();
+    paused.audit_deterministic_crits().unwrap();
+    paused.round_robin_bounces_for(&["UID_1501".into(), "UID_1506".into()]).unwrap();
+    paused.pause_crits(true).unwrap();
+    assert!(paused.trace().controls.iter().all(|c| c.tasks == 0 && c.random_cursor == 0));
+    for (i, event) in draws.iter().enumerate() {
+        let Boundary::Chance(point) = paused.advance() else { panic!("expected entry draw {i}") };
+        assert_eq!((point.cursor, point.id.kind), (i as u64, RandomKind::Crit));
+        assert_eq!(point.id.ability, "Avatar_Sparxie_00_SkillMazeInLevel");
+        assert_eq!(point.id.target_spawn, i + 5);
+        assert_eq!(point.id, event.id);
+        assert_eq!(point.candidates, event.candidates);
+        assert_eq!(point.candidates[0].probability, 0.9947600012);
+        assert_eq!(paused.trace().random.len(), i);
+        assert_eq!(paused.trace().damage.len(), i);
+        assert!(paused.player_view().is_none() && paused.prefix().is_empty());
+        let mut wrong = point.id.clone();
+        wrong.occurrence += 1;
+        assert_eq!(paused.resolve_random(&wrong, None), Err(Reject::WrongAnchor));
+        assert!(matches!(paused.resolve_random(&point.id, Some("0")), Err(Reject::Illegal(_))));
+        assert!(paused.audit_deterministic_crits().is_err());
+        for choice in ["true", "false"] {
+            let mut child = paused.fork();
+            assert_eq!(child.resolve_random(&point.id, Some(choice)), Ok(None));
+            assert_eq!(child.trace().damage[i].is_crit, choice == "true");
+            assert_eq!(child.trace().random[i].source, RandomSource::Forced);
+            assert_eq!(child.trace().random.len(), i + 1);
+        }
+        assert_eq!(paused.advance(), Boundary::Chance(point.clone()));
+        assert_eq!(paused.resolve_random(&point.id, None), Ok(None));
+    }
+    assert!(paused.entry.is_none() && paused.first_zero_crit().is_none());
+    assert!(paused.trace().receipts.is_empty());
+    assert_eq!(paused.sim.world.task_count, direct.sim.world.task_count);
+    assert_eq!(observation(&paused), observation(&direct));
+    let Boundary::Chance(next) = paused.advance() else { panic!("expected automatic skill") };
+    assert_eq!(next.cursor, 3);
+    assert_eq!(next.id.ability, "Avatar_Sparxie_00_Skill04_Phase02");
+    paused.pause_crits(false).unwrap();
+    paused.round_robin_bounces_for(&[]).unwrap();
+    assert_eq!(paused.resolve_random(&next.id, None), Ok(None));
+    let first = direct.advance();
+    for session in [&mut cold, &mut paused] {
+        assert_eq!(session.advance(), first);
+        assert_eq!(observation(session), observation(&direct));
+    }
+    let mut pinned = root.fork();
+    pinned.force_random(draws[0].id.clone(), "false".into()).unwrap();
+    pinned.advance();
+    assert_eq!(pinned.trace().random[0].source, RandomSource::Forced);
+    assert!(!pinned.trace().damage[0].is_crit);
+    pinned.finish_random_controls().unwrap();
+    assert!(root.trace().random.is_empty() && root.trace().controls.is_empty());
+
+    let controls = EntryControls { expected_crit: true, round_robin_all: true };
+    let mut expected = Session::from_prepared_with_controls(&prepared, 117, controls).unwrap();
+    let mut deferred = Session::from_prepared_before_entry(&prepared, 117, controls).unwrap();
+    assert!(deferred.audit_deterministic_crits().is_err());
+    assert_eq!(expected.advance(), deferred.advance());
+    assert_eq!(observation(&expected), observation(&deferred));
+    assert_eq!(deferred.trace().damage[0].expected_crit_rate, Some(0.9947600012));
+}
+
+#[test]
+#[ignore = "requires the fixed 4.8.0 battle data and a large Rust test stack"]
+fn suspended_technique_keeps_the_rest_of_entry_and_zero_crit_before_a_later_gap() {
+    let data = std::env::var_os("HSR_AXIS_DATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tbg-480"));
+    let mut index = AbilityIndex::load_with_cache(&data, None).unwrap();
+    let mut config = axis_sources::moc_30128041(input());
+    config.stage_id = 30128021;
+    // In-memory test callbacks only: a technique draw before the first eligible zero-rate hit.
+    let draw = json!({"$type":"RPG.GameCore.RandomConfig", "OddsList":[1,1], "TaskList":[[],[]]});
+    let technique = "Avatar_Sparxie_00_SkillMazeInLevel";
+    let ability = index.abilities.get_mut(technique).unwrap();
+    ability["OnStart"].as_array_mut().unwrap().insert(0, draw.clone());
+    ability["Modifiers"]["MAvatar_Sparxie_00_Maze_Damage"]["_CallbackList"]
+        .as_array_mut().unwrap().push(json!({"Event":"OnBeforeHit", "CallbackConfig":[{
+            "$type":"RPG.GameCore.ModifyDamageData", "Attacker_FixedCriticalChance":0.0
+        }]}));
+    let mut loader = GameDataLoader::with_ability_index(data, index.into());
+    let controls = EntryControls::default();
+    {
+        let prepared = config.prepare(&mut loader).unwrap();
+        let mut direct = Session::from_prepared(&prepared, 117).unwrap();
+        let mut trial = Session::from_prepared_before_entry(&prepared, 117, controls).unwrap();
+        trial.audit_deterministic_crits().unwrap();
+        trial.pause_random_configs(true).unwrap();
+        let Boundary::Chance(point) = trial.advance() else { panic!("expected technique draw") };
+        assert_eq!((point.cursor, point.id.ability.as_str()), (0, technique));
+        assert!(trial.first_zero_crit().is_none());
+        let mut failed = trial.fork();
+        failed.set_random_script(vec![0.]).unwrap();
+        failed.pause_random_configs(false).unwrap();
+        failed.resolve_random(&point.id, None).unwrap();
+        let Boundary::Unknown(gap) = failed.advance() else { panic!("expected script gap") };
+        assert!(gap.detail.contains("script exhausted"), "{}", gap.detail);
+        assert_eq!(gap.event.as_ref().unwrap().random_cursor, 1);
+        assert_eq!(failed.advance(), Boundary::Unknown(gap));
+        trial.pause_random_configs(false).unwrap();
+        assert_eq!(trial.resolve_random(&point.id, None), Ok(None));
+        assert_eq!(observation(&trial), observation(&direct));
+        assert_eq!(trial.advance(), direct.advance());
+        let zero = trial.first_zero_crit().unwrap();
+        assert_eq!((zero.id.ability.as_str(), zero.cursor, zero.rate), (technique, 1, 0.));
+        assert_eq!(failed.first_zero_crit(), Some(zero));
+        assert!(direct.first_zero_crit().is_none());
+        assert!(trial.trace().random.len() > 1);
+        assert_eq!(observation(&trial), observation(&direct));
+    }
+    // A stage buff OnAdd precedes the technique, and neither parent may replay.
+    let index = Arc::get_mut(loader.ability_index.as_mut().unwrap()).unwrap();
+    let stage = "StageAbility_BattleCommonRule";
+    index.abilities.get_mut(stage).unwrap()["OnAdd"].as_array_mut().unwrap().insert(0, draw);
+    let prepared = config.prepare(&mut loader).unwrap();
+    let mut direct = Session::from_prepared(&prepared, 117).unwrap();
+    let mut paused = Session::from_prepared_before_entry(&prepared, 117, controls).unwrap();
+    paused.pause_random_configs(true).unwrap();
+    for (cursor, name) in [(0, stage), (1, technique)] {
+        let Boundary::Chance(point) = paused.advance() else { panic!("expected {name} draw") };
+        assert_eq!((point.cursor, point.id.ability.as_str()), (cursor, name));
+        let tasks = paused.task_count();
+        let before = paused.trace().random.len();
+        assert!(matches!(paused.resolve_random(&point.id, Some("invalid")), Err(Reject::Illegal(_))));
+        assert_eq!(paused.task_count(), tasks);
+        assert_eq!(paused.trace().random.len(), before);
+        assert_eq!(paused.advance(), Boundary::Chance(point.clone()));
+        let mut branch = paused.fork();
+        assert_eq!(branch.resolve_random(&point.id, Some(&point.candidates[0].value)), Ok(None));
+        assert_eq!(branch.trace().random[before].source, RandomSource::Forced);
+        assert_eq!(paused.resolve_random(&point.id, None), Ok(None));
+    }
+    assert_eq!(paused.advance(), direct.advance());
+    assert_eq!(paused.task_count(), direct.task_count());
+    assert_eq!(observation(&paused), observation(&direct));
+}
+
+#[test]
+#[ignore = "requires the fixed 4.8.0 battle data and a large Rust test stack"]
+fn expected_crit_replays_from_entry_without_changing_prepared_or_native_sessions() {
+    let data = std::env::var_os("HSR_AXIS_DATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tbg-480"));
+    let idx = AbilityIndex::load_with_cache(&data, None).unwrap();
+    let mut loader = GameDataLoader::with_ability_index(data, idx.into());
+    let config = input();
+    let prepared = config.prepare(&mut loader).unwrap();
+    let mut expected = Session::from_prepared_expected(&prepared, 71).unwrap();
+    let mut rebuilt = Session::new_expected(&config, &mut loader, 71).unwrap();
+    let mut fork = expected.fork();
+    let mut native = Session::from_prepared(&prepared, 71).unwrap();
+    assert!(native.trace().random.is_empty() && expected.trace().random.is_empty());
+    let first = expected.advance();
+    assert!(matches!(first, Boundary::Decision(_)), "{first:?}");
+    for session in [&mut rebuilt, &mut fork] {
+        assert_eq!(session.advance(), first);
+        assert_eq!(observation(session), observation(&expected));
+        assert_eq!(session.trace().controls, expected.trace().controls);
+    }
+    let trace = expected.trace();
+    assert_eq!(trace.controls.len(), 1);
+    assert_eq!(trace.controls[0].control, Control::ExpectedCrit);
+    let means = trace.damage.iter().filter(|h| h.expected_crit_rate.is_some()).count();
+    assert!(means > 0);
+    assert_eq!(native.advance(), first);
+    let actual = native.trace();
+    assert!(actual.controls.is_empty());
+    assert!(actual.damage.iter().all(|h| h.expected_crit_rate.is_none()));
+    assert_eq!(actual.random.len(), trace.random.len() + means);
+    println!(
+        "opening: {means} expected hits, {} native draws, {} exploration draws",
+        actual.random.len(), trace.random.len()
+    );
+    assert!(expected.sim.world.require_natural_rng().is_err());
 }
 
 #[test]

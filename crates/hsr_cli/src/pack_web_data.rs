@@ -982,6 +982,11 @@ fn build_stage_chunk(
         .collect();
     excel_rows.insert("StageConfig.json".to_string(), Value::Array(stage_rows));
 
+    if !stage.monster_random_pools.is_empty() {
+        let rows = stage.monster_random_pools.values().cloned().collect();
+        excel_rows.insert("MonsterRandomPool.json".into(), Value::Array(rows));
+    }
+
     // Collect all monster IDs across waves + summon_monsters + infinite waves
     let mut monster_ids: FxHashSet<i64> = FxHashSet::default();
     let mut template_ids: FxHashSet<i64> = FxHashSet::default();

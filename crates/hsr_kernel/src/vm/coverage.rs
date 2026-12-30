@@ -10,6 +10,7 @@ pub const SUPPORTED_TASK_SHORTS: &[&str] = &[
     "AbortInsertAbility",
     "AddBattleExtraPropertyAddition",
     "AddBehaviorFlagForModifier",
+    "AddDynamicEntityParam",
     "AddEntityToTeamFormation",
     "AddModifier",
     "AddRegardAsAttackType",
@@ -139,6 +140,7 @@ pub const SUPPORTED_TASK_SHORTS: &[&str] = &[
     "PredicateTaskList",
     "RandomConfig",
     "RandomSelectInTargetList",
+    "RandomSelectMonsterIDFromPool",
     "RecordEntityFormationIndex",
     "RedirectActionDelayChange",
     "ReduceStanceRatio",
@@ -191,6 +193,7 @@ pub const SUPPORTED_TASK_SHORTS: &[&str] = &[
     "SetDynamicValueByMaxBP",
     "SetDynamicValueByMazeBuffConfig",
     "SetDynamicValueByModifierValue",
+    "SetDynamicValueByPreCalcStanceDamage",
     "SetDynamicValueByProperty",
     "SetDynamicValueByRandom",
     "SetDynamicValueBySkillMaxHitSplitCount",
@@ -526,6 +529,12 @@ mod tests {
         assert!(is_supported_task_type("RPG.GameCore.BIKKDNAMGMG"));
         assert!(is_supported_task_type("RPG.GameCore.ModifyAddModifierBindValue"));
         assert!(is_supported_task_type("RPG.GameCore.SetDynamicValueByDelayCumulate"));
+        assert!(is_supported_task_type(
+            "RPG.GameCore.SetDynamicValueByPreCalcStanceDamage"
+        ));
+        assert!(is_supported_task_type(
+            "RPG.GameCore.RandomSelectMonsterIDFromPool"
+        ));
         assert!(is_supported_predicate_type("RPG.GameCore.ByIsContainModifier"));
         assert!(is_supported_predicate_type(
             "RPG.GameCore.ByCompareCurrentSkillEffectIsDamaging"

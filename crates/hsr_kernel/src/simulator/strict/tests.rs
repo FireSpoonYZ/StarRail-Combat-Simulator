@@ -49,6 +49,121 @@ fn next(sim: &mut TurnSimulator) -> Decision {
 }
 
 #[test]
+fn deathrattle_resumes_before_cleanup_and_logs_the_popped_insert_once() {
+    use crate::vm::{executor::PendingInsertAbility, random::RandomKind};
+    let mut direct = battle(71);
+    assert_eq!(next(&mut direct).anchor.window, Window::Opening);
+    direct.strict.decision = None;
+    direct.strict.draining = true;
+    direct.world.add_entity(Entity::new(EntityId(4), "target4", 50., 1000., true));
+    let count = |key| json!({"$type":"RPG.GameCore.SetDynamicValueByAddValue",
+        "DynamicKey":{"Hash":key}, "AddValue":1});
+    direct.world.bundle_mut().load_global_modifier_value("waiting", &json!({}));
+    direct.world.bundle_mut().load_global_modifier_value("on_death", &json!({
+        "_CallbackList":[
+            {"Event":"OnListenInsertAbilityFinish", "CallbackConfig":[count(101)]},
+            {"Event":"OnListenCharacterDie", "CallbackConfig":[count(102),
+                {"$type":"RPG.GameCore.Retarget", "TargetType":{"Alias":"AllEnemy"},
+                 "ByRandom":true, "MaxNumber":1, "TaskList":[count(103)]},
+                count(104)]}
+        ]
+    }));
+    direct.world.grant_modifier_simple("hero", "hero", "on_death").unwrap();
+    direct.world.grant_modifier_simple("target2", "target2", "waiting").unwrap();
+    let dead = direct.world.get_entity_mut("target2").unwrap();
+    dead.current_hp = 0.;
+    dead.in_deathrattle_limbo = true;
+    dead.pending_deathrattle_actions = 1;
+    dead.deferred_listen_die = true;
+    dead.deferred_listen_die_killer = "hero".into();
+    direct.world.enqueue_insert_ability(PendingInsertAbility {
+        actor_id: "target2".into(), ability_name: "attack".into(), target_ids: vec!["hero".into()],
+        priority_key: "MonsterDeathRattle".into(), skill_type: "FollowUp".into(), attack_type: "Pursued".into(),
+        dynamic_values: Default::default(), custom_strings: Default::default(),
+        abort_behavior_flags: vec![], active_predicate: None, pred_ctx: None, allow_limbo: true,
+    });
+    let mut paused = direct.clone();
+    assert_eq!(direct.drain_scheduler().unwrap(), 1);
+    paused.world.pause_retargets(true).unwrap();
+    assert_eq!(paused.drain_scheduler().unwrap(), 0);
+    let p = paused.world.pending_random().unwrap();
+    assert_eq!(p.id.kind, RandomKind::Retarget);
+    assert!(paused.world.modifier_engine.has_modifier("target2", "waiting", None));
+    assert!(paused.world.get_entity("target2").unwrap().listen_die_dispatched);
+    assert!(paused.turn_log.is_empty());
+    assert!(paused.world.scheduled_payloads.is_empty());
+    let counts = |s: &TurnSimulator| [101,102,103,104].map(|k| s.world.entity_dynamics.get_str("hero", k));
+    assert_eq!(counts(&paused), [Some(1.), Some(1.), None, None]);
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&paused.strict.skill, &mut bytes).unwrap();
+    paused.strict.skill = ciborium::from_reader(bytes.as_slice()).unwrap();
+    for choice in [Some("target3"), Some("target4"), None] {
+        let mut branch = paused.clone();
+        assert_eq!(branch.resume_strict(&p.id, choice), Ok(None));
+        assert_eq!(branch.drain_scheduler().unwrap(), 0);
+        assert_eq!(branch.turn_log.len(), 1);
+        assert_eq!(branch.action_seq, direct.action_seq);
+        assert_eq!(branch.world.task_count, direct.world.task_count);
+        assert_eq!(counts(&branch), [Some(1.); 4]);
+        assert!(!branch.world.modifier_engine.has_modifier("target2", "waiting", None));
+        assert!(branch.strict.skill.is_none());
+        assert_eq!(branch.world.random_cursor(), 1);
+        if choice.is_none() {
+            assert_eq!(branch.world.random_events(), direct.world.random_events());
+        }
+    }
+}
+
+#[test]
+fn turn_opening_resumes_each_listener_before_the_primary_menu() {
+    let mut direct = battle(71);
+    let roll = json!({"$type":"RPG.GameCore.PredicateTaskList",
+        "Predicate":{"$type":"RPG.GameCore.ByRandomChance", "Chance":0.5},
+        "SuccessTaskList":[{"$type":"RPG.GameCore.ModifyTeamBoostPoint","AddValue":1}]});
+    direct.world.bundle_mut().load_global_modifier_value("start", &json!({"_CallbackList":[
+        {"Event":"OnListenTurnBegin", "CallbackConfig":[roll]},
+        {"Event":"OnPhase1", "CallbackConfig":[roll]}
+    ]}));
+    direct.world.grant_modifier_simple("hero", "hero", "start").unwrap();
+    let open = next(&mut direct);
+    direct.submit_strict(&open.anchor, &Command::Wait).unwrap();
+    let mut paused = direct.clone();
+    paused.world.pause_random_chances(true).unwrap();
+    let expected = next(&mut direct);
+    for _ in 0..2 {
+        let Advance::Chance(p) = paused.advance_strict(5).unwrap() else { panic!("missing turn draw") };
+        assert_eq!(paused.world.current_turn_id, direct.world.current_turn_id);
+        assert!(paused.resume_strict(&p.id, None).unwrap().is_none());
+    }
+    assert_eq!(next(&mut paused), expected);
+    assert_eq!(paused.world.random_events(), direct.world.random_events());
+    assert_eq!(paused.world.task_count, direct.world.task_count);
+    assert_eq!(paused.world.sp.current_sp, direct.world.sp.current_sp);
+}
+
+#[test]
+fn continuous_turn_without_enemies_reports_a_gap_instead_of_spinning() {
+    let mut sim = battle(71);
+    let opening = next(&mut sim);
+    sim.submit_strict(&opening.anchor, &Command::Wait).unwrap();
+    assert_eq!(next(&mut sim).anchor.window, Window::Primary);
+    sim.strict.decision = None;
+    sim.world.scheduler.acquire_continuous_action_hold();
+    for target in ["target2", "target3"] {
+        sim.world.get_entity_mut(target).unwrap().current_hp = 0.0;
+    }
+    let mut ticks = 0;
+    let err = sim
+        .advance_strict_until(5, |_| {
+            ticks += 1;
+            ticks > 10
+        })
+        .unwrap_err();
+    assert!(err.contains("continuous action after enemy clear"), "{err}");
+    assert_eq!(sim.advance_strict(5).unwrap_err(), err);
+}
+
+#[test]
 fn menu_is_read_only_and_invalid_commands_are_atomic() {
     let mut sim = battle(71);
     sim.world.sp.current_sp = 0;
@@ -91,6 +206,47 @@ fn menu_is_read_only_and_invalid_commands_are_atomic() {
     }
     assert_eq!(format!("{sim:?}"), snapshot);
     assert_eq!(sim.world.random_cursor(), 0);
+}
+
+#[test]
+fn one_more_selects_a_target_without_paying_or_starting_another_action() {
+    for (use_type, ty) in [("SelectEntity", "EnemySelect"), ("UIButtonClick", "AllEnemy")] {
+        let mut sim = battle(71);
+        sim.world.bundle_mut().load_ability_value("boost", &json!({"OnStart":[
+            {"$type":"RPG.GameCore.UseSkillOneMore", "SkillType":"ControlSkill01"}
+        ]}));
+        sim.world.control_skill_mapping.insert(("hero".into(), "ControlSkill01".into()), "Skill12".into());
+        let ss = sim.skill_sets.get_mut("hero").unwrap();
+        ss.skill_abilities_by_key.insert("Skill12".into(), "attack".into());
+        ss.skill_target_infos.insert("Skill12".into(), json!({"TargetType":ty}));
+        sim.set_skill_use_type("hero", "Skill12", use_type);
+        sim.world.sp.current_sp = 1;
+        let opening = next(&mut sim);
+        sim.submit_strict(&opening.anchor, &Command::Wait).unwrap();
+        let primary = next(&mut sim);
+        let skill = primary.legal.iter().find(|cmd| matches!(cmd, Command::Cast { kind: ActionKind::Skill, .. })).unwrap();
+        let first = sim.submit_strict(&primary.anchor, skill).unwrap();
+        assert_eq!((first.bp_spent, first.phase), (1, ReceiptPhase::AwaitConfirm));
+        let menu = next(&mut sim);
+        assert_eq!(menu.anchor.window, Window::Confirm);
+        let selected = if use_type == "SelectEntity" {
+            assert_eq!(menu.legal.len(), 2);
+            assert!(menu.confirmation.is_none());
+            assert!(matches!(sim.submit_strict(&menu.anchor, &Command::Confirm), Err(Reject::Illegal(_))));
+            menu.legal.iter().find(|cmd| matches!(cmd, Command::Cast { targets, .. } if targets == &["target3"])).unwrap()
+        } else {
+            assert_eq!(menu.legal, [Command::Confirm]);
+            assert!(menu.confirmation.is_some());
+            &Command::Confirm
+        };
+        let receipt = sim.submit_strict(&menu.anchor, selected).unwrap();
+        let expected = if use_type == "SelectEntity" { vec!["target3"] } else { vec!["target2", "target3"] };
+        assert_eq!(receipt.executed_targets.unwrap(), expected);
+        assert_eq!((receipt.action, receipt.bp_spent, receipt.bp_after), (first.action, 0, 0));
+        assert_eq!(receipt.phase, ReceiptPhase::Resolved);
+        assert!(!sim.world.scheduler.continuous_action_hold());
+        assert_eq!(sim.turn_log.len(), 1);
+    }
 }
 
 #[test]

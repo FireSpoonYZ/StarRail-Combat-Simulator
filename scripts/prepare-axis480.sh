@@ -47,7 +47,7 @@ fi
         ChallengePeak{BossConfig,CommonConst,Config,GroupConfig} ChallengeStory{GroupConfig,GroupExtra,MazeConfig,MazeTierce} \
         ConstValueChallenge{Client,Common} Elation{BasicLevelDamage,BattleConstCommon,BattleLevel,BattleModifiedAvatar,Skill} \
         EliteGroup Equipment{,Promotion,Skill}Config HardLevelGroup InfiniteEliteGroup MazeBuff \
-        Monster{,Skill,Status,Template}Config MultiplePathAvatarConfig Relic{,MainAffix,Set,SetSkill,SubAffix}Config \
+        Monster{,Skill,Status,Template}Config MonsterRandomPool MultiplePathAvatarConfig Relic{,MainAffix,Set,SetSkill,SubAffix}Config \
         Scoring{Config,Group} Stage{Config,InfiniteGroup,InfiniteMonsterGroup,InfiniteWaveConfig,InvasionBuff,InvasionConfig,MonsterInvasionParam} \
         StatusConfig{,LD} StrongChallengeStage
 } | data_git sparse-checkout set --no-cone --stdin

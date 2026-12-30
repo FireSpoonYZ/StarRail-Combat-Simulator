@@ -3,18 +3,27 @@
 use crate::entity::{Entity, EntityId};
 use crate::simulator::{ActorSkillSet, TurnSimulator};
 use crate::status::StatType;
-use crate::vm::executor::SummonMonsterBlueprint;
+use crate::vm::executor::{InitStep, SummonMonsterBlueprint};
+use std::collections::VecDeque;
 use crate::vm::predicates::PredicateWorld;
 use crate::vm::target_alias::ExecutionContext;
-use rustc_hash::{FxHashMap, FxHashSet};
 
-#[derive(Debug, Clone)]
-pub(super) struct WaveTail {
-    enter_battle: bool,
-    infinite: bool,
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+enum WaveStep {
+    Mount { ability: Option<String>, params: Vec<f64>, clear: bool, enter: bool },
+    Drain,
+    Finish,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct WaveTail {
+    step: WaveStep,
+    infinite: bool,
+    // Only a strict root can defer the rest of the wave's scheduler pass.
+    remaining_slots: Option<usize>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WaveSpec {
     pub wave_index: i32,
     pub enemies: Vec<(Entity, ActorSkillSet)>,
@@ -372,16 +381,27 @@ impl TurnSimulator {
         ename
     }
 
-    pub(crate) fn apply_wave_ability(
-        &mut self,
-        wave_ability: Option<&str>,
-        wave_ability_params: &[f64],
-        clear_previous_ability: bool,
-    ) -> Result<(), String> {
-        if clear_previous_ability {
-            if let Some(prev_ab) = self.active_wave_ability.take() {
-                let mut uids_to_destroy: Vec<u64> = Vec::new();
-                for uid in self.world.modifier_engine.get_owner_modifier_uids("__LEVEL__", None) {
+    fn clear_wave_ability(&mut self) {
+        if let Some(prev_ab) = self.active_wave_ability.take() {
+            let mut uids_to_destroy: Vec<u64> = Vec::new();
+            for uid in self.world.modifier_engine.get_owner_modifier_uids("__LEVEL__", None) {
+                if self
+                    .world
+                    .modifier_engine
+                    .get_modifier(uid)
+                    .is_some_and(|m| m.ability_name == prev_ab)
+                {
+                    uids_to_destroy.push(uid);
+                }
+            }
+            let all_ent_names: Vec<String> = self
+                .world
+                .entities
+                .iter()
+                .map(|e| e.name.clone())
+                .collect();
+            for ename in &all_ent_names {
+                for uid in self.world.modifier_engine.get_owner_modifier_uids(ename, None) {
                     if self
                         .world
                         .modifier_engine
@@ -391,122 +411,14 @@ impl TurnSimulator {
                         uids_to_destroy.push(uid);
                     }
                 }
-                let all_ent_names: Vec<String> = self
-                    .world
-                    .entities
-                    .iter()
-                    .map(|e| e.name.clone())
-                    .collect();
-                for ename in &all_ent_names {
-                    for uid in self.world.modifier_engine.get_owner_modifier_uids(ename, None) {
-                        if self
-                            .world
-                            .modifier_engine
-                            .get_modifier(uid)
-                            .is_some_and(|m| m.ability_name == prev_ab)
-                        {
-                            uids_to_destroy.push(uid);
-                        }
-                    }
-                }
-                for uid in uids_to_destroy {
-                    let _ = self.world.destroy_modifier_with_lifecycle(uid);
-                }
-                self.world
-                    .added_abilities
-                    .remove(&("__LEVEL__".to_string(), prev_ab));
             }
-        }
-
-        let Some(ab_name) = wave_ability.filter(|s| !s.is_empty()) else {
-            return Ok(());
-        };
-        if !self.world.bundle.abilities.contains_key(ab_name) {
-            return Ok(());
-        }
-        self.active_wave_ability = Some(ab_name.to_string());
-        const MAZE_BUFF_PARAM_HASHES: [i32; 5] = [462955996, 59671469, 1625755410, 866240523, -1862642832];
-        let mut init_dyn: FxHashMap<i32, f64> = FxHashMap::default();
-        for (idx, &val) in wave_ability_params.iter().enumerate() {
-            if idx < MAZE_BUFF_PARAM_HASHES.len() {
-                let h = MAZE_BUFF_PARAM_HASHES[idx];
-                init_dyn.insert(h, val);
-                self.world
-                    .set_equip_dynamic("__LEVEL__".to_string(), ab_name.to_string(), h, val);
+            for uid in uids_to_destroy {
+                let _ = self.world.destroy_modifier_with_lifecycle(uid);
             }
+            self.world
+                .added_abilities
+                .remove(&("__LEVEL__".to_string(), prev_ab));
         }
-        let before_uids: FxHashSet<u64> = self
-            .world
-            .modifier_engine
-            .get_owner_modifier_uids("__LEVEL__", None)
-            .into_iter()
-            .collect();
-        let ent_names: Vec<String> = self
-            .world
-            .entities
-            .iter()
-            .filter(|e| !e.is_countdown)
-            .map(|e| e.name.clone())
-            .collect();
-        let mut was_full_before: FxHashSet<String> = FxHashSet::default();
-        for ename in &ent_names {
-            let prev_max = self
-                .world
-                .calculate_entity_stat(ename, StatType::MaxHpPercent, false, None);
-            if self
-                .world
-                .get_entity(ename)
-                .is_some_and(|e| e.current_hp > 0.0 && (e.current_hp - prev_max).abs() <= 1.0)
-            {
-                was_full_before.insert(ename.clone());
-            }
-        }
-        let mut ctx = ExecutionContext::new("__LEVEL__", ab_name);
-        ctx.ability_target_ids = vec!["__LEVEL__".to_string()];
-        ctx.modifier_owner_id = Some("__LEVEL__".to_string());
-        ctx.local_dynamics = init_dyn;
-        self.world
-            .added_abilities
-            .remove(&("__LEVEL__".to_string(), ab_name.to_string()));
-        self.world.execute_ability(ab_name, ctx, "OnAdd")?;
-        let after_uids = self
-            .world
-            .modifier_engine
-            .get_owner_modifier_uids("__LEVEL__", None);
-        for &uid in &after_uids {
-            if let Some(m) = self.world.modifier_engine.get_modifier_mut(uid) {
-                if m.ability_name == ab_name {
-                    for (idx, &val) in wave_ability_params.iter().enumerate() {
-                        if idx < MAZE_BUFF_PARAM_HASHES.len() {
-                            m.dynamic_values.insert(MAZE_BUFF_PARAM_HASHES[idx], val);
-                        }
-                    }
-                }
-            }
-        }
-        let new_uids: Vec<u64> = after_uids
-            .into_iter()
-            .filter(|u| !before_uids.contains(u))
-            .collect();
-        if !new_uids.is_empty() {
-            for ename in &ent_names {
-                let mut cctx = ExecutionContext::new("__LEVEL__", ab_name);
-                cctx.param_entity_id = Some(ename.clone());
-                self.world
-                    .dispatch_event_to_modifiers(&new_uids, "OnListenCharacterCreate", &mut cctx)?;
-            }
-        }
-        for ename in &was_full_before {
-            let new_max = self
-                .world
-                .calculate_entity_stat(ename, StatType::MaxHpPercent, false, None);
-            if let Some(e) = self.world.get_entity_mut(ename) {
-                if new_max > e.current_hp {
-                    e.current_hp = new_max;
-                }
-            }
-        }
-        Ok(())
     }
 
     pub(crate) fn transition_to_next_wave(&mut self) -> Result<(), String> {
@@ -671,55 +583,128 @@ impl TurnSimulator {
         self.world.sync_views();
         self.sync_newly_summoned_enemies();
 
-        // 6. Initialize spawned monsters (OnListenCharacterCreate, halos, MaxHP, AbilityList OnAdd, Passive OnStart)
+        let mut steps = VecDeque::new();
         for (ename, bp) in &spawned_entries {
-            self.world.init_spawned_monster(ename, bp)?;
+            InitStep::monster(&mut steps, ename, bp);
         }
-        self.world.sync_views();
-
-        // 7. Apply wave ability (e.g. FantasticStory_Wave_Ability_0001)
-        self.apply_wave_ability(
-            next_wave.wave_ability.as_deref(),
-            &next_wave.wave_ability_params,
-            next_wave.clear_previous_ability,
-        )?;
-
-        // 8. Dispatch OnWaveMonster & OnEnterBattle, then drain scheduler
+        steps.push_back(InitStep::Sync);
         let tail = WaveTail {
-            enter_battle: !spawned_entries.is_empty(),
+            step: WaveStep::Mount {
+                ability: next_wave.wave_ability,
+                params: next_wave.wave_ability_params,
+                clear: next_wave.clear_previous_ability,
+                enter: !spawned_entries.is_empty(),
+            },
             infinite: next_wave.is_infinite_wave,
+            remaining_slots: resumable.then_some(crate::scheduler::MAX_SCHEDULED_ACTIONS_PER_DRAIN),
         };
-        let mut wm_ctx = ExecutionContext::new("__LEVEL__", "");
-        if resumable {
-            if let Some(ability) = self.world.dispatch_resumable_wave_monster(&mut wm_ctx)? {
-                self.suspend_wave_monster(ability, tail);
-                return Ok(());
-            }
-        } else {
-            self.world.dispatch_event("OnWaveMonster", None, &mut wm_ctx)?;
+        if let Some(ability) = self.world.initialize(steps, resumable)? {
+            self.suspend_wave_monster(ability, tail);
+            return Ok(());
         }
         self.finish_wave_monster(tail)
     }
 
-    pub(super) fn finish_wave_monster(&mut self, tail: WaveTail) -> Result<(), String> {
-        if tail.enter_battle {
-            let mut eb_ctx = ExecutionContext::new("__LEVEL__", "");
-            self.world
-                .dispatch_event("OnEnterBattle", None, &mut eb_ctx)?;
+    pub(super) fn finish_wave_monster(&mut self, mut tail: WaveTail) -> Result<(), String> {
+        let resumable = tail.remaining_slots.is_some();
+        if let WaveStep::Mount { ability, params, clear, enter } = tail.step {
+            if clear { self.clear_wave_ability(); }
+            let mut steps = VecDeque::new();
+            if let Some(name) = ability.filter(|name| !name.is_empty() && self.world.bundle.abilities.contains_key(name)) {
+                self.active_wave_ability = Some(name.clone());
+                steps.push_back(InitStep::Maze { name, params, wave: true });
+            }
+            steps.push_back(InitStep::event("OnWaveMonster", "__LEVEL__", None));
+            if enter { steps.push_back(InitStep::event("OnEnterBattle", "__LEVEL__", None)); }
+            tail.step = WaveStep::Drain;
+            if let Some(ability) = self.world.initialize(steps, resumable)? {
+                self.suspend_wave_monster(ability, tail);
+                return Ok(());
+            }
         }
-        self.drain_scheduler()?;
-        self.sync_newly_summoned_enemies();
-
-        // 9. Non-infinite wave: dispatch OnListenTurnBegin on __LEVEL__
-        if !tail.infinite {
-            let mut tb_ctx = ExecutionContext::new("__LEVEL__", "");
-            tb_ctx.param_entity_id = Some("__LEVEL__".to_string());
-            self.world
-                .dispatch_event("OnListenTurnBegin", None, &mut tb_ctx)?;
+        if matches!(tail.step, WaveStep::Drain) {
+            self.drain_scheduler_with_wave_budget(tail.remaining_slots.as_mut())?;
+            if resumable {
+                if let Some(skill) = &mut self.strict.skill {
+                    skill.wave = Some(tail);
+                    return Ok(());
+                }
+            }
+            self.sync_newly_summoned_enemies();
+            if !tail.infinite {
+                let begin = InitStep::event("OnListenTurnBegin", "__LEVEL__", Some("__LEVEL__"));
+                if let Some(ability) = self.world.initialize(VecDeque::from([begin]), resumable)? {
+                    tail.step = WaveStep::Finish;
+                    self.suspend_wave_monster(ability, tail);
+                    return Ok(());
+                }
+            }
         }
-
         self.world.sync_views();
         Ok(())
     }
 
+}
+
+#[test]
+fn wave_entry_and_followups_resume_with_the_remaining_scheduler_budget() {
+    use crate::priority_table::{ActionScheduleCategory, FollowUpPhase};
+    use serde_json::json;
+
+    let mut sim = TurnSimulator::new();
+    sim.auto_ult = false;
+    sim.world.set_free_run_rng_seed(Some(71));
+    sim.add_entity(
+        Entity::new(EntityId(1), "hero", 100.0, 1000.0, false),
+        ActorSkillSet::default(),
+    );
+    let draw = json!({"$type":"RPG.GameCore.RandomConfig", "OddsList":[1,2], "TaskList":[[],[]]});
+    let mark = json!({"$type":"RPG.GameCore.SetDynamicValueByAddValue", "DynamicKey":{"Hash":1}, "AddValue":1});
+    sim.world.bundle_mut().load_global_modifier_value(
+        "watch",
+        &json!({"_CallbackList":[
+            {"Event":"OnEnterBattle", "CallbackConfig":[draw]},
+            {"Event":"OnListenTurnBegin", "CallbackConfig":[mark]}
+        ]}),
+    );
+    sim.world
+        .grant_modifier_simple("hero", "hero", "watch")
+        .unwrap()
+        .unwrap();
+    sim.world
+        .bundle_mut()
+        .load_ability_value("followup", &json!({"OnStart":[draw]}));
+    for _ in 0..3 {
+        sim.schedule_followup_ability(
+            "hero",
+            "followup",
+            vec!["hero".into()],
+            ActionScheduleCategory::FollowUp,
+            FollowUpPhase::Normal,
+            None,
+        );
+    }
+    let wave = WaveTail {
+        step: WaveStep::Mount { ability: None, params: vec![], clear: false, enter: true },
+        infinite: false,
+        remaining_slots: Some(2),
+    };
+    let mut direct = sim.clone();
+    direct.finish_wave_monster(wave.clone()).unwrap();
+    sim.world.pause_random_configs(true).unwrap();
+    sim.finish_wave_monster(wave).unwrap();
+    for cursor in 0..3 {
+        let point = sim.world.pending_random().unwrap();
+        assert_eq!(point.cursor, cursor);
+        assert_eq!(sim.action_seq, cursor);
+        assert_eq!(sim.world.entity_dynamics.get_str("hero", 1), None);
+        assert_eq!(sim.resume_strict(&point.id, None), Ok(None));
+    }
+    assert!(sim.world.pending_random().is_none());
+    assert!(sim.strict.skill.is_none());
+    assert_eq!(sim.world.entity_dynamics.get_str("hero", 1), Some(1.0));
+    assert_eq!(sim.turn_log.len(), 2);
+    assert_eq!(sim.world.scheduled_payloads.len(), 1);
+    assert_eq!(sim.world.task_count, direct.world.task_count);
+    assert_eq!(sim.world.random_events(), direct.world.random_events());
 }

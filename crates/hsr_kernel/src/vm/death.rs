@@ -8,7 +8,8 @@ use crate::sp::SkillPointManager;
 use crate::status::{StatType, StatusCategory, StatusManager, StatusTagMask};
 use crate::vm::executor::{
     resolve_custom_str, AvatarChangeBlueprint, BattleEventBlueprint, BattleEventSkillMeta,
-    BattleWorld, CommonSkillDef, DamageEventRecord, ElationSkillSpec, PendingAfterAttack,
+    AbilityContinuation, BattleWorld, CommonSkillDef, DamageEventRecord, ElationSkillSpec, PendingAfterAttack,
+    RunResult, Stop,
     PendingElationEchoAdd, PendingElationStart, PendingElationUnit, PendingInsertAbility,
     PendingInsertAction, ServantBlueprint, SkillPropertyOverride, SummonMonsterBlueprint,
 };
@@ -368,6 +369,10 @@ impl BattleWorld {
     }
 
     pub fn dispatch_listen_die_once(&mut self, dead_tid: &str, killer_id: &str) -> Result<(), String> {
+        self.run_listen_die_once(dead_tid, killer_id, false).map_err(Stop::error)
+    }
+
+    fn run_listen_die_once(&mut self, dead_tid: &str, killer_id: &str, can_suspend: bool) -> RunResult {
         if let Some(e) = self.get_entity(dead_tid) {
             if e.listen_die_dispatched {
                 return Ok(());
@@ -457,7 +462,7 @@ impl BattleWorld {
         let mut die_ctx = ExecutionContext::new(dead_tid, "");
         die_ctx.param_entity_id = Some(dead_tid.to_string());
         die_ctx.param_entity2_id = Some(killer_id.to_string());
-        self.dispatch_event("OnListenCharacterDie", None, &mut die_ctx)
+        self.run_event("OnListenCharacterDie", None, None, &mut die_ctx, can_suspend)
     }
 
     pub fn finalize_deferred_insert_death(&mut self, tid: &str) -> Result<(), String> {
@@ -521,6 +526,12 @@ impl BattleWorld {
     }
 
     pub fn finalize_limbo_entity(&mut self, tid: &str) -> Result<(), String> {
+        self.finalize_limbo_at_draw(tid, false).map(|_| ())
+    }
+
+    pub(crate) fn finalize_limbo_at_draw(
+        &mut self, tid: &str, can_suspend: bool,
+    ) -> Result<Option<AbilityContinuation>, String> {
         let (was_deferred_die, killer_id, is_memosprite) = if let Some(e) = self.get_entity_mut(tid) {
             let wd = e.deferred_listen_die;
             let kl = std::mem::take(&mut e.deferred_listen_die_killer);
@@ -537,8 +548,21 @@ impl BattleWorld {
             (false, String::new(), false)
         };
         if was_deferred_die {
-            self.dispatch_listen_die_once(tid, &killer_id)?;
+            match self.run_listen_die_once(tid, &killer_id, can_suspend) {
+                Err(Stop::Paused(mut frame)) => {
+                    // Listeners read the dead entity's modifiers until the last callback returns.
+                    frame.push_limbo_cleanup(tid, is_memosprite);
+                    return Ok(Some(frame));
+                }
+                Err(Stop::Error(err)) => return Err(err),
+                Ok(()) => (),
+            }
         }
+        self.finish_limbo_cleanup(tid, is_memosprite)?;
+        Ok(None)
+    }
+
+    pub(in crate::vm) fn finish_limbo_cleanup(&mut self, tid: &str, is_memosprite: bool) -> Result<(), String> {
         self.destroy_all_modifiers_with_lifecycle(tid)?;
         if is_memosprite && self.current_turn_entity.as_deref() == Some(tid) {
             self.current_turn_entity = None;

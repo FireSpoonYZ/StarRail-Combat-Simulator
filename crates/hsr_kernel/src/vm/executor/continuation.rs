@@ -1,31 +1,49 @@
 //! Saved Rust call tails, innermost first. A paused list keeps its live path and
 //! depth in the world; only a new list (offset zero) enters another task scope.
-use super::listeners::{AddEvents, FinishAdd, ListenerTail};
-use super::{eval_predicate, AfterAttack, BattleWorld, ExecutionContext, FxHashMap, Value};
+use super::condition::{Condition, ConditionConsumer};
+use super::listeners::{AddEvents, EventTail, FinishAdd, ListenerTail};
+use super::trigger::{Timeline, TriggerCall};
+use super::{AfterAttack, BattleWorld, ExecutionContext, FxHashMap, InitStep, Value};
 use crate::vm::{
     ir::CompiledTask,
-    ops::{combat::DamageFrame, modifier::PreparedModifier},
+    ops::{
+        combat::DamageFrame,
+        dynamic::DynamicTargets,
+        modifier::{AddBody, DynamicTail, ModifierStep, PreparedModifier, SingleCallbacks, WatchTail},
+    },
     random::{RandomId, RetargetDraw, RetargetMatches},
 };
 use std::{collections::VecDeque, sync::Arc};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AbilityContinuation {
     task: PendingTask,
     ctx: Box<ExecutionContext>,
     rest: VecDeque<Frame>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 enum PendingTask {
     RandomConfig(Arc<Value>),
+    Targets(Box<super::targets::PendingTargets>),
+    RandomRange {
+        task: Arc<serde_json::Map<String, Value>>,
+        key: i32,
+        min: i32,
+    },
+    MonsterPool {
+        task: Arc<serde_json::Map<String, Value>>,
+        key: i32,
+        ids: Vec<u64>,
+    },
+    RandomTargetIndex,
     Crit(Box<DamageFrame>),
     Modifier {
         task: Arc<serde_json::Map<String, Value>>,
         prepared: Box<PreparedModifier>,
         index: usize,
     },
-    Chance([Option<Arc<[Value]>>; 2]),
+    Chance(Box<Condition>),
     Retarget {
         draw: RetargetDraw,
         body: Arc<[Value]>,
@@ -33,36 +51,93 @@ enum PendingTask {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 enum Frame {
     Raw(Arc<[Value]>, usize),
     Compiled(Arc<[CompiledTask]>, usize),
     EndAbility,
+    Initialize(VecDeque<InitStep>),
     AfterAttack(Box<AfterAttack>),
+    Damage(Box<DamageFrame>),
     Parent(Arc<ExecutionContext>),
+    TriggerCalls(Vec<TriggerCall>, bool),
+    TriggerEntries(Arc<[Value]>),
+    Timeline(Box<Timeline>),
     EndTemplate(Box<TemplateScope>),
     TargetList(Box<TargetListTail>),
+    Visit(Box<super::targets::VisitScope>),
     Listener(Box<ListenerTail>),
+    Event(Box<EventTail>),
+    EventParams(
+        Option<String>,
+        #[serde(with = "crate::vm::checkpoint_option")] Option<Option<String>>,
+    ),
+    PeakTurnEnd(u32, i64),
+    LimboCleanup(String, bool),
+    BpChange(String, i32, i32),
+    LayerHint(Option<(Vec<String>, i32)>),
     AddEvents(Box<AddEvents>),
     FinishAdd(Box<FinishAdd>),
+    SubLink(u64, u64, String, String),
+    Watches(Box<WatchTail>),
+    DynamicWatches(Box<DynamicTail>),
+    DynamicChange((crate::scheduler::InsertListener, usize), Arc<[CompiledTask]>),
+    DynamicTargets(Box<DynamicTargets>),
+    Derived(String, i32, f64, usize),
+    DirtyApc(Vec<String>),
+    AddBody(Box<AddBody>),
+    Callbacks(Box<SingleCallbacks>),
+    ModifierEvents(Arc<[u64]>, String),
+    ModifierTargets(
+        Arc<serde_json::Map<String, Value>>,
+        Box<PreparedModifier>,
+        Box<ModifierStep>,
+    ),
+    ModifierScope(Box<ModifierScope>),
     Repeat {
         body: Arc<[Value]>,
+        #[serde(with = "crate::vm::checkpoint_option")]
         predicate: Option<Arc<Value>>,
         remaining: usize,
     },
 }
 
-#[derive(Clone, Debug)]
-struct TargetScope {
-    targets: Option<Vec<String>>,
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct ModifierScope {
+    param: Option<String>,
+    locals: FxHashMap<i32, f64>,
     dynamics: Option<Arc<FxHashMap<i32, f64>>>,
     strings: FxHashMap<String, String>,
 }
 
-#[derive(Clone, Debug)]
+impl ModifierScope {
+    fn restore(self, ctx: &mut ExecutionContext) {
+        ctx.param_entity_id = self.param;
+        ctx.local_dynamics = self.locals;
+        ctx.template_dynamics = self.dynamics;
+        ctx.custom_strings = self.strings;
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+enum TargetOverride {
+    Inherent,
+    Owner,
+    Nested(Vec<String>),
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct TargetScope {
+    selection: Option<usize>,
+    targets: TargetOverride,
+    dynamics: Option<Arc<FxHashMap<i32, f64>>>,
+    strings: FxHashMap<String, String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct TargetListTail {
     scope: Option<TargetScope>,
-    remaining: std::vec::IntoIter<String>,
+    remaining: VecDeque<String>,
     body: Option<Arc<[Value]>>,
     retry_parent: Option<Box<ExecutionContext>>,
     loop_locals: Option<FxHashMap<i32, f64>>,
@@ -70,7 +145,7 @@ struct TargetListTail {
 }
 
 /// Template locals are scoped; damage, healing and unrelated context writes pass through.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(in crate::vm) struct TemplateScope {
     compiled: bool,
     dynamics: Option<Arc<FxHashMap<i32, f64>>>,
@@ -79,6 +154,7 @@ pub(in crate::vm) struct TemplateScope {
     sequences: Option<Arc<FxHashMap<String, Arc<[Value]>>>>,
     param: Option<String>,
     targets: Vec<String>,
+    #[serde(with = "crate::vm::checkpoint_option")]
     spec: Option<Arc<Value>>,
 }
 
@@ -138,7 +214,7 @@ impl TemplateScope {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Tasks<'a> {
+pub(in crate::vm) enum Tasks<'a> {
     Raw(&'a [Value]),
     Compiled(&'a [CompiledTask]),
 }
@@ -178,21 +254,56 @@ impl Stop {
         Self::suspend(PendingTask::RandomConfig(Arc::new(task.clone())), ctx)
     }
 
-    pub(super) fn pause_chance(
-        success: Option<&Value>,
-        failed: Option<&Value>,
-        inverse: bool,
+    pub(in crate::vm) fn pause_random_range(
+        task: &serde_json::Map<String, Value>,
+        key: i32,
+        min: i32,
         ctx: &mut ExecutionContext,
     ) -> Self {
-        let mut branches = [success, failed].map(|branch| {
-            branch
-                .and_then(Value::as_array)
-                .map(|a| Arc::from(a.as_slice()))
-        });
-        if inverse {
-            branches.swap(0, 1);
+        Self::suspend(
+            PendingTask::RandomRange {
+                task: Arc::new(task.clone()),
+                key,
+                min,
+            },
+            ctx,
+        )
+    }
+
+    pub(in crate::vm) fn pause_monster_pool(
+        task: &serde_json::Map<String, Value>, key: i32, ids: Vec<u64>, ctx: &mut ExecutionContext,
+    ) -> Self {
+        Self::suspend(PendingTask::MonsterPool { task: Arc::new(task.clone()), key, ids }, ctx)
+    }
+
+    pub(in crate::vm) fn pause_random_target_index(ctx: &mut ExecutionContext) -> Self {
+        Self::suspend(PendingTask::RandomTargetIndex, ctx)
+    }
+
+    pub(super) fn pause_condition(condition: Condition, ctx: &mut ExecutionContext) -> Self {
+        Self::suspend(PendingTask::Chance(Box::new(condition)), ctx)
+    }
+
+    #[cfg(test)]
+    pub(in crate::vm) fn into_crit_for_test(
+        self,
+        ctx: &mut ExecutionContext,
+    ) -> Result<Box<DamageFrame>, String> {
+        match self {
+            Self::Paused(AbilityContinuation {
+                task: PendingTask::Crit(frame),
+                ctx: hit,
+                rest,
+            }) if rest.is_empty() => {
+                *ctx = *hit;
+                Ok(frame)
+            }
+            other => Err(other.error()),
         }
-        Self::suspend(PendingTask::Chance(branches), ctx)
+    }
+
+    pub(in crate::vm) fn pause_damage(frame: Box<DamageFrame>, ctx: &mut ExecutionContext) -> Self {
+        Self::suspend(PendingTask::Crit(frame), ctx)
     }
 
     pub(in crate::vm) fn pause_modifier(
@@ -211,16 +322,17 @@ impl Stop {
         )
     }
 
+    pub(super) fn pause_targets(pending: super::targets::PendingTargets, ctx: &mut ExecutionContext) -> Self {
+        Self::suspend(PendingTask::Targets(Box::new(pending)), ctx)
+    }
+
     pub(super) fn pause_retarget(
         task: &Value,
         ctx: &mut ExecutionContext,
         retry: Option<ExecutionContext>,
         draw: RetargetDraw,
     ) -> Self {
-        let body = task["TaskList"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let body = task["TaskList"].as_array().map(Vec::as_slice).unwrap_or_default();
         Self::suspend(
             PendingTask::Retarget {
                 draw,
@@ -241,27 +353,181 @@ impl Stop {
 }
 
 impl AbilityContinuation {
-    pub(super) fn push_tasks(&mut self, tasks: Tasks<'_>, offset: usize) {
+    pub(crate) fn valid_checkpoint(&self, point: &crate::vm::random::RandomPoint, path: &[usize]) -> bool {
+        use crate::vm::random::{target_slot_values, RandomKind};
+        let valid_ctx = |ctx: &ExecutionContext| ctx.ability_target_selection
+            .is_none_or(|i| i < ctx.owner_ability_targets().len());
+        let mut parents = path.iter().rev();
+        if !valid_ctx(&self.ctx) || !self.rest.iter().all(|frame| match frame {
+            // A nonzero offset resumes the suffix of one already-entered task list.
+            Frame::Raw(_, offset) | Frame::Compiled(_, offset) if *offset != 0 => {
+                parents.next() == Some(&(offset - 1))
+            }
+            Frame::Parent(ctx) => valid_ctx(ctx),
+            Frame::Damage(frame) => frame.valid(false),
+            Frame::Repeat { remaining, .. } => *remaining <= 256,
+            Frame::ModifierTargets(_, prepared, step) => prepared.valid_checkpoint(step),
+            _ => true,
+        }) || parents.next().is_some() {
+            return false;
+        }
+        let kind = point.id.kind;
+        let n = point.candidates.len();
+        match &self.task {
+            PendingTask::Targets(frame) => frame.valid_checkpoint(point),
+            PendingTask::Retarget { draw, .. } => matches!(kind, RandomKind::Retarget | RandomKind::Bounce)
+                && draw.valid_checkpoint(point),
+            PendingTask::Modifier { prepared, index, .. } => kind == RandomKind::ModifierChance
+                && prepared.valid_checkpoint(&ModifierStep::Chance(*index, false)),
+            PendingTask::Chance(_) => kind == RandomKind::ByRandomChance,
+            PendingTask::Crit(frame) => kind == RandomKind::Crit && frame.valid(true),
+            PendingTask::RandomConfig(task) => kind == RandomKind::RandomConfig
+                && task["TaskList"].as_array().is_some_and(|v| v.len() == n)
+                && point.candidates.iter().enumerate().all(|(i, c)| c.value == i.to_string()),
+            PendingTask::RandomRange { min, .. } => kind == RandomKind::SetDynamicValueByRandom
+                && n <= 65_536 && point.candidates.iter().enumerate().all(|(i, c)| {
+                    min.checked_add(i as i32).is_some_and(|v| c.value == v.to_string())
+                        && c.probability == 1.0 / n as f64
+                }),
+            PendingTask::MonsterPool { ids, .. } => kind == RandomKind::SetDynamicValueByRandom
+                && ids.len() == n && point.candidates.iter().enumerate().all(|(i, c)| {
+                    c.value == format!("{i}:{}", ids[i]) && c.probability == 1.0 / n as f64
+                }),
+            PendingTask::RandomTargetIndex => {
+                let pool = self.ctx.owner_ability_targets();
+                kind == RandomKind::RandomSelectInTargetList && pool.len() == n
+                    && target_slot_values(pool).zip(&point.candidates).all(|(v, c)| {
+                        c.value == v && c.probability == 1.0 / n as f64
+                    })
+            }
+        }
+    }
+
+    pub(in crate::vm) fn push_dynamic_watches(&mut self, tail: DynamicTail) {
+        self.rest.push_back(Frame::DynamicWatches(Box::new(tail)));
+    }
+
+    pub(in crate::vm) fn push_dynamic_change(
+        &mut self, site: (crate::scheduler::InsertListener, usize), tasks: Arc<[CompiledTask]>,
+    ) {
+        self.rest.push_back(Frame::DynamicChange(site, tasks));
+    }
+
+    pub(in crate::vm) fn push_dynamic_targets(&mut self, tail: DynamicTargets) {
+        self.rest.push_back(Frame::DynamicTargets(Box::new(tail)));
+    }
+
+    pub(in crate::vm) fn push_derived(&mut self, entity: &str, key: i32, value: f64, start: usize) {
+        self.rest.push_back(Frame::Derived(entity.to_owned(), key, value, start));
+    }
+
+    pub(in crate::vm) fn push_watches(&mut self, tail: WatchTail) {
+        self.rest.push_back(Frame::Watches(Box::new(tail)));
+    }
+
+    pub(in crate::vm) fn push_dirty_apc(&mut self, rest: Vec<String>) {
+        self.rest.push_back(Frame::DirtyApc(rest));
+    }
+
+    pub(in crate::vm) fn push_tasks(&mut self, tasks: Tasks<'_>, offset: usize) {
         self.rest.push_back(match tasks {
             Tasks::Raw(raw) => Frame::Raw(Arc::from(raw), offset),
             Tasks::Compiled(compiled) => Frame::Compiled(Arc::from(compiled), offset),
         });
     }
 
+    pub(super) fn push_init(&mut self, rest: VecDeque<InitStep>) {
+        self.rest.push_back(Frame::Initialize(rest));
+    }
+
+    pub(super) fn push_visit(&mut self, scope: super::targets::VisitScope) {
+        self.rest.push_back(Frame::Visit(Box::new(scope)));
+    }
+
     pub(super) fn push_ability_end(&mut self) {
         self.rest.push_back(Frame::EndAbility);
+    }
+
+    pub(in crate::vm) fn push_damage(&mut self, frame: Box<DamageFrame>) {
+        self.rest.push_back(Frame::Damage(frame));
     }
 
     pub(super) fn push_after_attack(&mut self, tail: AfterAttack) {
         self.rest.push_back(Frame::AfterAttack(Box::new(tail)));
     }
 
+    pub(super) fn push_trigger_entries(&mut self, rest: &[Value]) {
+        self.rest.push_back(Frame::TriggerEntries(Arc::from(rest)));
+    }
+
+    pub(super) fn push_trigger_calls(&mut self, calls: Vec<TriggerCall>, parallel: bool) {
+        self.rest.push_back(Frame::TriggerCalls(calls, parallel));
+    }
+
+    pub(super) fn push_timeline(&mut self, tail: Timeline) {
+        self.rest.push_back(Frame::Timeline(Box::new(tail)));
+    }
+
     pub(super) fn push_listener(&mut self, tail: ListenerTail) {
         self.rest.push_back(Frame::Listener(Box::new(tail)));
     }
 
+    pub(super) fn push_event(&mut self, tail: EventTail) {
+        self.rest.push_back(Frame::Event(Box::new(tail)));
+    }
+
+    pub(super) fn push_event_params(&mut self, p1: Option<String>, p2: Option<Option<String>>) {
+        self.rest.push_back(Frame::EventParams(p1, p2));
+    }
+
+    pub(in crate::vm) fn push_limbo_cleanup(&mut self, tid: &str, is_memosprite: bool) {
+        self.rest.push_back(Frame::LimboCleanup(tid.to_owned(), is_memosprite));
+    }
+
+    pub(super) fn push_peak_turn_end(&mut self, (avatar, turn): (u32, i64)) {
+        self.rest.push_back(Frame::PeakTurnEnd(avatar, turn));
+    }
+
+    pub(super) fn push_bp_change(&mut self, actor: String, delta: i32, raw: i32) {
+        self.rest.push_back(Frame::BpChange(actor, delta, raw));
+    }
+
+    pub(super) fn push_layer_hint(&mut self, previous: Option<(Vec<String>, i32)>) {
+        self.rest.push_back(Frame::LayerHint(previous));
+    }
+
     pub(super) fn push_add_events(&mut self, tail: AddEvents) {
         self.rest.push_back(Frame::AddEvents(Box::new(tail)));
+    }
+
+    pub(in crate::vm) fn push_add_body(&mut self, tail: AddBody) {
+        self.rest.push_back(Frame::AddBody(Box::new(tail)));
+    }
+
+    pub(in crate::vm) fn push_callbacks(&mut self, tail: SingleCallbacks) {
+        self.rest.push_back(Frame::Callbacks(Box::new(tail)));
+    }
+
+    pub(in crate::vm) fn push_modifier_events(&mut self, uids: &[u64], event: &str) {
+        self.rest
+            .push_back(Frame::ModifierEvents(Arc::from(uids), event.into()));
+    }
+
+    pub(in crate::vm) fn push_modifier_targets(
+        &mut self,
+        task: &serde_json::Map<String, Value>,
+        prepared: PreparedModifier,
+        step: ModifierStep,
+    ) {
+        self.rest.push_back(Frame::ModifierTargets(
+            Arc::new(task.clone()),
+            Box::new(prepared),
+            Box::new(step),
+        ));
+    }
+
+    pub(in crate::vm) fn push_sub_link(&mut self, parent: u64, child: u64, target: &str, name: &str) {
+        self.rest.push_back(Frame::SubLink(parent, child, target.into(), name.into()));
     }
 
     pub(super) fn push_finish_add(&mut self, tail: FinishAdd) {
@@ -269,11 +535,10 @@ impl AbilityContinuation {
     }
 
     pub(in crate::vm) fn push_parent(&mut self, ctx: &mut ExecutionContext) {
-        self.rest
-            .push_back(Frame::Parent(Arc::new(std::mem::take(ctx))));
+        self.rest.push_back(Frame::Parent(Arc::new(std::mem::take(ctx))));
     }
 
-    fn from_result(result: RunResult) -> Result<Option<Self>, String> {
+    pub(super) fn from_result(result: RunResult) -> Result<Option<Self>, String> {
         match result {
             Ok(()) => Ok(None),
             Err(Stop::Paused(p)) => Ok(Some(p)),
@@ -296,15 +561,16 @@ impl BattleWorld {
         AbilityContinuation::from_result(self.run_ability(ability_name, ctx, phase, true, None))
     }
 
-    /// The wave driver must defer OnEnterBattle and the scheduler until all listeners finish.
-    pub(crate) fn dispatch_resumable_wave_monster(
+    pub(crate) fn dispatch_resumable_event(
         &mut self,
+        event: &str,
+        owner: Option<&str>,
         ctx: &mut ExecutionContext,
     ) -> Result<Option<AbilityContinuation>, String> {
         if self.pending_random().is_some() {
-            return Err("cannot dispatch OnWaveMonster while a random event is pending".into());
+            return Err(format!("cannot dispatch {event} while a random event is pending"));
         }
-        AbilityContinuation::from_result(self.run_event("OnWaveMonster", None, None, ctx, true))
+        AbilityContinuation::from_result(self.run_event(event, owner, None, ctx, true))
     }
 
     /// Cost is already applied; callers retain the pending action until every listener finishes.
@@ -317,12 +583,7 @@ impl BattleWorld {
         if self.pending_random().is_some() {
             return Err("cannot dispatch BP change while a random event is pending".into());
         }
-        AbilityContinuation::from_result(self.run_bp_change(
-            actor_id,
-            actual_delta,
-            unclamped_delta,
-            true,
-        ))
+        AbilityContinuation::from_result(self.run_bp_change(actor_id, actual_delta, unclamped_delta, true))
     }
 
     pub(in crate::vm) fn run_bp_change(
@@ -342,16 +603,33 @@ impl BattleWorld {
         self.run_event("OnListenBpChange", None, None, &mut ctx, can_suspend)
     }
 
-    pub(super) fn run_damage_task(
+    pub(in crate::vm) fn run_damage_task(
         &mut self,
         map: &serde_json::Map<String, Value>,
         ctx: &mut ExecutionContext,
         can_suspend: bool,
     ) -> RunResult {
-        if let Some(frame) = self.run_damage(map, ctx, can_suspend)? {
-            return Err(Stop::suspend(PendingTask::Crit(frame), ctx));
+        self.sync_views_fast();
+        let atk_prop = map.get("AttackProperty").and_then(Value::as_object);
+        let formula_type = atk_prop
+            .and_then(|p| p.get("FormulaType"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let prev_include_pending_dead = self.include_pending_dead_enemies;
+        if formula_type != "ByBreakDamage"
+            && (!self.pending_dying_entities.is_empty()
+                || self.entities.iter().any(|e| {
+                    e.is_enemy
+                        && (e.vm_limbo_pending || (e.in_deathrattle_limbo && e.pending_deathrattle_actions > 0))
+                }))
+        {
+            self.include_pending_dead_enemies = true;
         }
-        Ok(())
+        let targets = self.task_targets(map.get("TargetType"), ctx, can_suspend, || {
+            super::TargetConsumer::Damage(Arc::new(map.clone()))
+        });
+        self.include_pending_dead_enemies = prev_include_pending_dead;
+        self.run_damage_targets(map, ctx, targets?, can_suspend)
     }
 
     /// A rejected choice leaves both the world and the continuation untouched.
@@ -361,17 +639,32 @@ impl BattleWorld {
         id: &RandomId,
         choice: Option<&str>,
     ) -> Result<(), String> {
+        self.resume_with_context(paused, id, choice).map(|_| ())
+    }
+
+    /// The stage driver needs the listener's restored caller context for the next event.
+    pub(crate) fn resume_with_context(
+        &mut self,
+        paused: &mut Option<AbilityContinuation>,
+        id: &RandomId,
+        choice: Option<&str>,
+    ) -> Result<Box<ExecutionContext>, String> {
         paused.as_ref().ok_or("no suspended ability")?;
         let index = self.resolve_random(id, choice)?;
         let mut current = paused.take().unwrap();
         let mut result = match current.task {
-            PendingTask::RandomConfig(task) => {
-                self.execute_random_branch(&task, index, &mut current.ctx, true)
+            PendingTask::Targets(pending) => pending.resume(self, &mut current.ctx, index),
+            PendingTask::RandomConfig(task) => self.execute_random_branch(&task, index, &mut current.ctx, true),
+            PendingTask::RandomRange { task, key, min } => self
+                .run_dynamic_scoped(&task, &mut current.ctx, key, min as f64 + index as f64, true),
+            PendingTask::MonsterPool { task, key, ids } => {
+                self.run_dynamic_scoped(&task, &mut current.ctx, key, ids[index] as f64, true)
             }
-            PendingTask::Chance(branches) => match &branches[index] {
-                Some(list) => self.run_tasks(Tasks::Raw(list), &mut current.ctx, true, 0),
-                None => Ok(()),
-            },
+            PendingTask::RandomTargetIndex => {
+                current.ctx.ability_target_selection = Some(index);
+                Ok(())
+            }
+            PendingTask::Chance(condition) => condition.resume(self, &mut current.ctx, index == 0),
             PendingTask::Modifier {
                 task,
                 prepared,
@@ -381,30 +674,20 @@ impl BattleWorld {
                 &mut current.ctx,
                 *prepared,
                 true,
-                Some((target, index == 0)),
+                Some(ModifierStep::Chance(target, index == 0)),
             ),
-            PendingTask::Crit(frame) => {
-                match self.resume_damage(frame, &mut current.ctx, index == 0) {
-                    Ok(Some(next)) => Err(Stop::suspend(PendingTask::Crit(next), &mut current.ctx)),
-                    Ok(None) => Ok(()),
-                    Err(error) => Err(Stop::Error(error)),
-                }
-            }
+            PendingTask::Crit(frame) => self.resume_damage(frame, &mut current.ctx, index == 0),
             PendingTask::Retarget {
                 mut draw,
                 body,
                 retry,
             } => {
-                draw.accept(index);
+                draw.accept(index)?;
                 let ctx = retry.as_deref().unwrap_or(&current.ctx);
                 match self.draw_retarget(ctx, id.kind, draw, true) {
-                    Ok(RetargetMatches::Ready(selected)) => self.execute_retarget_tasks(
-                        &body,
-                        &mut current.ctx,
-                        selected,
-                        retry.map(|c| *c),
-                        true,
-                    ),
+                    Ok(RetargetMatches::Ready(selected)) => {
+                        self.execute_retarget_tasks(&body, &mut current.ctx, selected, retry.map(|c| *c), true)
+                    }
                     Ok(RetargetMatches::Paused(draw)) => Err(Stop::suspend(
                         PendingTask::Retarget { draw, body, retry },
                         &mut current.ctx,
@@ -420,36 +703,81 @@ impl BattleWorld {
                 break;
             }
             match current.rest.pop_front().unwrap() {
+                Frame::Initialize(steps) if result.is_ok() => result = self.run_initialization(steps, true),
                 Frame::Parent(ctx) => *current.ctx = Arc::unwrap_or_clone(ctx),
+                Frame::TriggerCalls(calls, parallel) if result.is_ok() => {
+                    result = self.run_trigger_calls(calls, &mut current.ctx, parallel, true);
+                }
+                Frame::TriggerEntries(entries) if result.is_ok() => {
+                    result = self.run_trigger_entries(&entries, &mut current.ctx, None, None, true);
+                }
+                Frame::Timeline(tail) if result.is_ok() => result = tail.resume(self, &mut current.ctx, None),
                 Frame::EndAbility => result = self.finish_ability(result, true),
                 Frame::AfterAttack(tail) => {
-                    result = self.finish_after_attack(*tail, &mut current.ctx, result)
+                    result = self.finish_after_attack(*tail, &mut current.ctx, result, true)
+                }
+                Frame::Damage(frame) => {
+                    result = self.resume_damage_listener(frame, &mut current.ctx, result);
                 }
                 Frame::EndTemplate(scope) => scope.restore(self, &mut current.ctx),
+                Frame::Visit(scope) => result = scope.finish(&mut current.ctx, result),
                 Frame::TargetList(tail) => {
                     result = self.run_target_list(&[], &mut current.ctx, *tail, true, result);
                 }
                 Frame::Listener(tail) => result = tail.resume(self, &mut current.ctx, result),
-                Frame::AddEvents(tail) if result.is_ok() => {
-                    result = tail.resume(self, &mut current.ctx)
+                Frame::Event(tail) if result.is_ok() => result = tail.resume(self, &mut current.ctx),
+                Frame::EventParams(p1, p2) => {
+                    current.ctx.param_entity_id = p1;
+                    if let Some(value) = p2 {
+                        current.ctx.param_entity2_id = value;
+                    }
                 }
+                Frame::LimboCleanup(tid, is_memosprite) if result.is_ok() => {
+                    result = self.finish_limbo_cleanup(&tid, is_memosprite).map_err(Stop::Error);
+                }
+                Frame::PeakTurnEnd(avatar, turn) if result.is_ok() => {
+                    if !self.peak_turn_ends.contains(&(avatar, turn)) {
+                        self.peak_turn_ends.push((avatar, turn));
+                    }
+                }
+                Frame::BpChange(actor, delta, raw) if result.is_ok() => {
+                    result = self.run_bp_change(&actor, delta, raw, true);
+                }
+                Frame::LayerHint(prev) => self.pending_layer_bonus_hint = prev,
+                Frame::AddEvents(tail) if result.is_ok() => result = tail.resume(self, &mut current.ctx),
+                Frame::Watches(tail) => result = tail.resume(self, result),
+                Frame::DynamicWatches(tail) => result = tail.resume(self, result),
+                Frame::DynamicChange(site, tasks) if result.is_ok() => {
+                    current.ctx.listener_site = Some(site);
+                    result = self.run_tasks(Tasks::Compiled(&tasks), &mut current.ctx, true, 0);
+                }
+                Frame::DynamicTargets(tail) if result.is_ok() => result = tail.resume(self, &mut current.ctx),
+                Frame::Derived(entity, key, value, start) if result.is_ok() => {
+                    result = self.run_derived(&entity, key, value, start, true);
+                }
+                Frame::DirtyApc(rest) if result.is_ok() => result = self.run_dirty_apc(rest, true),
                 Frame::FinishAdd(tail) => result = tail.resume(self, result),
+                Frame::SubLink(parent, child, target, name) if result.is_ok() => {
+                    self.modifier_engine.record_sub_modifier_link(parent, target, name, child);
+                }
+                Frame::AddBody(tail) => result = tail.resume(self, &mut current.ctx, result),
+                Frame::Callbacks(tail) => result = tail.resume(self, &mut current.ctx, result),
+                Frame::ModifierEvents(uids, event) if result.is_ok() => {
+                    result = self.run_event_to_modifiers(&uids, &event, &mut current.ctx, true);
+                }
+                Frame::ModifierTargets(map, prepared, step) if result.is_ok() => {
+                    result = self.run_modifier_targets(&map, &mut current.ctx, *prepared, true, Some(*step));
+                }
+                Frame::ModifierScope(scope) => scope.restore(&mut current.ctx),
                 Frame::Repeat {
                     body,
                     predicate,
                     remaining,
                 } if result.is_ok() => {
-                    result = self.run_loop(
-                        &body,
-                        predicate.as_deref(),
-                        remaining,
-                        &mut current.ctx,
-                        true,
-                    );
+                    result = self.run_loop(&body, predicate.as_deref(), remaining, &mut current.ctx, true);
                 }
                 Frame::Compiled(tasks, offset) if result.is_ok() => {
-                    result =
-                        self.run_tasks(Tasks::Compiled(&tasks), &mut current.ctx, true, offset);
+                    result = self.run_tasks(Tasks::Compiled(&tasks), &mut current.ctx, true, offset);
                 }
                 Frame::Raw(tasks, offset) if result.is_ok() => {
                     result = self.run_tasks(Tasks::Raw(&tasks), &mut current.ctx, true, offset);
@@ -462,7 +790,37 @@ impl BattleWorld {
             }
         }
         *paused = AbilityContinuation::from_result(result)?;
-        Ok(())
+        Ok(current.ctx)
+    }
+
+    pub(in crate::vm) fn run_modifier_branch(
+        &mut self,
+        tasks: &[Value],
+        resisted: Option<&[Value]>,
+        target: &str,
+        ctx: &mut ExecutionContext,
+        can_suspend: bool,
+    ) -> RunResult {
+        let scope = ModifierScope {
+            param: ctx.param_entity_id.replace(target.into()),
+            locals: ctx.local_dynamics.clone(),
+            dynamics: ctx.template_dynamics.clone(),
+            strings: ctx.custom_strings.clone(),
+        };
+        let mut result = resisted.map_or(Ok(()), |list| {
+            self.run_tasks(Tasks::Raw(list), ctx, can_suspend, 0)
+        });
+        if let Err(Stop::Paused(p)) = &mut result {
+            p.push_tasks(Tasks::Raw(tasks), 0);
+        } else if result.is_ok() {
+            result = self.run_tasks(Tasks::Raw(tasks), ctx, can_suspend, 0);
+        }
+        if let Err(Stop::Paused(p)) = &mut result {
+            p.rest.push_back(Frame::ModifierScope(Box::new(scope)));
+        } else {
+            scope.restore(ctx);
+        }
+        result
     }
 
     pub(in crate::vm) fn run_template(
@@ -494,23 +852,38 @@ impl BattleWorld {
         for remaining in (0..count).rev() {
             if let Some(predicate) = predicate {
                 self.sync_views_fast();
-                if !eval_predicate(self, Some(predicate), ctx)? {
+                if !self.check_condition(Some(predicate), ctx, can_suspend, || ConditionConsumer::Repeat {
+                    body: Arc::from(body),
+                    predicate: Arc::new(predicate.clone()),
+                    remaining,
+                })? {
                     break;
                 }
             }
-            let mut result = self.run_tasks(Tasks::Raw(body), ctx, can_suspend, 0);
-            if let Err(Stop::Paused(p)) = &mut result {
-                if remaining > 0 {
-                    p.rest.push_back(Frame::Repeat {
-                        body: Arc::from(body),
-                        predicate: predicate.cloned().map(Arc::new),
-                        remaining,
-                    });
-                }
-            }
-            result?;
+            self.run_loop_body(body, predicate, remaining, ctx, can_suspend)?;
         }
         Ok(())
+    }
+
+    pub(super) fn run_loop_body(
+        &mut self,
+        body: &[Value],
+        predicate: Option<&Value>,
+        remaining: usize,
+        ctx: &mut ExecutionContext,
+        can_suspend: bool,
+    ) -> RunResult {
+        let mut result = self.run_tasks(Tasks::Raw(body), ctx, can_suspend, 0);
+        if let Err(Stop::Paused(p)) = &mut result {
+            if remaining > 0 {
+                p.rest.push_back(Frame::Repeat {
+                    body: Arc::from(body),
+                    predicate: predicate.cloned().map(Arc::new),
+                    remaining,
+                });
+            }
+        }
+        result
     }
 
     pub(super) fn run_triggered_ability(
@@ -548,7 +921,7 @@ impl BattleWorld {
         });
         let tail = TargetListTail {
             scope: None,
-            remaining: matched.into_iter(),
+            remaining: matched.into(),
             body: None,
             retry_parent,
             loop_locals: None,
@@ -567,7 +940,7 @@ impl BattleWorld {
         // Unlike Retarget, LoopTargetList scopes ability locals and never starts a ready batch.
         let tail = TargetListTail {
             scope: None,
-            remaining: targets.into_iter(),
+            remaining: targets.into(),
             body: None,
             retry_parent: None,
             loop_locals: Some(ctx.local_dynamics.clone()),
@@ -586,9 +959,20 @@ impl BattleWorld {
     ) -> RunResult {
         loop {
             if let Some(scope) = tail.scope.take() {
-                ctx.param_entity_id = ctx.param_entity_stack.pop().unwrap();
-                if let Some(targets) = scope.targets {
-                    ctx.ability_target_ids = targets;
+                ctx.param_entity_id = ctx
+                    .param_entity_stack
+                    .pop()
+                    .ok_or_else(|| "missing target parameter scope".to_owned())?;
+                ctx.ability_target_selection = scope.selection;
+                match scope.targets {
+                    TargetOverride::Inherent => (),
+                    TargetOverride::Owner => {
+                        ctx.ability_target_ids = ctx
+                            .ability_owner_targets
+                            .take()
+                            .ok_or_else(|| "missing owner ability target list".to_owned())?
+                    }
+                    TargetOverride::Nested(targets) => ctx.ability_target_ids = targets,
                 }
                 if let Some(locals) = &tail.loop_locals {
                     ctx.local_dynamics.clone_from(locals);
@@ -609,14 +993,28 @@ impl BattleWorld {
             if result.is_err() {
                 break;
             }
-            let Some(target) = tail.remaining.next() else {
+            let Some(target) = tail.remaining.pop_front() else {
                 break;
             };
             ctx.param_entity_stack
                 .push(ctx.param_entity_id.replace(target.clone()));
             // Retarget changes ParamEntity, not the parent ability's targets.
+            let selection = ctx.ability_target_selection;
+            let targets = if tail.loop_locals.is_none() {
+                TargetOverride::Inherent
+            } else {
+                ctx.ability_target_selection = None;
+                let original = std::mem::replace(&mut ctx.ability_target_ids, vec![target]);
+                if ctx.ability_owner_targets.is_some() {
+                    TargetOverride::Nested(original)
+                } else {
+                    ctx.ability_owner_targets = Some(original);
+                    TargetOverride::Owner
+                }
+            };
             tail.scope = Some(TargetScope {
-                targets: tail.loop_locals.as_ref().map(|_| std::mem::replace(&mut ctx.ability_target_ids, vec![target])),
+                selection,
+                targets,
                 dynamics: ctx.template_dynamics.clone(),
                 strings: ctx.custom_strings.clone(),
             });
@@ -624,7 +1022,7 @@ impl BattleWorld {
             result = self.run_tasks(Tasks::Raw(body), ctx, can_suspend, 0);
             if let Err(Stop::Paused(p)) = &mut result {
                 // The selected target is already running. A single bounce needs no copy of its body.
-                if tail.remaining.len() > 0 && tail.body.is_none() {
+                if !tail.remaining.is_empty() && tail.body.is_none() {
                     tail.body = Some(Arc::from(tasks));
                 }
                 p.rest.push_back(Frame::TargetList(Box::new(tail)));
@@ -665,7 +1063,7 @@ impl BattleWorld {
         }
     }
 
-    pub(super) fn run_tasks(
+    pub(in crate::vm) fn run_tasks(
         &mut self,
         tasks: Tasks<'_>,
         ctx: &mut ExecutionContext,
@@ -706,12 +1104,10 @@ impl BattleWorld {
             *self.task_path.last_mut().unwrap() = offset + i;
             let mut result = match tasks {
                 Tasks::Raw(raw) if self.oracle.v2_modifier_oracle_enabled && i + 1 < count => {
-                    self.run_hinted_task(&raw[i], &raw[i + 1..], ctx)
+                    self.run_hinted_task(&raw[i], &raw[i + 1..], ctx, can_suspend)
                 }
                 Tasks::Raw(raw) => self.run_task(&raw[i], ctx, can_suspend),
-                Tasks::Compiled(compiled) => {
-                    self.execute_compiled_task(&compiled[i], ctx, can_suspend)
-                }
+                Tasks::Compiled(compiled) => self.execute_compiled_task(&compiled[i], ctx, can_suspend),
             };
             if let Err(Stop::Paused(p)) = &mut result {
                 let rest = match tasks {

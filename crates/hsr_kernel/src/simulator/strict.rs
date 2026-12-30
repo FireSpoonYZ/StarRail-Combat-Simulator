@@ -137,7 +137,7 @@ pub enum Advance {
     Truncated,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 enum Phase {
     #[default]
     Start,
@@ -156,7 +156,7 @@ enum Phase {
     AfterTurn,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct StrictState {
     pub(crate) active: bool,
     pub(crate) draining: bool,
@@ -488,6 +488,12 @@ impl TurnSimulator {
                         .has_behavior_flag(&actor, "STAT_Crazy", None)
                     || !self.has_living_side(true);
                 if forced {
+                    // With no target, Automatic skips the action and AfterAction returns to Act forever.
+                    if self.world.scheduler.continuous_action_hold() && !self.has_living_side(true) {
+                        return Err(format!(
+                            "{actor}: unresolved continuous action after enemy clear"
+                        ));
+                    }
                     self.open_menu(Window::BeforeAction, &actor, Some(Automatic))?;
                 } else {
                     let window = if self.world.scheduler.continuous_action_hold() {
@@ -520,7 +526,7 @@ impl TurnSimulator {
                 }
             }
             EndTurn => {
-                self.strict.draining = self.begin_turn_end(&actor)?;
+                self.strict.draining = self.begin_turn_end(&actor, true)?;
                 self.strict.phase = ResetTurn;
             }
             ResetTurn => {
@@ -615,7 +621,7 @@ impl TurnSimulator {
                 return Err(Reject::Illegal(format!("skill mapping changed to {key}")));
             }
             self.check_cast(actor, *kind, &key, &ability, targets)?;
-            if receipt.confirmation.is_none()
+            if anchor.window != Window::Confirm
                 && (*kind != ActionKind::Ultimate || self.is_event_selection(actor))
             {
                 if let Some((_, step)) = &mut self.strict.insert_source {
@@ -629,7 +635,7 @@ impl TurnSimulator {
             }
             receipt.energy_before = self.world.get_entity(actor).map(|e| e.energy);
             self.strict.receipt = Some(Box::new(receipt));
-            let result = if confirmation.is_some() {
+            let result = if anchor.window == Window::Confirm {
                 self.confirm_control_skill(actor, &key, &ability, targets)
             } else if self.is_event_selection(actor) {
                 self.submit_event_selection(actor, *kind, targets)
@@ -680,7 +686,11 @@ impl TurnSimulator {
         if &point.id != id {
             return Err(Reject::WrongAnchor);
         }
-        let result = if self.strict.enemy_target.is_some() {
+        let result = if self.strict.enemy_target.as_deref().is_some_and(EnemyTargetTail::is_selector) {
+            let index = self.world.resolve_random(id, choice).map_err(Reject::Illegal)?;
+            let tail = self.strict.enemy_target.take().unwrap();
+            self.resume_enemy_selector(*tail, index)
+        } else if self.strict.enemy_target.is_some() {
             let targets = self
                 .world
                 .resolve_enemy_target(id, choice)
@@ -693,7 +703,7 @@ impl TurnSimulator {
                 .skill
                 .take()
                 .ok_or_else(|| Reject::Gap("missing suspended skill".into()))?;
-            let result = self.world.resume_ability(&mut skill.ability, id, choice);
+            let result = self.world.resume_with_context(&mut skill.ability, id, choice);
             if skill.ability.is_some() {
                 self.strict.skill = Some(skill);
                 result.map_err(Reject::Illegal)?;

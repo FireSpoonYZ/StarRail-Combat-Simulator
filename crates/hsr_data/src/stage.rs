@@ -164,6 +164,7 @@ pub struct CompiledStageSpec {
     pub waves: Vec<CompiledWaveSpec>,
     pub battle_events: Vec<CompiledBattleEventSpec>,
     pub summon_monsters: FxHashMap<i64, CompiledMonsterSpec>,
+    pub monster_random_pools: std::collections::BTreeMap<i64, Value>,
     pub stage_affix_abilities: Vec<(String, Vec<f64>)>,
     pub challenge_mode: String,
     pub has_cycle_aha_extra_turn: bool,
@@ -1830,8 +1831,35 @@ fn collect_summons(
     elite_group: Option<i64>,
     prefer_infinite_elite: bool,
     registry: &mut FxHashMap<i64, CompiledMonsterSpec>,
+    pools: &mut std::collections::BTreeMap<i64, Value>,
 ) -> io::Result<()> {
     let mut cand_sids = monster.summon_ids.clone();
+    // Pool choices are summon blueprints, not fixed SummonID01/02 slots.
+    for (key, value) in &monster.custom_values {
+        if !key.ends_with("RandomPoolID") {
+            continue;
+        }
+        let id = unwrap_excel_i64(Some(value), 0);
+        if let std::collections::btree_map::Entry::Vacant(entry) = pools.entry(id) {
+            let rows = tables.read_excel_rows("MonsterRandomPool.json")?;
+            let row = rows.iter().find(|r| r["RandomPoolID"] == id)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("missing monster pool {id}")))?;
+            entry.insert(row.clone());
+        }
+        for field in ["ElitePool", "MinionPool"] {
+            if let Some(ids) = pools[&id][field].as_array() {
+                for mid in ids {
+                    let mid = mid.as_i64().filter(|&n| n > 0).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, format!("invalid {field} in monster pool {id}"))
+                    })?;
+                    if !tables.monster_rows().is_some_and(|m| m.contains_key(&mid)) {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unknown monster {mid} in pool {id}")));
+                    }
+                    cand_sids.push(mid);
+                }
+            }
+        }
+    }
     for v in monster.custom_values.values() {
         if let Some(sid) = v.as_i64() {
             if tables
@@ -1868,6 +1896,7 @@ fn collect_summons(
                 elite_group,
                 prefer_infinite_elite,
                 registry,
+                pools,
             )?;
         }
     }
@@ -2262,6 +2291,7 @@ pub fn load_stage(
 
     let mut waves = Vec::new();
     let mut summon_monsters = FxHashMap::default();
+    let mut monster_random_pools = std::collections::BTreeMap::new();
 
     let inf_group = stage_infinite_group_id
         .and_then(|gid| tables.infinite_groups.as_ref().unwrap().get(&gid).cloned());
@@ -2326,6 +2356,7 @@ pub fn load_stage(
                         Some(mg_eg_id),
                         true,
                         &mut wave_summons,
+                        &mut monster_random_pools,
                     )?;
                     all_compiled.push(cm);
                 }
@@ -2403,6 +2434,7 @@ pub fn load_stage(
                     Some(default_elite_group),
                     false,
                     &mut wave_summons,
+                    &mut monster_random_pools,
                 )?;
                 compiled_monsters.push(cm);
             }
@@ -2476,6 +2508,7 @@ pub fn load_stage(
         waves,
         battle_events: compiled_bes,
         summon_monsters,
+        monster_random_pools,
         stage_affix_abilities,
         challenge_mode,
         has_cycle_aha_extra_turn,
@@ -2612,6 +2645,9 @@ pub fn compile_monster_ai_json(
         } else {
             sk.damage_type.is_some()
         };
+        let plain_friend_select = config["UseType"] == "SelectEntity"
+            && config["TargetInfo"] == json!({"TargetType":"FriendSelect"})
+            && config.get("ComplexSkillAI").is_none();
         skills_out.insert(
             sk_key.to_owned(),
             json!({
@@ -2624,9 +2660,8 @@ pub fn compile_monster_ai_json(
                 "allow_enemy_servant": config["TargetInfo"]["AllowEnemyServant"].as_str().unwrap_or_default(),
                 "complex_skill_ai": config.get("ComplexSkillAI"),
                 "verified_hp_shield_ai": verified_hp_shield_ai(tables, config)?,
-                "friend_select_caster": config["UseType"] == "SelectEntity"
-                    && config["TargetInfo"] == json!({"TargetType":"FriendSelect"})
-                    && tinfo == "Caster" && config.get("ComplexSkillAI").is_none(),
+                "plain_friend_select": plain_friend_select,
+                "friend_select_caster": plain_friend_select && tinfo == "Caster",
                 "is_passive": sk.is_passive,
                 "has_damage": has_dmg,
                 "sp_hit_base": sk.sp_hit_base,
@@ -3400,6 +3435,7 @@ mod tests {
             "Monster_W5_Gluttony_01_Skill022_Phase01"
         );
         assert_eq!(charge["skill_target_type"], "FriendSelect");
+        assert_eq!(charge["plain_friend_select"], true);
         assert_eq!(charge["friend_select_caster"], true);
         assert_eq!(charge["skill_id"], 503501212);
         assert_eq!(charge["delay_ratio"], 1.0);

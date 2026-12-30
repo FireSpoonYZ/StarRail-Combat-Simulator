@@ -238,11 +238,15 @@ impl TargetWorld for BattleWorld {
         self.read_property(entity_id, prop_name)
     }
 
+    fn random_enemy_alias(&self, ctx: &ExecutionContext, pool: Vec<String>) -> Vec<String> {
+        self.pick_random_enemy_alias(ctx, pool, false).unwrap_or_default()
+    }
+
     fn shuffle_targets(&self, ctx: &ExecutionContext, pool: &mut Vec<String>) -> bool {
         if self.free_run_rng_seed.is_none() {
             return false;
         }
-        if self.sample_targets(ctx, crate::vm::random::RandomKind::TargetShuffle, pool, usize::MAX).is_err() {
+        if self.sample_targets(ctx, pool).is_err() {
             // TargetWorld cannot return errors; the world retains the first random gap.
             pool.clear();
         }
@@ -522,6 +526,14 @@ impl PredicateWorld for BattleWorld {
             return Ok(None);
         }
         self.pick_random_chance(ctx, spec, false)
+    }
+
+    fn expected_crit_gap(&self, ctx: &ExecutionContext) -> String {
+        self.random_gap(
+            ctx,
+            crate::vm::random::RandomKind::Crit,
+            "IsCrit on expected damage requires native replay",
+        )
     }
 
     fn eval_random_chance(&self, ctx: &ExecutionContext, chance: f64) -> Option<bool> {

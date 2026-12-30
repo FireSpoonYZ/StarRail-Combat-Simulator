@@ -27,6 +27,27 @@ use crate::vm::target_alias::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
+use crate::vm::executor::{RunResult, Stop};
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub(in crate::vm) enum DynamicWrite {
+    Set(f64),
+    Add { delta: f64, lo: Option<f64>, hi: Option<f64> },
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(in crate::vm) struct DynamicTargets {
+    map: serde_json::Map<String, Value>,
+    key: i32,
+    write: DynamicWrite,
+    targets: Vec<String>,
+}
+
+impl DynamicTargets {
+    pub(in crate::vm) fn resume(self, world: &mut BattleWorld, ctx: &mut ExecutionContext) -> RunResult {
+        world.run_dynamic_targets(&self.map, ctx, self.key, self.write, self.targets, true)
+    }
+}
 
 impl BattleWorld {
     pub fn read_property(&self, entity_name: &str, prop_name: &str) -> f64 {
@@ -618,6 +639,18 @@ impl BattleWorld {
         kh: i32,
         val: f64,
     ) -> Result<(), String> {
+        self.run_dynamic_target(map, ctx, target_id, kh, val, false).map_err(Stop::error)
+    }
+
+    pub(in crate::vm) fn run_dynamic_target(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+        target_id: Option<&str>,
+        kh: i32,
+        val: f64,
+        can_suspend: bool,
+    ) -> RunResult {
         let target_id = target_id.unwrap_or(&ctx.caster_id);
         if target_id.is_empty() {
             return Ok(());
@@ -686,7 +719,7 @@ impl BattleWorld {
                     ),
                 );
             }
-            self.check_dynamic_value_changes(None, Some(uid), kh, old_val, val)
+            self.run_dynamic_changes(None, Some(uid), kh, old_val, val, can_suspend)
         } else {
             let eff_ab = if !ctx.ability_name.is_empty() {
                 ctx.ability_name.as_str()
@@ -704,7 +737,7 @@ impl BattleWorld {
                     .or_else(|| self.entity_dynamics.get_str(target_id, kh))
                     .unwrap_or(0.0);
                 self.set_equip_dynamic(target_id.to_string(), eff_ab.to_owned(), kh, val);
-                return self.check_dynamic_value_changes(Some(target_id), None, kh, old_val, val);
+                return self.run_dynamic_changes(Some(target_id), None, kh, old_val, val, can_suspend);
             }
             if !eff_ab.is_empty() {
                 // Probe immutably: even a failed get_mut would detach the fork's whole index.
@@ -733,11 +766,11 @@ impl BattleWorld {
                         );
                     }
                     if target_id == "__LEVEL__" {
-                        return self.check_dynamic_value_changes(Some(target_id), None, kh, old_val, val);
+                        return self.run_dynamic_changes(Some(target_id), None, kh, old_val, val, can_suspend);
                     }
                 }
             }
-            self.set_entity_dynamic_and_notify(target_id, kh, val)
+            self.run_entity_dynamic(target_id, kh, val, can_suspend)
         }
     }
 
@@ -749,6 +782,17 @@ impl BattleWorld {
         kh: i32,
         val: f64,
     ) -> Result<(), String> {
+        self.run_dynamic_scoped(map, ctx, kh, val, false).map_err(Stop::error)
+    }
+
+    pub(in crate::vm) fn run_dynamic_scoped(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+        kh: i32,
+        val: f64,
+        can_suspend: bool,
+    ) -> RunResult {
         let scope = map.get("ContextScope").and_then(Value::as_str).unwrap_or("");
         if scope == "ContextTaskTemplate"
             || (scope.is_empty()
@@ -789,15 +833,92 @@ impl BattleWorld {
             return Ok(());
         }
         if scope.is_empty() && !map.contains_key("TargetType") {
-            return self.write_dynamic_to_target(map, ctx, None, kh, val);
+            let mut result = self.run_dynamic_target(map, ctx, None, kh, val, can_suspend);
+            if let Err(Stop::Paused(p)) = &mut result { p.push_parent(ctx); }
+            return result;
         }
         let targets = self.dyn_scope_entities(map, ctx);
-        for tid in targets {
-            self.write_dynamic_to_target(map, ctx, Some(&tid), kh, val)?;
+        self.run_dynamic_targets(map, ctx, kh, DynamicWrite::Set(val), targets, can_suspend)
+    }
+
+    pub(in crate::vm) fn run_dynamic_targets(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+        kh: i32,
+        write: DynamicWrite,
+        targets: Vec<String>,
+        can_suspend: bool,
+    ) -> RunResult {
+        let scope = map.get("ContextScope").and_then(Value::as_str).unwrap_or("");
+        let mut targets = targets.into_iter();
+        while let Some(tid) = targets.next() {
+            let value = match write {
+                DynamicWrite::Set(value) => value,
+                DynamicWrite::Add { delta, lo, hi } => {
+                    let mod_cur = if let Some(uid) = ctx.modifier_uid {
+                        if scope == "Modifier" || scope == "ContextModifier" {
+                            self.modifier_engine
+                                .get_modifier(uid)
+                                .and_then(|m| m.dynamic_values.get(&kh).copied())
+                        } else if !matches!(
+                            scope,
+                            "ContextCaster" | "SummonerEntity" | "TargetEntity"
+                        ) {
+                            self.modifier_engine.get_modifier(uid).and_then(|m| {
+                                let owner_ok = !map.contains_key("TargetType") || tid == m.owner_id;
+                                let belongs = owner_ok
+                                    && (m.dynamic_values.contains_key(&kh)
+                                        || self
+                                            .bundle
+                                            .lookup_modifier(&m.name, &m.ability_name)
+                                            .is_some_and(|def| def.dynamic_float_keys.contains(&kh)));
+                                if belongs {
+                                    m.dynamic_values.get(&kh).copied()
+                                } else {
+                                    None
+                                }
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    // A new target must not inherit the previous target's just-written counter.
+                    let cur = mod_cur
+                        .or_else(|| self.entity_dynamics.get_str(&tid, kh))
+                        .unwrap_or_else(|| {
+                            if tid != ctx.caster_id && (map.contains_key("TargetType") || scope == "TargetEntity") {
+                                self.get_equip_dynamic(&tid, &ctx.ability_name, kh).unwrap_or_default()
+                            } else {
+                                self.resolve_hash_value(kh, ctx)
+                            }
+                        });
+                    let mut nxt = cur + delta;
+                    if let Some(mv) = lo {
+                        nxt = nxt.max(mv);
+                    }
+                    if let Some(mv) = hi {
+                        nxt = nxt.min(mv);
+                    }
+                    nxt
+                }
+            };
+            let mut result = self.run_dynamic_target(map, ctx, Some(&tid), kh, value, can_suspend);
+            if let Err(Stop::Paused(p)) = &mut result {
+                p.push_parent(ctx);
+                if targets.len() != 0 {
+                    p.push_dynamic_targets(DynamicTargets {
+                        map: map.clone(), key: kh, write, targets: targets.collect(),
+                    });
+                }
+                return result;
+            }
+            result?;
         }
         Ok(())
     }
-
 
     pub(crate) fn set_entity_dynamic_and_notify(
         &mut self,
@@ -805,6 +926,16 @@ impl BattleWorld {
         key_hash: i32,
         new_val: f64,
     ) -> Result<(), String> {
+        self.run_entity_dynamic(entity_id, key_hash, new_val, false).map_err(Stop::error)
+    }
+
+    pub(in crate::vm) fn run_entity_dynamic(
+        &mut self,
+        entity_id: &str,
+        key_hash: i32,
+        new_val: f64,
+        can_suspend: bool,
+    ) -> RunResult {
         let previous = self.entity_dynamics.insert_str(entity_id, key_hash, new_val);
         let old_val = previous.unwrap_or(0.0);
         if self.internal_trace.is_enabled() {
@@ -822,42 +953,34 @@ impl BattleWorld {
                 ),
             );
         }
-        self.check_dynamic_value_changes(Some(entity_id), None, key_hash, old_val, new_val)?;
-        for rule in hsr_data::character::DERIVED_ADDITIVE_DYNAMIC_RULES {
-            if !rule.propagate_at_runtime {
+        let mut result = self.run_dynamic_changes(Some(entity_id), None, key_hash, old_val, new_val, can_suspend);
+        if let Err(Stop::Paused(p)) = &mut result {
+            p.push_derived(entity_id, key_hash, new_val, 0);
+        }
+        result?;
+        self.run_derived(entity_id, key_hash, new_val, 0, can_suspend)
+    }
+
+    pub(in crate::vm) fn run_derived(
+        &mut self, entity_id: &str, key: i32, value: f64, start: usize, can_suspend: bool,
+    ) -> RunResult {
+        let rules = hsr_data::character::DERIVED_ADDITIVE_DYNAMIC_RULES;
+        for (index, rule) in rules.iter().enumerate().skip(start) {
+            if !rule.propagate_at_runtime { continue; }
+            let derived = if key == rule.bonus_hash {
+                let Some(base) = self.entity_dynamics.get_str(entity_id, rule.base_hash) else { continue };
+                base + value
+            } else if key == rule.base_hash {
+                value + self.entity_dynamics.get_str(entity_id, rule.bonus_hash).unwrap_or(0.0)
+            } else {
                 continue;
+            };
+            if self.entity_dynamics.get_str(entity_id, rule.derived_hash).is_none() { continue; }
+            let mut result = self.run_entity_dynamic(entity_id, rule.derived_hash, derived, can_suspend);
+            if let Err(Stop::Paused(p)) = &mut result {
+                p.push_derived(entity_id, key, value, index + 1);
             }
-            if key_hash == rule.bonus_hash {
-                if let Some(base) = self.entity_dynamics.get_str(entity_id, rule.base_hash) {
-                    if self
-                        .entity_dynamics
-                        .get_str(entity_id, rule.derived_hash)
-                        .is_some()
-                    {
-                        self.set_entity_dynamic_and_notify(
-                            entity_id,
-                            rule.derived_hash,
-                            base + new_val,
-                        )?;
-                    }
-                }
-            } else if key_hash == rule.base_hash {
-                if self
-                    .entity_dynamics
-                    .get_str(entity_id, rule.derived_hash)
-                    .is_some()
-                {
-                    let bonus = self
-                        .entity_dynamics
-                        .get_str(entity_id, rule.bonus_hash)
-                        .unwrap_or(0.0);
-                    self.set_entity_dynamic_and_notify(
-                        entity_id,
-                        rule.derived_hash,
-                        new_val + bonus,
-                    )?;
-                }
-            }
+            result?;
         }
         Ok(())
     }
@@ -917,11 +1040,12 @@ impl BattleWorld {
     }
 
 
-    pub(crate) fn exec_arm_set_dynamic_value_by_add_value(
+    pub(in crate::vm) fn exec_arm_set_dynamic_value_by_add_value(
         &mut self,
         map: &serde_json::Map<String, Value>,
         ctx: &mut ExecutionContext,
-    ) -> Result<(), String> {
+        can_suspend: bool,
+    ) -> RunResult {
         self.sync_views_fast();
         let kh = map
             .get("DynamicKey")
@@ -982,51 +1106,7 @@ impl BattleWorld {
             }
         } else {
             let targets = self.dyn_scope_entities(map, ctx);
-            for tid in targets {
-                let mod_cur = if let Some(uid) = ctx.modifier_uid {
-                    if scope == "Modifier" || scope == "ContextModifier" {
-                        self.modifier_engine
-                            .get_modifier(uid)
-                            .and_then(|m| m.dynamic_values.get(&kh).copied())
-                    } else if !matches!(
-                        scope,
-                        "ContextCaster" | "SummonerEntity" | "TargetEntity"
-                    ) {
-                        self.modifier_engine.get_modifier(uid).and_then(|m| {
-                            let owner_ok =
-                                !map.contains_key("TargetType") || tid == m.owner_id;
-                            let belongs = owner_ok
-                                && (m.dynamic_values.contains_key(&kh)
-                                    || self
-                                        .bundle
-                                        .lookup_modifier(&m.name, &m.ability_name)
-                                        .is_some_and(|def| {
-                                            def.dynamic_float_keys.contains(&kh)
-                                        }));
-                            if belongs {
-                                m.dynamic_values.get(&kh).copied()
-                            } else {
-                                None
-                            }
-                        })
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                let cur = mod_cur
-                    .or_else(|| self.entity_dynamics.get_str(&tid, kh))
-                    .unwrap_or_else(|| self.resolve_hash_value(kh, ctx));
-                let mut nxt = cur + delta;
-                if let Some(min_v) = lo {
-                    nxt = nxt.max(min_v);
-                }
-                if let Some(max_v) = hi {
-                    nxt = nxt.min(max_v);
-                }
-                self.write_dynamic_to_target(map, ctx, Some(&tid), kh, nxt)?;
-            }
+            self.run_dynamic_targets(map, ctx, kh, DynamicWrite::Add { delta, lo, hi }, targets, can_suspend)?;
         }
         Ok(())
     }

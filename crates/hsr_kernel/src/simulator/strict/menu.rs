@@ -106,13 +106,20 @@ impl TurnSimulator {
         };
         if window == Window::Confirm {
             self.offer(&mut menu, actor, ActionKind::Basic)?;
-            if menu.legal.len() != 1 {
+            let select_entity = menu.legal.first().is_some_and(|command| {
+                matches!(command, Command::Cast { skill_key, .. }
+                    if self.strict.use_types.get(actor).and_then(|types| types.get(skill_key))
+                        .is_some_and(|kind| kind == "SelectEntity"))
+            });
+            if !select_entity && menu.legal.len() != 1 {
                 return Err(format!(
                     "{actor}: expected exactly one mapped UseSkillOneMore button: {menu:?}"
                 ));
             }
-            menu.confirmation = menu.legal.pop();
-            menu.legal.push(Command::Confirm);
+            if !select_entity {
+                menu.confirmation = menu.legal.pop();
+                menu.legal.push(Command::Confirm);
+            }
         } else if wait.is_none() {
             if self.is_event_selection(actor) && !self.paused_insert_in_hold {
                 self.offer(
@@ -196,6 +203,9 @@ impl TurnSimulator {
             .map(String::as_str);
         match use_type {
             Some("AutoUse") => Ok(false),
+            Some("SelectEntity") if control == "ControlSkill01" && child.is_none() && !refresh
+                && self.skill_sets.get(actor).and_then(|ss| ss.skill_target_infos.get(key))
+                    .is_some_and(|info| matches!(info["TargetType"].as_str(), Some("EnemySelect" | "AllEnemy"))) => Ok(true),
             Some("UIButtonClick") if control == "ControlSkill01" && child.is_none() && !refresh
                 && self.skill_sets.get(actor).and_then(|ss| ss.skill_target_infos.get(key))
                     .is_some_and(|info| info["TargetType"] == "AllEnemy") => Ok(true),

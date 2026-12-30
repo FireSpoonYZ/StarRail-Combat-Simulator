@@ -7,7 +7,10 @@ description = "Pure Rust Honkai: Star Rail battle simulator micro-kernel and Con
 
 [dependencies]
 base64 = "0.22"
+ciborium = "0.2.2"
+ciborium-ll = "0.2.2"
 hsr_data = { path = "../hsr_data" }
 rustc-hash = "2.1"
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
+sha2 = "0.10"

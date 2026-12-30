@@ -17,7 +17,7 @@ use serde_json::Value;
 ///
 /// Cloning is a single atomic refcount bump; mutation lazily clones via
 /// `Arc::make_mut` only when shared.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Shared<T>(pub std::sync::Arc<T>);
 
 impl<T> Shared<T> {
@@ -91,7 +91,7 @@ pub(crate) fn resolve_custom_str(val: Option<&Value>, ctx: &ExecutionContext) ->
 }
 
 /// Recorded damage event emitted by `DamageByAttackProperty`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DamageEventRecord {
     pub av: f64,
     pub attacker_id: String,
@@ -106,7 +106,7 @@ pub struct DamageEventRecord {
 }
 
 /// Bound teammate assist skill registered by `CMFFNNENPNL`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BoundAssistSkill {
     pub provider_id: String,
     pub fake_skill_key: String,
@@ -133,7 +133,7 @@ pub struct PendingInsertAbility {
 }
 
 /// Queued `TurnInsertAction` (no `AbilityName` / `SkillIndex`, e.g. extra turn or `ControlSkill01/02/03`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PendingInsertAction {
     pub actor_id: String,
     pub name: String,
@@ -141,7 +141,9 @@ pub struct PendingInsertAction {
     pub category: ActionScheduleCategory,
     pub target_ids: Vec<String>,
     pub custom_tags: Vec<String>,
+    #[serde(with = "crate::vm::checkpoint_option")]
     pub active_predicate: Option<Value>,
+    #[serde(with = "crate::vm::checkpoint_option")]
     pub on_insert_abort: Option<Value>,
     pub pred_ctx: ExecutionContext,
     pub abort_on_wave_clear: bool,
@@ -153,7 +155,7 @@ pub struct PendingInsertAction {
     pub custom_strings: FxHashMap<String, String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ElationSkillSpec {
     pub sk_name: String,
     pub entry_ability: String,
@@ -165,7 +167,7 @@ pub struct ElationSkillSpec {
     pub has_static_8_1: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PendingElationUnit {
     pub tid: String,
     pub sk_name: String,
@@ -185,18 +187,19 @@ pub struct PendingElationStart {
     pub units: Vec<PendingElationUnit>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PendingInsertElationUnit {
     pub unit: PendingElationUnit,
     pub param_strings: Vec<String>,
     pub override_points: f64,
     pub abort_behavior_flags: Vec<String>,
+    #[serde(with = "crate::vm::checkpoint_option")]
     pub on_abort: Option<Value>,
     pub dynamic_values: FxHashMap<i32, f64>,
     pub pred_ctx: ExecutionContext,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct PendingElationEchoAdd {
     pub base: f64,
     pub mult: f64,
@@ -204,7 +207,7 @@ pub struct PendingElationEchoAdd {
     pub flag: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ScheduledPayload {
     Ultimate {
         actor_name: String,
@@ -219,6 +222,7 @@ pub(crate) enum ScheduledPayload {
         dynamic_values: FxHashMap<i32, f64>,
         custom_strings: FxHashMap<String, String>,
         abort_behavior_flags: Vec<String>,
+        #[serde(with = "crate::vm::checkpoint_option")]
         active_predicate: Option<Value>,
         pred_ctx: Option<ExecutionContext>,
     },
@@ -239,7 +243,7 @@ pub(crate) enum ScheduledPayload {
 }
 
 /// Deferred post-attack payload settled at `DamagePerformFinish` or top-level ability exit.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PendingAfterAttack {
     pub attacker_id: String,
     pub ability_name: String,
@@ -251,7 +255,7 @@ pub struct PendingAfterAttack {
 }
 
 /// Blueprint for in-combat enemy summoning (`RPG.GameCore.SummonMonster`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SummonMonsterBlueprint {
     pub monster_id: i32,
     pub monster_template_id: i32,
@@ -284,20 +288,21 @@ pub struct SummonMonsterBlueprint {
 }
 
 /// Skill metadata for a `DummyCharacter` / `BattleEvent` entity.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BattleEventSkillMeta {
     pub skill_id: i32,
     pub entry_ability: String,
     pub skill_type: String,
     pub attack_type: String,
     pub use_type: String,
+    #[serde(with = "crate::vm::checkpoint_option")]
     pub target_info: Option<Value>,
     pub always_auto_lock: bool,
     pub sp_need: f64,
 }
 
 /// Blueprint for dynamic in-combat BattleEvent creation (`RPG.GameCore.CreateBattleEvent`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BattleEventBlueprint {
     pub event_id: i32,
     pub event_sub_type: String,
@@ -321,7 +326,7 @@ pub struct BattleEventBlueprint {
 }
 
 /// Blueprint for dynamic in-combat Memosprite/Servant creation (`RPG.GameCore.CreateServant`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ServantBlueprint {
     pub servant_id: i32,
     pub name: String,
@@ -341,7 +346,7 @@ pub struct ServantBlueprint {
     pub is_player_controlled: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AvatarChangeBlueprint {
     pub avatar_id: i32,
     pub skill01_ability: String,
@@ -354,7 +359,7 @@ pub struct AvatarChangeBlueprint {
 
 /// Complete mutable battle state host implementing `TargetWorld`, `PredicateWorld`,
 /// and ConfigAbility `TaskExecutor`.
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct CommonSkillDef {
     pub skill_id: i32,
     pub skill_name: String,
@@ -377,7 +382,7 @@ type DynamicBuckets<Row> = Shared<FxHashMap<i32, Shared<Vec<Row>>>>;
 
 /// Hash-first dynamic value store: zero String allocation on `get_str` / `get_hash_entries`,
 /// while preserving `insert((String, i32), f64)` / `get(&(String, i32))` compatibility.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct EntityDynMap {
     // Frequent writes on a fork should not copy the whole dynamic-value index.
     shards: [DynamicBuckets<(String, f64)>; 16],
@@ -549,14 +554,14 @@ impl std::ops::Index<&(String, i32)> for EntityDynMap {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct EquipmentModifierParams {
     pub caster: String,
     pub ability: String,
     pub values: FxHashMap<i32, f64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BattleWorld {
     pub entities: Vec<Entity>,
     pub(crate) entity_views: Vec<TargetEntityView>,
@@ -575,6 +580,7 @@ pub struct BattleWorld {
     pub modifier_engine: ModifierEngine,
     pub sp: SkillPointManager,
     pub scheduler: ActionScheduler,
+    #[serde(skip)] // Rebind the prepared bundle, never its address-keyed caches.
     pub bundle: std::sync::Arc<CompiledAbilityBundle>,
 
     pub entity_dynamics: EntityDynMap,
@@ -669,6 +675,7 @@ pub struct BattleWorld {
     /// Per-entity bound auto-use common ultra skill names.
     pub auto_use_bound_ultra_skills: FxHashMap<String, FxHashSet<String>>,
     /// Per-entity auto-use entity ultra target spec (non-player entities).
+    #[serde(with = "crate::vm::checkpoint_option::targets")]
     pub auto_use_entity_ultra_skills: FxHashMap<String, Option<Value>>,
     /// Re-entrancy guard for `trigger_auto_use_ultra_skills`.
     pub in_auto_ultra: FxHashSet<String>,
@@ -736,6 +743,7 @@ pub struct BattleWorld {
     pub diag: crate::diag::BattleDiagState,
     /// Optional structured internal-state trace for official-vs-Rust differential
     /// verification. Disabled by default; independent of `diag.trace_enabled`.
+    #[serde(skip)]
     pub internal_trace: crate::internal_trace::InternalTrace,
     pub removed_from_formation: FxHashSet<String>,
 
@@ -808,7 +816,7 @@ pub struct BattleWorld {
     pub action_template_tags: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct VersusBarState {
     pub active: bool,
     pub locked: bool,
@@ -829,7 +837,7 @@ impl Default for VersusBarState {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub struct ContinuousSkillCap {
     /// Max chained `Skill` casts (including entry `Skill02` + repeated `Skill21`) in one hold.
     pub max_skills: Option<usize>,
@@ -838,7 +846,7 @@ pub struct ContinuousSkillCap {
     pub max_count_layers: Option<i32>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SkillPropertyOverride {
     pub skill_name: String,
     pub property_type: String,
@@ -1387,98 +1395,7 @@ impl BattleWorld {
         if main_id == target_id {
             return Ok(0.0);
         }
-        let should_fire_mortal = match self.get_entity(&main_id) {
-            Some(main_ent) if main_ent.current_hp > 0.0 => {
-                let old_hp = main_ent.current_hp;
-                let phase_floor = if is_nonlethal { old_hp.min(1.0) } else { 0.0 };
-                let locked_floor = main_ent.min_locked_hp_floor();
-                !is_nonlethal
-                    && phase_floor <= 0.0
-                    && locked_floor <= 0.0
-                    && main_ent.is_enemy
-                    && !main_ent.is_infinite_hp
-                    && loss > 0.0
-                    && old_hp > 0.0
-                    && old_hp - loss <= 0.0
-            }
-            Some(_) => return Ok(0.0),
-            None => false,
-        };
-        if should_fire_mortal {
-            let mut mortal_ctx = ExecutionContext::new(main_id.clone(), "");
-            mortal_ctx.param_entity_id = Some(attacker_id.to_string());
-            mortal_ctx.change_value = loss;
-            mortal_ctx.current_attack_type = attack_type.to_string();
-            mortal_ctx.param_flags.push("IsHPChangeByDamage".to_string());
-            self.dispatch_event("OnBeforeMortallyWonded", Some(&main_id), &mut mortal_ctx)?;
-        }
-        let mut became_dead = false;
-        let mut limbo_triggered = false;
-        let mut lock_hp_reached = false;
-        let mut actual_shared = 0.0;
-        if let Some(main_ent) = self.get_entity_mut(&main_id) {
-            if main_ent.current_hp <= 0.0 {
-                return Ok(0.0);
-            }
-            let was_alive = main_ent.current_hp > 0.0;
-            let old_hp = main_ent.current_hp;
-            let phase_floor = if is_nonlethal { old_hp.min(1.0) } else { 0.0 };
-            let locked_floor = main_ent.min_locked_hp_floor();
-            let mut eff_loss = loss;
-            if locked_floor > 0.0
-                && old_hp >= locked_floor - 1e-6
-                && old_hp - eff_loss < locked_floor - 1e-6
-            {
-                lock_hp_reached = true;
-                eff_loss = (old_hp - locked_floor).max(0.0);
-            }
-            if !is_nonlethal
-                && locked_floor <= 0.0
-                && phase_floor <= 0.0
-                && main_ent.is_enemy
-                && !main_ent.is_infinite_hp
-                && eff_loss > 0.0
-                && old_hp > 0.0
-                && old_hp - eff_loss <= 0.0
-                && main_ent.monster_phase.max(1) < main_ent.max_phase.max(1)
-            {
-                main_ent.vm_limbo_pending = true;
-                limbo_triggered = true;
-            }
-            let floor = locked_floor.max(phase_floor);
-            main_ent.current_hp = (old_hp - eff_loss).max(floor);
-            actual_shared = (old_hp - main_ent.current_hp).max(0.0);
-            if was_alive
-                && main_ent.current_hp <= 0.0
-                && !main_ent.is_infinite_hp
-                && !main_ent.vm_limbo_pending
-            {
-                became_dead = true;
-            }
-        }
-        if lock_hp_reached {
-            let mut lock_ctx = ExecutionContext::new(main_id.clone(), "");
-            lock_ctx.param_entity_id = Some(main_id.clone());
-            self.dispatch_event("OnLockHPThresholdReached", Some(&main_id), &mut lock_ctx)?;
-        }
-        self.sync_hp_shared_subtargets(&main_id);
-        if actual_shared > 0.0 {
-            self.emit_hp_change(&main_id, -actual_shared, Some(attacker_id), attack_type, true)?;
-        }
-        if became_dead {
-            if self.modifier_engine.has_behavior_flag(&main_id, "Deathrattle", None) {
-                if let Some(me) = self.get_entity_mut(&main_id) {
-                    me.in_deathrattle_limbo = true;
-                }
-            }
-            if !self.pending_dying_entities.iter().any(|(d, _)| d == &main_id) {
-                self.pending_dying_entities.push((main_id.clone(), attacker_id.to_string()));
-            }
-        }
-        if limbo_triggered {
-            self.trigger_or_defer_limbo(&main_id, attacker_id)?;
-        }
-        Ok(actual_shared)
+        self.apply_shared_loss(&main_id, loss, attacker_id, attack_type, is_nonlethal)
     }
 
     /// Mark entity scalar/flag state dirty so the next `sync_views_fast()` refreshes views.
@@ -1832,6 +1749,9 @@ impl BattleWorld {
                 v.formation_index = Some(idx as f64);
 
                 if !meta_unchanged {
+                    if v.base_weaknesses != e.base_weaknesses {
+                        v.base_weaknesses.clone_from(&e.base_weaknesses);
+                    }
                     if v.weaknesses != e.weaknesses {
                         v.weaknesses.clone_from(&e.weaknesses);
                     }
@@ -1929,6 +1849,7 @@ impl BattleWorld {
                     speed: cur_spd,
                     element: e.element.clone(),
                     weaknesses: e.weaknesses.clone(),
+                    base_weaknesses: e.base_weaknesses.clone(),
                     protected_weaknesses: e.protected_weaknesses.iter().cloned().collect(),
                     master_name: e.master_name.clone(),
                     summoner_name: e.master_name.clone(),

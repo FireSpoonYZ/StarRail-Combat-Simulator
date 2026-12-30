@@ -5,7 +5,7 @@ use super::{
     world::{BattleWorld, Shared},
 };
 use crate::damage::CritMode;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::VecDeque, sync::Arc};
@@ -44,6 +44,15 @@ pub struct RandomId {
 pub struct RandomCandidate {
     pub value: String,
     pub probability: f64,
+}
+
+/// A deterministic, eligible non-critical hit. `cursor` is the next draw, not a consumed one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZeroCrit {
+    pub id: RandomId,
+    pub cursor: u64,
+    pub rate: f64,
 }
 
 /// Inputs at an unresolved enemy selector, never a sampled event.
@@ -87,23 +96,69 @@ pub struct RandomPoint {
     pub candidates: Vec<RandomCandidate>,
 }
 
+/// The random variable is a slot, not a deduplicated entity ID.
+pub(crate) fn target_slot_values(pool: &[String]) -> impl ExactSizeIterator<Item = String> + '_ {
+    let mut seen = FxHashSet::default();
+    let repeated = pool.iter().any(|name| !seen.insert(name));
+    pool.iter().enumerate().map(move |(i, name)| {
+        if repeated {
+            format!("{i}:{name}")
+        } else {
+            name.clone()
+        }
+    })
+}
+
 pub(super) enum RetargetMatches {
     Ready(Vec<String>),
     Paused(RetargetDraw),
 }
 
-/// The selected prefix stays in the pool until every target is known.
-#[derive(Clone, Debug)]
+/// `next` counts the finalized prefix (limited selection) or suffix (full shuffle).
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct RetargetDraw {
     pool: Vec<String>,
     next: usize,
     cap: usize,
+    reverse: bool,
 }
 
 impl RetargetDraw {
-    pub(super) fn accept(&mut self, index: usize) {
-        self.pool[self.next..=self.next + index].rotate_right(1);
+    pub(in crate::vm) fn valid_checkpoint(&self, point: &RandomPoint) -> bool {
+        let len = self.pool.len();
+        if self.next >= self.cap || self.cap > len || len - self.next < 2
+            || (self.reverse && self.cap != len)
+        {
+            return false;
+        }
+        let live = if self.reverse { &self.pool[..len - self.next] } else { &self.pool[self.next..] };
+        let p = 1.0 / live.len() as f64;
+        live.len() == point.candidates.len()
+            && live.iter().zip(&point.candidates).all(|(name, c)| name == &c.value && c.probability == p)
+    }
+
+    pub(super) fn shuffle(pool: Vec<String>) -> Self {
+        let cap = pool.len();
+        Self {
+            pool,
+            next: 0,
+            cap,
+            reverse: true,
+        }
+    }
+
+    pub(super) fn accept(&mut self, index: usize) -> Result<(), String> {
+        let remaining = self.pool.len().saturating_sub(self.next);
+        if remaining < 2 || index >= remaining || self.next >= self.cap {
+            return Err("invalid retarget draw position".into());
+        }
+        if self.reverse {
+            self.pool.swap(remaining - 1, index);
+        } else {
+            self.pool[self.next..=self.next + index].rotate_right(1);
+        }
         self.next += 1;
+        Ok(())
     }
 }
 
@@ -115,6 +170,20 @@ pub enum RandomSource {
     RoundRobin,
 }
 
+/// Observed value in [min, max), not a finite probability distribution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContinuousSample {
+    pub min: f64,
+    pub max: f64,
+    pub value: f64,
+}
+
+impl ContinuousSample {
+    pub(crate) fn valid(&self) -> bool {
+        self.min.is_finite() && self.max.is_finite() && (self.min..self.max).contains(&self.value)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RandomEvent {
     pub id: RandomId,
@@ -122,22 +191,40 @@ pub struct RandomEvent {
     pub candidates: Vec<RandomCandidate>,
     pub selected: usize,
     pub source: RandomSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuous: Option<ContinuousSample>,
 }
 
-#[derive(Debug, Clone, Default)]
+impl RandomEvent {
+    /// A continuous sample has no discrete candidate to pin, weigh or branch on.
+    pub fn selected_candidate(&self) -> Option<&RandomCandidate> {
+        if self.continuous.is_some() {
+            None
+        } else {
+            self.candidates.get(self.selected)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct RandomState {
     events: super::history::History<RandomEvent>,
     // A fork detaches the touched turn's counters, not the immutable names and paths.
     counts: FxHashMap<i64, Shared<FxHashMap<Arc<RandomId>, u64>>>,
     forced: FxHashMap<RandomId, String>,
     script: Option<VecDeque<f64>>,
-    round_robin: Option<(String, usize)>,
+    round_robin: FxHashMap<String, usize>,
+    // All-caster rotation reads each caster's last committed bounce since activation.
+    round_robin_all_from: Option<usize>,
     controlled_history: bool,
     natural_only: bool,
     pause_configs: bool,
     pause_bounces: bool,
     pause_retargets: bool,
     pause_crits: bool,
+    expected_crit: bool,
+    audit_deterministic_crits: bool,
+    first_zero_crit: Option<Box<ZeroCrit>>,
     pause_random_chances: bool,
     pause_modifier_chances: bool,
     pause_enemy_targets: bool,
@@ -149,6 +236,48 @@ pub(crate) struct RandomState {
 }
 
 impl RandomState {
+    pub(crate) fn valid_checkpoint(&self) -> bool {
+        let n = self.events.len();
+        if self.round_robin_all_from.is_some_and(|start| start > n || !self.round_robin.is_empty())
+            || self.round_robin.values().any(|&i| i > n)
+            || self.script.as_ref().is_some_and(|rolls| self.rotating() || !self.forced.is_empty()
+                || rolls.iter().any(|r| !(0.0..1.0).contains(r)))
+            || self.forced.keys().any(|id| self.rounds_bounce(id))
+            || self.first_zero_crit.as_ref().is_some_and(|hit| !self.audit_deterministic_crits
+                || hit.cursor > n as u64 || !hit.rate.is_finite() || hit.rate > 0.0)
+        {
+            return false;
+        }
+        // Deterministic enemy selections also advance occurrence counters, but not the draw cursor.
+        let mut counts = FxHashMap::default();
+        let mut selections = self.target_selections.iter().peekable();
+        let mut record = |id: &RandomId| {
+            let mut key = id.clone();
+            let occurrence = std::mem::take(&mut key.occurrence);
+            let next = counts.entry(key).or_insert(0u64);
+            *next += 1;
+            occurrence == *next - 1
+        };
+        for (i, event) in self.events.iter().map(Some).chain([None]).enumerate() {
+            while let Some(t) = selections.next_if(|t| t.cursor == i as u64) {
+                if t.selected >= t.candidates.len() || !record(&t.id) { return false; }
+            }
+            if event.is_some_and(|e| e.cursor != i as u64 || self.forced.contains_key(&e.id) || !record(&e.id)) {
+                return false;
+            }
+        }
+        if selections.next().is_some() || self.counts.values().map(|turn| turn.len()).sum::<usize>() != counts.len()
+            || !counts.iter().all(|(id, count)| self.counts.get(&id.turn).and_then(|turn| turn.get(id)) == Some(count))
+        {
+            return false;
+        }
+        self.pending.as_ref().is_none_or(|point| {
+            let mut key = point.id.clone();
+            let occurrence = std::mem::take(&mut key.occurrence);
+            point.cursor == n as u64 && occurrence == counts.get(&key).copied().unwrap_or(0)
+        })
+    }
+
     fn record_occurrence(&mut self, mut id: RandomId) -> RandomId {
         let occurrence = std::mem::take(&mut id.occurrence);
         let turn = self.counts.entry(id.turn).or_default();
@@ -161,12 +290,56 @@ impl RandomState {
         id
     }
 
+    fn roll(
+        &mut self,
+        seed: u64,
+        cursor: u64,
+        id: &RandomId,
+    ) -> Result<(f64, RandomSource), String> {
+        if let Some(script) = &mut self.script {
+            let roll = script
+                .pop_front()
+                .ok_or_else(|| format!("random script exhausted: {id:?}"))?;
+            Ok((roll, RandomSource::Script))
+        } else {
+            Ok((sample(seed, cursor), RandomSource::Natural))
+        }
+    }
+
+    fn rotating(&self) -> bool {
+        self.round_robin_all_from.is_some() || !self.round_robin.is_empty()
+    }
+
     fn rounds_bounce(&self, id: &RandomId) -> bool {
         id.kind == RandomKind::Bounce
-            && self
-                .round_robin
-                .as_ref()
-                .is_some_and(|(actor, _)| actor == &id.actor)
+            && (self.round_robin_all_from.is_some() || self.round_robin.contains_key(&id.actor))
+    }
+
+    fn next_bounce(&self, point: &RandomPoint, since: usize) -> Result<usize, String> {
+        let pool = &point.candidates;
+        let last = self.events.iter_from(since).rev().find(|e| {
+            e.id.kind == RandomKind::Bounce
+                && e.id.actor == point.id.actor
+                && e.id.spawn == point.id.spawn
+        });
+        let start = if let Some(e) = last {
+            let previous = &e.selected_candidate().ok_or("invalid bounce history")?.value;
+            if let Some(i) = pool.iter().position(|c| c.value == *previous) {
+                i + 1
+            } else {
+                // If the last target left, its next surviving neighbour moves into its slot.
+                e.candidates[e.selected + 1..]
+                    .iter()
+                    .find_map(|next| pool.iter().position(|c| c.value == next.value))
+                    .unwrap_or(0)
+            }
+        } else {
+            0
+        };
+        (start..pool.len())
+            .chain(0..start)
+            .find(|&i| pool[i].probability > 0.0)
+            .ok_or_else(|| "bounce has no legal target".into())
     }
 }
 
@@ -464,7 +637,7 @@ impl BattleWorld {
     pub fn set_random_script(&mut self, rolls: Vec<f64>) -> Result<(), String> {
         let state = self.controllable_rng()?;
         if state.script.is_some()
-            || state.round_robin.is_some()
+            || state.rotating()
             || !state.forced.is_empty()
             || rolls.iter().any(|v| !(0.0..1.0).contains(v))
         {
@@ -486,30 +659,50 @@ impl BattleWorld {
             return Err(format!("unused random script values: {}", rest.len()));
         }
         state.script = None;
-        state.round_robin = None;
+        state.round_robin.clear();
+        state.round_robin_all_from = None;
         Ok(())
     }
 
     /// Only changes the selected index on the named actor's native bounce draws.
     pub fn round_robin_bounces(&mut self, actor: Option<String>) -> Result<(), String> {
-        if actor
-            .as_deref()
-            .is_some_and(|a| self.get_entity(a).is_none())
-        {
-            return Err("unknown bounce actor".into());
-        }
-        let state = self.controllable_rng()?;
-        if let Some(name) = &actor {
-            if state.script.is_some()
-                || state
-                    .forced
-                    .keys()
-                    .any(|id| id.kind == RandomKind::Bounce && &id.actor == name)
-            {
-                return Err("bounce control conflicts with active script or forced event".into());
+        self.round_robin_bounces_for(actor.as_slice())
+    }
+
+    /// Replace the entire rotation atomically; each caster starts at index zero.
+    pub fn round_robin_bounces_for(&mut self, actors: &[String]) -> Result<(), String> {
+        let mut rotations = FxHashMap::default();
+        for actor in actors {
+            if self.get_entity(actor).is_none() {
+                return Err(format!("unknown bounce actor: {actor}"));
+            }
+            if rotations.insert(actor.clone(), 0).is_some() {
+                return Err(format!("duplicate bounce actor: {actor}"));
             }
         }
-        state.round_robin = actor.map(|a| (a, 0));
+        self.set_bounce_rotation(rotations, false)
+    }
+
+    /// Include future casters without guessing a roster from the opening lineup.
+    pub fn round_robin_all_bounces(&mut self, enabled: bool) -> Result<(), String> {
+        self.set_bounce_rotation(FxHashMap::default(), enabled)
+    }
+
+    fn set_bounce_rotation(
+        &mut self,
+        rotations: FxHashMap<String, usize>,
+        all: bool,
+    ) -> Result<(), String> {
+        let state = self.controllable_rng()?;
+        if ((all || !rotations.is_empty()) && state.script.is_some())
+            || state.forced.keys().any(|id| {
+                id.kind == RandomKind::Bounce && (all || rotations.contains_key(&id.actor))
+            })
+        {
+            return Err("bounce control conflicts with active script or forced event".into());
+        }
+        state.round_robin_all_from = all.then_some(state.events.len());
+        state.round_robin = rotations;
         Ok(())
     }
 
@@ -529,7 +722,7 @@ impl BattleWorld {
             || state.pending.is_some()
             || !state.forced.is_empty()
             || state.script.is_some()
-            || state.round_robin.is_some()
+            || state.rotating()
             || state.controlled_history
         {
             return Err("verification requires an uncontrolled seeded world".into());
@@ -558,6 +751,27 @@ impl BattleWorld {
         Ok(())
     }
 
+    // This is a whole-run approximation, not a draw override that Finish can undo.
+    pub(crate) fn expect_ordinary_crits(&mut self) -> Result<(), String> {
+        let state = self.controllable_rng()?;
+        state.expected_crit = true;
+        state.controlled_history = true;
+        Ok(())
+    }
+
+    pub(crate) fn expects_ordinary_crits(&self) -> bool {
+        self.random.borrow().expected_crit
+    }
+
+    pub(crate) fn audit_deterministic_crits(&mut self) -> Result<(), String> {
+        self.controllable_rng()?.audit_deterministic_crits = true;
+        Ok(())
+    }
+
+    pub(crate) fn first_zero_crit(&self) -> Option<ZeroCrit> {
+        self.random.borrow().first_zero_crit.as_deref().cloned()
+    }
+
     pub fn pause_random_chances(&mut self, enabled: bool) -> Result<(), String> {
         self.controllable_rng()?.pause_random_chances = enabled;
         Ok(())
@@ -584,6 +798,7 @@ impl BattleWorld {
             RandomKind::Bounce
             | RandomKind::TargetShuffle
             | RandomKind::Retarget
+            | RandomKind::RandomSelectInTargetList
             | RandomKind::EnemyTarget => None,
             _ => target.or(ctx.modifier_owner_id.as_deref()),
         };
@@ -697,68 +912,58 @@ impl BattleWorld {
         else {
             return Err(gap("missing AddModifier caster or target"));
         };
+        // A self-applied empty marker (e.g. Sushang's Sword Stance roll) is not a debuff.
+        if target == ctx.caster_id && def.empty_marker && self.bundle.get_modifier_status_type(def).is_empty() {
+            return self.pick_chance(ctx, kind, Some(target), base, can_suspend);
+        }
         let flags = &def.behavior_flags;
-        let plain = flags.iter().all(|flag| {
-            matches!(
-                flag.as_str(),
-                "STAT_DefenceDown"
-                    | "STAT_DOT"
-                    | "STAT_DOT_Poison"
-                    | "STAT_DOT_Burn"
-                    | "CanBeAddedToServant"
-                    | "CanListenServantCallback"
-            )
-        });
-        let exact_flags = |expected: &[&str]| {
-            flags.len() == expected.len() && expected.iter().all(|&f| flags.contains(f))
-        };
-        // 4.8 GlobalModifier_Common_Specific:2792,5096. Taunt restricts targeting but is not STAT_CTRL.
-        let taunt = source.is_enemy
-            && exact_flags(&["Taunt", "RemoveWhenCasterDead", "RemoveWhenCasterUnstage"])
-            && def.target_select_restrict_type == "EnemySelect"
-            && def.target_select_restrict.as_ref()
-                == Some(&serde_json::json!({"$type":"RPG.GameCore.TargetAlias","Alias":"Caster"}));
-        let crazy = source.is_enemy
-            && exact_flags(&[
-                "STAT_Crazy",
-                "Crazy",
-                "STAT_CTRL",
-                "AvatarBreak",
-                "DispelPriorityHigh",
-            ])
-            && !self
-                .modifier_engine
-                .has_behavior_flag(target, "Endurance", None)
-            && !self
-                .modifier_engine
-                .has_behavior_flag(target, "EnduranceLogicOnly", None);
-        if source.is_enemy == owner.is_enemy
-            || source.is_battle_event
-            || owner.is_battle_event
-            || source.is_memosprite
-            || owner.is_memosprite
-            || self.bundle.get_modifier_status_type(def) != "Debuff"
+        let status = self.bundle.get_modifier_status_type(def);
+        let has = |flag| self.modifier_engine.has_behavior_flag(target, flag, None);
+        // GameCoreConstValue: immunity short-circuits before the status roll.
+        if (status == "Debuff" && (has("ImmuneDebuff") || has("Dodge")))
+            || (matches!(status, "Debuff" | "Buff" | "Other") && has("STAT_ResistAll"))
+            || (flags.contains("STAT_CTRL") && ["Endurance", "EnduranceLogicOnly", "EnduranceEnemyOnly",
+                "EnduranceEnemyLogicOnly", "STAT_ForceActionable"].into_iter().any(has))
+            || (flags.contains("STAT_DOT") && has("ImmuneDot"))
+            || (flags.contains("STAT_AttachWeakness") && has("MuteAttachWeakness"))
+            || (flags.contains("STAT_Knowledge") && has("STAT_ImmuneKnowledge"))
+        {
+            return Ok(Some(false));
+        }
+        // An explicit Chance may live on the effect carrier rather than its visible status.
+        let carrier = status.is_empty() && !def.callbacks_by_event.is_empty();
+        if (status != "Debuff" && !carrier)
+            || source.is_battle_event || owner.is_battle_event
             || def.dependency_on_add.is_some()
-            || !(plain || taunt || crazy)
-            || owner.debuff_resist.values().any(|&value| value != 0.0)
-            || self
-                .modifier_engine
-                .has_behavior_flag(target, "ImmuneDebuff", None)
-            || self
-                .modifier_engine
-                .has_event_listeners("OnModifierResist", Some(target))
-            || self
-                .modifier_engine
-                .has_event_listeners("OnListenModifierResist", None)
+            // Only a mechanical callback needs separate resisted and missed outcomes.
+            || [("OnModifierResist", Some(target)), ("OnListenModifierResist", None)]
+                .into_iter().any(|(event, owner)| {
+                    self.modifier_engine.any_event_callback(&self.bundle, event, owner, |cb| {
+                        cb.tasks.iter().any(|task| !task["$type"].as_str()
+                            .is_some_and(crate::vm::prunable::is_prunable_presentation_task))
+                    })
+                })
         {
             return Err(gap("unsupported AddModifier hit or resistance rule"));
+        }
+        let mut flag_res = 0.0_f64;
+        for flag in flags {
+            if let Some(&value) = owner.debuff_resist.get(flag.as_str()) {
+                if !value.is_finite() {
+                    return Err(gap("non-finite AddModifier hit or resistance stat"));
+                }
+                flag_res = flag_res.max(value.clamp(0.0, 1.0));
+            }
         }
         let ehr = self.calculate_entity_stat_ref(&ctx.caster_id, StatType::Ehr, false, None);
         let resistance = self.calculate_entity_stat_ref(target, StatType::EffectRes, false, None);
         if !ehr.is_finite() || !resistance.is_finite() {
             return Err(gap("non-finite AddModifier hit or resistance stat"));
         }
-        let chance = base * (1.0 + ehr) * (1.0 - resistance).max(0.0);
+        let chance = base
+            * (1.0 + ehr)
+            * (1.0 - resistance).max(0.0)
+            * (1.0 - flag_res).max(0.0);
         self.pick_chance(ctx, kind, Some(target), chance, can_suspend)
     }
 
@@ -774,6 +979,16 @@ impl BattleWorld {
             return Err(self.random_gap(ctx, kind, "unknown probability"));
         }
         if chance <= 0.0 || chance >= 1.0 {
+            if kind == RandomKind::Crit && chance <= 0.0 && self.random.borrow().audit_deterministic_crits
+                && self.random.borrow().first_zero_crit.is_none()
+            {
+                let hit = ZeroCrit {
+                    id: self.random_id(ctx, kind, target),
+                    cursor: self.random_cursor(),
+                    rate: chance,
+                };
+                self.random.borrow_mut().first_zero_crit = Some(Box::new(hit));
+            }
             return Ok(Some(chance >= 1.0));
         }
         let point = RandomPoint {
@@ -807,11 +1022,48 @@ impl BattleWorld {
         if tasks.len() != odds.len() || tasks.iter().any(|v| !v.is_array() && !v.is_object()) {
             return Err(self.random_gap(ctx, kind, "invalid TaskList or OddsList length"));
         }
+        if (task.get("RandomCount").is_some()
+            && self.random_number(ctx, kind, task.get("RandomCount"))? != 1.0)
+            || task.get("RandomMaskKey").is_some()
+            || task.get("ContinuousNotRepeat").is_some_and(|v| v != false)
+        {
+            return Err(self.random_gap(ctx, kind, "unsupported multiple or masked random draws"));
+        }
         let weights = odds
             .iter()
             .enumerate()
             .map(|(i, v)| Ok((i.to_string(), self.random_number(ctx, kind, Some(v))?)))
             .collect::<Result<Vec<_>, String>>()?;
+        // 4.8 wire 2204, 0x18EFDE340..367, 648..6F5: one roll in [0,sum),
+        // first *signed* cumulative weight above it. Only newly covered intervals win.
+        if weights.iter().any(|(_, w)| *w < 0.0) {
+            let total: f64 = weights.iter().map(|(_, w)| w).sum();
+            if !total.is_finite() || total <= 0.0 {
+                return Err(self.random_gap(
+                    ctx,
+                    kind,
+                    &format!("invalid random weights {weights:?}"),
+                ));
+            }
+            let mut covered = 0.0;
+            let mut cumulative = 0.0;
+            let candidates = weights
+                .into_iter()
+                .map(|(value, weight)| {
+                    cumulative += weight;
+                    let upper = cumulative.min(total).max(covered);
+                    let probability = (upper - covered) / total;
+                    covered = upper;
+                    RandomCandidate { value, probability }
+                })
+                .collect();
+            let point = RandomPoint {
+                id: self.random_id(ctx, kind, ctx.param_entity_id.as_deref()),
+                cursor: self.random_cursor(),
+                candidates,
+            };
+            return self.draw_or_pause(ctx, point, can_suspend);
+        }
         self.draw_weighted(ctx, kind, weights, can_suspend)
     }
 
@@ -826,6 +1078,7 @@ impl BattleWorld {
         if !total.is_finite() || total <= 0.0 || weights.iter().any(|(_, w)| *w < 0.0) {
             return Err(self.random_gap(ctx, kind, &format!("invalid random weights {weights:?}")));
         }
+        // Keep the existing dev-seed stream for deterministic nonnegative pools.
         if weights.iter().filter(|(_, w)| *w > 0.0).count() == 1 {
             return Ok(weights.iter().position(|(_, w)| *w > 0.0));
         }
@@ -843,6 +1096,79 @@ impl BattleWorld {
         self.draw_or_pause(ctx, point, can_suspend)
     }
 
+    /// System.Random.Next draws even for a one-slot range or target list.
+    pub(crate) fn pick_uniform_index(
+        &self,
+        ctx: &ExecutionContext,
+        kind: RandomKind,
+        values: impl ExactSizeIterator<Item = String>,
+        can_suspend: bool,
+    ) -> Result<Option<usize>, String> {
+        if values.len() == 0 {
+            return Err(self.random_gap(ctx, kind, "empty random index pool"));
+        }
+        let probability = 1.0 / values.len() as f64;
+        let point = RandomPoint {
+            id: self.random_id(ctx, kind, ctx.param_entity_id.as_deref()),
+            cursor: self.random_cursor(),
+            candidates: values
+                .map(|value| RandomCandidate { value, probability })
+                .collect(),
+        };
+        self.draw_or_pause(ctx, point, can_suspend)
+    }
+
+    pub(super) fn sample_continuous_range(
+        &self,
+        ctx: &ExecutionContext,
+        min: f64,
+        max: f64,
+    ) -> Result<f64, String> {
+        let kind = RandomKind::SetDynamicValueByRandom;
+        let id = self.random_id(ctx, kind, ctx.param_entity_id.as_deref());
+        if let Some(error) = self.random_error() {
+            return Err(error);
+        }
+        let seed = self.free_run_rng_seed.ok_or("unseeded random event")?;
+        let cursor = self.random_cursor();
+        if self.random.borrow().pause_configs {
+            return Err(self.random_gap(
+                ctx,
+                kind,
+                &format!("continuous range is not exactly enumerable: [{min}, {max})"),
+            ));
+        }
+        if self.random.borrow().forced.contains_key(&id) || self.random.borrow().pending.is_some() {
+            return Err(self.random_gap(ctx, kind, "cannot force or override a continuous sample"));
+        }
+        let span = max - min;
+        if !span.is_finite() || span <= 0.0 {
+            return Err(self.random_gap(ctx, kind, "invalid continuous random span"));
+        }
+        let mut state = self.random.borrow_mut();
+        let (roll, source) = state
+            .roll(seed, cursor, &id)
+            .map_err(|error| state.error.get_or_insert(error).clone())?;
+        // 4.8 0x18C9AE8E2 -> 0x18FB93B50. Rounding the sum in f64 may reach max.
+        let value = (min + roll * span).min(max.next_down());
+        let sample = ContinuousSample { min, max, value };
+        debug_assert!(sample.valid());
+        state.controlled_history |= source != RandomSource::Natural;
+        let id = state.record_occurrence(id);
+        state.events.push(RandomEvent {
+            id,
+            cursor,
+            candidates: vec![RandomCandidate {
+                value: value.to_string(),
+                probability: 0.0,
+            }],
+            selected: 0,
+            source,
+            continuous: Some(sample),
+        });
+        Ok(value)
+    }
+
     fn draw_or_pause(
         &self,
         ctx: &ExecutionContext,
@@ -851,16 +1177,17 @@ impl BattleWorld {
     ) -> Result<Option<usize>, String> {
         let kind = point.id.kind;
         let pause = match kind {
-            RandomKind::RandomConfig => self.random.borrow().pause_configs,
-            RandomKind::Bounce => self.random.borrow().pause_bounces,
-            RandomKind::Retarget | RandomKind::TargetShuffle => {
-                self.random.borrow().pause_retargets
+            RandomKind::RandomConfig | RandomKind::SetDynamicValueByRandom => {
+                self.random.borrow().pause_configs
             }
+            RandomKind::Bounce => self.random.borrow().pause_bounces,
+            RandomKind::Retarget
+            | RandomKind::TargetShuffle
+            | RandomKind::RandomSelectInTargetList => self.random.borrow().pause_retargets,
             RandomKind::Crit => self.random.borrow().pause_crits,
             RandomKind::ByRandomChance => self.random.borrow().pause_random_chances,
             RandomKind::ModifierChance => self.random.borrow().pause_modifier_chances,
             RandomKind::EnemyTarget => self.random.borrow().pause_enemy_targets,
-            _ => false,
         };
         if pause {
             if !can_suspend {
@@ -890,6 +1217,7 @@ impl BattleWorld {
             RandomKind::Retarget
         };
         let Some(max) = map.get("MaxNumber") else {
+            // Retain the old no-draw convention only for the already proven inert/commuting visits.
             if matched.len() > 1
                 && map
                     .get("TaskList")
@@ -900,6 +1228,16 @@ impl BattleWorld {
                             && !self.independent_marker_clear(map, tasks, ctx, &matched)
                     })
             {
+                // 4.8 wire 2336: absent MaxNumber is a negative sentinel (0x19F444979).
+                // 0x18F983D9B..3DF3 shuffles first and truncates only on a positive limit.
+                if map.get("$type").and_then(Value::as_str) == Some("RPG.GameCore.Retarget") {
+                    return self.draw_retarget(
+                        ctx,
+                        kind,
+                        RetargetDraw::shuffle(matched),
+                        can_suspend,
+                    );
+                }
                 return Err(self.random_gap(
                     ctx,
                     kind,
@@ -923,49 +1261,11 @@ impl BattleWorld {
                 return Ok(RetargetMatches::Ready(matched));
             }
         }
-        let alias = map
-            .get("TargetType")
-            .and_then(|t| t.as_str().or_else(|| t["Alias"].as_str()));
-        if cap > 0
-            && matched.len() > 1
-            && matches!(
-                alias,
-                Some("TauntOrRandomEnemy" | "TauntOrRandomEnemyWithoutServant")
-            )
-        {
-            // No evidence distinguishes uniform and aggro sampling for this alias. They
-            // coincide only without overrides and with equal positive live aggro.
-            let aggro = |name| {
-                self.calculate_entity_stat_ref(name, crate::status::StatType::Aggro, false, None)
-            };
-            let first = aggro(&matched[0]);
-            if !first.is_finite()
-                || first <= 0.0
-                || self.target_restricted(&ctx.caster_id)
-                || self.in_charm_action
-                || self.charm_target_override.is_some()
-                || self.charm_active_target.is_some()
-                || self.pending_charm_skill.is_some()
-                || !self.get_entity(&ctx.caster_id).is_some_and(|e| e.is_enemy)
-                || matched.iter().any(|name| {
-                    aggro(name) != first
-                        || self.target_restricted(name)
-                        || !self
-                            .get_entity(name)
-                            .is_some_and(|e| !e.is_enemy && !e.is_memosprite && !e.not_in_formation)
-                })
-            {
-                return Err(self.random_gap(
-                    ctx,
-                    kind,
-                    "unresolved TauntOrRandomEnemy override or aggro weights",
-                ));
-            }
-        }
         let draw = RetargetDraw {
+            cap: cap.min(matched.len()),
             pool: matched,
             next: 0,
-            cap,
+            reverse: false,
         };
         self.draw_retarget(
             ctx,
@@ -982,11 +1282,20 @@ impl BattleWorld {
         mut draw: RetargetDraw,
         can_suspend: bool,
     ) -> Result<RetargetMatches, String> {
-        if let Some(next) =
-            self.draw_target_range(ctx, kind, &mut draw.pool, draw.next..draw.cap, can_suspend)?
-        {
-            draw.next = next;
-            return Ok(RetargetMatches::Paused(draw));
+        // 4.8 0x19872C60B..6B4: TargetShuffle and uncapped Retarget each swap the
+        // random index with m-1, shrinking the live prefix without a final singleton roll.
+        while draw.next < draw.cap.min(draw.pool.len().saturating_sub(1)) {
+            let pool = if draw.reverse {
+                &draw.pool[..draw.pool.len() - draw.next]
+            } else {
+                &draw.pool[draw.next..]
+            };
+            let Some(index) =
+                self.pick_uniform_index(ctx, kind, pool.iter().cloned(), can_suspend)?
+            else {
+                return Ok(RetargetMatches::Paused(draw));
+            };
+            draw.accept(index)?;
         }
         draw.pool.truncate(draw.cap);
         Ok(RetargetMatches::Ready(draw.pool))
@@ -1258,37 +1567,19 @@ impl BattleWorld {
             })
     }
 
-    /// Draw successive positions without replacement, preserving the order of the remaining pool.
     pub(crate) fn sample_targets(
         &self,
         ctx: &ExecutionContext,
-        kind: RandomKind,
-        pool: &mut [String],
-        cap: usize,
+        pool: &mut Vec<String>,
     ) -> Result<(), String> {
-        self.draw_target_range(ctx, kind, pool, 0..cap, false)
-            .map(|_| ())
-    }
-
-    fn draw_target_range(
-        &self,
-        ctx: &ExecutionContext,
-        kind: RandomKind,
-        pool: &mut [String],
-        range: std::ops::Range<usize>,
-        can_suspend: bool,
-    ) -> Result<Option<usize>, String> {
-        for start in range.start..range.end.min(pool.len().saturating_sub(1)) {
-            let weights = pool[start..]
-                .iter()
-                .map(|name| (name.clone(), 1.0))
-                .collect();
-            let Some(index) = self.draw_weighted(ctx, kind, weights, can_suspend)? else {
-                return Ok(Some(start));
-            };
-            pool[start..=start + index].rotate_right(1);
-        }
-        Ok(None)
+        let draw = RetargetDraw::shuffle(std::mem::take(pool));
+        let RetargetMatches::Ready(shuffled) =
+            self.draw_retarget(ctx, RandomKind::TargetShuffle, draw, false)?
+        else {
+            return Err("unexpected synchronous target shuffle suspension".into());
+        };
+        *pool = shuffled;
+        Ok(())
     }
 
     pub(crate) fn resolve_enemy_target(
@@ -1340,24 +1631,37 @@ impl BattleWorld {
         {
             return Err("random choice conflicts with active controls".into());
         }
-        let (selected, source) =
-            if let Some(value) = choice.or(forced) {
-                (point.index(value)?, RandomSource::Forced)
-            } else if let Some((_, next)) = state.round_robin.as_mut().filter(|(actor, _)| {
-                point.id.kind == RandomKind::Bounce && actor == &point.id.actor
-            }) {
-                let index = *next % point.candidates.len();
-                *next += 1;
-                (index, RandomSource::RoundRobin)
+        let (selected, source) = if let Some(value) = choice.or(forced) {
+            (point.index(value)?, RandomSource::Forced)
+        } else if let Some(since) = state
+            .round_robin_all_from
+            .filter(|_| point.id.kind == RandomKind::Bounce)
+        {
+            (state.next_bounce(&point, since)?, RandomSource::RoundRobin)
+        } else if let Some(next) = state
+            .round_robin
+            .get_mut(&point.id.actor)
+            .filter(|_| point.id.kind == RandomKind::Bounce)
+        {
+            let index = *next % point.candidates.len();
+            *next += 1;
+            (index, RandomSource::RoundRobin)
+        } else {
+            let (roll, source) = state.roll(seed, point.cursor, &point.id)?;
+            let uniform = match point.id.kind {
+                RandomKind::SetDynamicValueByRandom
+                | RandomKind::RandomSelectInTargetList
+                | RandomKind::TargetShuffle
+                | RandomKind::Retarget => true,
+                RandomKind::EnemyTarget => point
+                    .candidates
+                    .windows(2)
+                    .all(|pair| pair[0].probability == pair[1].probability),
+                _ => false,
+            };
+            let selected = if uniform {
+                (roll * point.candidates.len() as f64) as usize
             } else {
-                let (roll, source) = if let Some(script) = &mut state.script {
-                    let roll = script
-                        .pop_front()
-                        .ok_or_else(|| format!("random script exhausted: {:?}", point.id))?;
-                    (roll, RandomSource::Script)
-                } else {
-                    (sample(seed, point.cursor), RandomSource::Natural)
-                };
                 let mut sum = 0.0;
                 let mut selected = 0;
                 for (i, candidate) in point.candidates.iter().enumerate() {
@@ -1370,8 +1674,10 @@ impl BattleWorld {
                         break;
                     }
                 }
-                (selected, source)
+                selected
             };
+            (selected, source)
+        };
         state.controlled_history |= source != RandomSource::Natural;
         state.forced.remove(&point.id);
         let id = state.record_occurrence(point.id);
@@ -1381,6 +1687,7 @@ impl BattleWorld {
             candidates: point.candidates,
             selected,
             source,
+            continuous: None,
         });
         Ok(selected)
     }
@@ -1396,12 +1703,15 @@ impl RandomPoint {
 }
 
 #[cfg(test)]
+mod rules_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::entity::{Entity, EntityId};
     use serde_json::json;
 
-    fn seeded() -> BattleWorld {
+    pub(super) fn seeded() -> BattleWorld {
         let mut world = BattleWorld::new();
         world.set_free_run_rng_seed(Some(71));
         world
@@ -1540,23 +1850,45 @@ mod tests {
             .unwrap()
             .debuff_resist
             .insert("STAT_DefenceDown".into(), 0.25);
-        assert!(run(&mut protected, &task)
-            .unwrap_err()
-            .contains("resistance rule"));
-        assert_eq!(protected.random_cursor(), 0);
-        for def in [
-            json!({"BehaviorFlagList":["ImmuneDebuff"]}),
-            json!({"_CallbackList":[{"Event":"OnListenModifierResist", "CallbackConfig":[{"$type":"RPG.GameCore.ModifyTeamBoostPoint", "AddValue":1}]}]}),
-        ] {
-            let mut protected = world.clone();
-            protected
-                .bundle_mut()
-                .load_global_modifier_value("guard", &def);
-            protected
-                .grant_modifier_simple("hero0", "hero0", "guard")
-                .unwrap();
-            assert!(run(&mut protected, &task).is_err());
-            assert_eq!(protected.random_cursor(), 0);
+        protected.pause_modifier_chances(true).unwrap();
+        assert!(protected
+            .pick_modifier_chance(&ctx, "hero0", "down", 1.0, true)
+            .unwrap()
+            .is_none());
+        let reduced = protected.pending_random().unwrap();
+        assert!((reduced.candidates[0].probability - 0.68 * 0.75).abs() < 1e-12);
+        let mut neg_resist = world.clone();
+        neg_resist
+            .get_entity_mut("hero0")
+            .unwrap()
+            .debuff_resist
+            .insert("STAT_DefenceDown".into(), -0.25);
+        run(&mut neg_resist, &task).unwrap();
+        assert!((neg_resist.random_events()[0].candidates[0].probability - 0.68).abs() < 1e-12);
+        let mut immune = world.clone();
+        immune.bundle_mut().load_global_modifier_value("guard", &json!({"BehaviorFlagList":["ImmuneDebuff"]}));
+        immune.grant_modifier_simple("hero0", "hero0", "guard").unwrap();
+        assert_eq!(immune.pick_modifier_chance(&ctx, "hero0", "down", 1.0, true), Ok(Some(false)));
+        assert_eq!(immune.random_cursor(), 0);
+        for event in ["OnModifierResist", "OnListenModifierResist"] {
+            let mut observed = world.clone();
+            let mut tasks = vec![json!({"$type":"RPG.GameCore.DebugLog", "Message":"_"})];
+            for name in ["trace", "effect"] {
+                observed.bundle_mut().load_global_modifier_value(name, &json!({
+                    "_CallbackList":[{"Event":event, "CallbackConfig":tasks}]
+                }));
+                observed.grant_modifier_simple("hero0", "hero0", name).unwrap();
+                let mut branch = observed.clone();
+                if name == "trace" {
+                    branch.pause_modifier_chances(true).unwrap();
+                    assert_eq!(branch.pick_modifier_chance(&ctx, "hero0", "down", 1.0, true), Ok(None));
+                    assert_eq!(branch.pending_random(), Some(point.clone()));
+                } else {
+                    assert!(run(&mut branch, &task).unwrap_err().contains("resistance rule"));
+                    assert_eq!(branch.random_cursor(), 0);
+                }
+                tasks.push(json!({"$type":"RPG.GameCore.ModifyTeamBoostPoint", "AddValue":1}));
+            }
         }
         let mut plain = task;
         plain.as_object_mut().unwrap().remove("Chance");
@@ -2160,8 +2492,20 @@ mod tests {
             resolve(&mut sim, &sk, &["other".into()]).unwrap(),
             ["other"]
         );
+        let mut plain = sk.clone();
+        plain.plain_friend_select = true;
+        let mut branch = sim.clone();
+        branch.world.set_random_script(vec![0.5]).unwrap();
+        assert_eq!(resolve(&mut branch, &plain, &[]).unwrap(), ["other"]);
+        assert_eq!(branch.world.random_events()[0].candidates.len(), 2);
+        branch.world.finish_random_controls().unwrap();
+        let mut restricted = sim.clone();
+        restricted.world.charm_target_override = Some("other".into());
+        assert!(resolve(&mut restricted, &plain, &["other".into()]).is_err());
+        assert_eq!(restricted.world.random_cursor(), 0);
         sim.world.get_entity_mut("other").unwrap().is_departed = true;
         assert!(resolve(&mut sim.clone(), &sk, &["other".into()]).is_err());
+        assert!(resolve(&mut sim.clone(), &plain, &["other".into()]).is_err());
         assert_eq!(resolve(&mut sim, &sk, &[]).unwrap(), ["actor"]);
         sk.friend_select_caster = false;
         assert!(resolve(&mut sim.clone(), &sk, &[]).is_err());
@@ -2345,7 +2689,112 @@ mod tests {
     }
 
     #[test]
-    fn uncapped_marker_clear_keeps_the_lifecycle_and_rejects_order_sensitive_visits() {
+    fn round_robin_bounces_keep_each_actor_and_fork_on_its_own_live_pool() {
+        let mut world = seeded();
+        for (i, actor) in ["one", "two"].into_iter().enumerate() {
+            world.add_entity(Entity::new(
+                EntityId(i as u32 + 1),
+                actor,
+                100.,
+                1000.,
+                false,
+            ));
+        }
+        world.pause_bounces(true).unwrap();
+        world
+            .round_robin_bounces_for(&["one".into(), "two".into()])
+            .unwrap();
+        let pause = |w: &BattleWorld, actor: &str, pool: &[&str]| {
+            let ctx = ExecutionContext::new(actor, "hit");
+            let choices = pool.iter().map(|&v| (v.to_owned(), 1.)).collect();
+            assert_eq!(
+                w.draw_weighted(&ctx, RandomKind::Bounce, choices, true),
+                Ok(None)
+            );
+            w.pending_random().unwrap().id
+        };
+        let first = pause(&world, "one", &["a", "b", "c"]);
+        assert_eq!(world.resolve_random(&first, None), Ok(0));
+        assert!(world
+            .round_robin_bounces_for(&["one".into(), "missing".into()])
+            .is_err());
+        let second = pause(&world, "two", &["b", "c"]);
+        assert!(world.resolve_random(&second, Some("c")).is_err());
+        let mut fork = world.clone();
+        for w in [&mut fork, &mut world] {
+            assert_eq!(w.resolve_random(&second, None), Ok(0));
+            for (actor, index) in [("one", 1), ("one", 0), ("two", 1)] {
+                let id = pause(w, actor, &["c", "a"]);
+                assert_eq!(w.resolve_random(&id, None), Ok(index));
+            }
+            assert!(w
+                .random_events()
+                .iter()
+                .all(|e| e.source == RandomSource::RoundRobin));
+        }
+        assert_eq!(fork.random_events(), world.random_events());
+        let id = pause(&world, "other", &["c", "a"]);
+        world.resolve_random(&id, None).unwrap();
+        assert_eq!(
+            world.random_events().last().unwrap().source,
+            RandomSource::Natural
+        );
+    }
+
+    #[test]
+    fn round_robin_all_uses_live_successors_and_leaves_other_draws_alone() {
+        let mut world = seeded();
+        let draw = |w: &BattleWorld, actor: &str, kind, pool: &[&str]| {
+            let weights = pool.iter().map(|&v| (v.to_owned(), 1.)).collect();
+            w.draw_weighted(&ExecutionContext::new(actor, "hit"), kind, weights, true)
+                .unwrap()
+                .unwrap()
+        };
+        world.round_robin_all_bounces(true).unwrap();
+        assert!(world.require_natural_rng().is_err());
+        assert!(world.set_random_script(vec![0.]).is_err());
+        let pool = &["a", "b", "c"];
+        assert_eq!(draw(&world, "one", RandomKind::Bounce, pool), 0);
+        let mut fork = world.clone();
+        for w in [&mut world, &mut fork] {
+            assert_eq!(draw(w, "late", RandomKind::Bounce, pool), 0);
+            assert_eq!(draw(w, "one", RandomKind::Bounce, &["b", "c"]), 0);
+            draw(w, "one", RandomKind::Retarget, pool);
+            assert_eq!(
+                w.random_events().last().unwrap().source,
+                RandomSource::Natural
+            );
+            assert_eq!(draw(w, "one", RandomKind::Bounce, pool), 2);
+            assert_eq!(draw(w, "one", RandomKind::Bounce, pool), 0);
+            assert_eq!(draw(w, "late", RandomKind::Bounce, pool), 1);
+            w.pause_bounces(true).unwrap();
+            let ctx = ExecutionContext::new("other", "hit");
+            let weights = vec![("x".into(), 0.), ("a".into(), 1.), ("b".into(), 1.)];
+            assert_eq!(
+                w.draw_weighted(&ctx, RandomKind::Bounce, weights, true),
+                Ok(None)
+            );
+            let id = w.pending_random().unwrap().id;
+            assert!(w.force_random(id.clone(), "b".into()).is_err());
+            assert!(w.resolve_random(&id, Some("b")).is_err());
+            assert_eq!(w.resolve_random(&id, None), Ok(1));
+            w.pause_bounces(false).unwrap();
+        }
+        assert_eq!(world.random_events(), fork.random_events());
+        world.round_robin_all_bounces(false).unwrap();
+        fork.finish_random_controls().unwrap();
+        for w in [&mut world, &mut fork] {
+            draw(w, "one", RandomKind::Bounce, pool);
+            assert_eq!(
+                w.random_events().last().unwrap().source,
+                RandomSource::Natural
+            );
+            assert!(w.require_natural_rng().is_err());
+        }
+    }
+
+    #[test]
+    fn uncapped_marker_clear_preserves_lifecycle_and_requires_a_draw_for_sensitive_visits() {
         let mut world = seeded();
         for (i, name) in ["actor", "first", "second"].into_iter().enumerate() {
             world.add_entity(Entity::new(
@@ -2366,7 +2815,9 @@ mod tests {
             w.execute_task(spec, &mut ExecutionContext::new("actor", "clear"))
         };
         let reject = |mut w: BattleWorld, spec: &Value| {
-            assert!(run(&mut w, spec).unwrap_err().contains("without MaxNumber"));
+            assert!(run(&mut w, spec)
+                .unwrap_err()
+                .contains("unsupported random continuation"));
             assert_eq!(w.random_cursor(), 0);
             assert!(w.pending_random().is_none());
         };
@@ -2468,7 +2919,7 @@ mod tests {
             ));
         }
         let task = json!({"$type":"RPG.GameCore.Retarget","ByRandom":true,"MaxNumber":1,
-            "TargetType":{"$type":"RPG.GameCore.TargetAlias","Alias":"TauntOrRandomEnemy"},
+            "TargetType":{"$type":"RPG.GameCore.TargetAlias","Alias":"AllEnemy"},
             "TaskList":[{"$type":"RPG.GameCore.AddModifier", "TargetType":{"Alias":"ParamEntity"}, "ModifierName":"chosen"}]});
         world
             .bundle_mut()
@@ -2487,13 +2938,6 @@ mod tests {
             .unwrap();
         world.pause_retargets(true).unwrap();
         assert!(world.require_natural_rng().is_err());
-        let mut unequal = world.clone();
-        unequal.get_entity_mut("second").unwrap().base_aggro = 300.0;
-        assert!(unequal
-            .execute_ability("visit", ctx.clone(), "OnStart")
-            .unwrap_err()
-            .contains("aggro weights"));
-        assert_eq!(unequal.random_cursor(), 0);
         let mut multi = task.clone();
         multi["MaxNumber"] = json!(2);
         let mut unsupported = world.clone();
@@ -2541,7 +2985,7 @@ mod tests {
     }
 
     #[test]
-    fn target_shuffle_is_without_replacement_and_unknown_order_is_not_a_draw() {
+    fn target_shuffle_swaps_from_the_tail_and_rejects_unsupported_sync_pauses() {
         use crate::vm::target_alias::resolve_target_type;
         let mut world = seeded();
         let mut ctx = ExecutionContext::new("actor", "test");
@@ -2564,17 +3008,18 @@ mod tests {
         world.set_random_script(vec![0.99, 0.0]).unwrap();
         assert_eq!(
             resolve_target_type(&world, Some(&seq), &ctx),
-            ["c", "a", "b"]
+            ["b", "a", "c"]
         );
         world.finish_random_controls().unwrap();
         assert_eq!(world.random_events()[1].candidates.len(), 2);
         assert_eq!(world.random_events()[1].candidates[1].probability, 0.5);
-        let unknown = json!({"$type":"RPG.GameCore.Retarget", "TargetType":{"Alias":"AllEnemy"}, "ByRandom":true,
+        let sweep = json!({"$type":"RPG.GameCore.Retarget", "TargetType":{"Alias":"AllEnemy"}, "ByRandom":true,
             "TaskList":[{"$type":"RPG.GameCore.DamageByAttackProperty"}]});
+        world.pause_retargets(true).unwrap();
         assert!(world
-            .execute_task(&unknown, &mut ctx)
+            .execute_task(&sweep, &mut ctx)
             .unwrap_err()
-            .contains("without MaxNumber"));
+            .contains("unsupported random continuation"));
         assert_eq!(world.random_cursor(), 2);
     }
 
@@ -2622,12 +3067,11 @@ mod tests {
         );
         let mut paused = world.clone();
         paused.pause_bounces(true).unwrap();
-        let mut input = ctx.clone();
-        input.template_param_targets = vec!["a".into(), "b".into(), "c".into()];
-        let selected = paused
-            .resolve_retarget_matches(bounce["TaskList"][0].as_object().unwrap(), &mut input, true)
+        paused.bundle_mut().load_ability_value("test", &json!({"OnStart":[task]}));
+        let continuation = paused
+            .execute_resumable_ability("test", ctx.clone(), "OnStart")
             .unwrap();
-        assert!(matches!(selected, RetargetMatches::Paused(_)));
+        assert!(continuation.is_some());
         assert_eq!(
             paused.pending_random().unwrap().candidates,
             first.candidates
@@ -2649,7 +3093,7 @@ mod tests {
         assert_eq!(world.damage_log.len(), 3);
     }
 
-    fn data_480(file: &str) -> Value {
+    pub(super) fn data_480(file: &str) -> Value {
         let base = std::env::var_os("HSR_AXIS_DATA")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {

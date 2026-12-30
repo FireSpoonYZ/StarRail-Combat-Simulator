@@ -114,6 +114,9 @@ pub struct DamageBreakdown {
     pub base_dmg: f64,
     pub crit_mult: f64,
     pub is_crit: bool,
+    /// A seeded exploration mean, not a sampled critical (or non-critical) hit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_crit_rate: Option<f64>,
     pub dmg_boost_mult: f64,
     pub def_mult: f64,
     pub res_mult: f64,
@@ -208,6 +211,7 @@ pub fn calculate_damage(inp: &DamageInput) -> DamageBreakdown {
             base_dmg,
             crit_mult: 1.0,
             is_crit: false,
+            expected_crit_rate: None,
             dmg_boost_mult: 1.0,
             def_mult: 1.0,
             res_mult: 1.0,
@@ -317,6 +321,7 @@ pub fn calculate_damage(inp: &DamageInput) -> DamageBreakdown {
         base_dmg,
         crit_mult,
         is_crit,
+        expected_crit_rate: None,
         dmg_boost_mult,
         def_mult,
         res_mult,

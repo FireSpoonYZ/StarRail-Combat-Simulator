@@ -11,7 +11,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Default, Deserialize)]
+mod selector;
+use selector::{DecisionTail, Selector};
+
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
 pub struct EnemySkillMeta {
     #[serde(default)]
     pub trigger_key: String,
@@ -28,11 +31,14 @@ pub struct EnemySkillMeta {
     #[serde(default)]
     pub allow_enemy_servant: String,
     #[serde(default)]
+    #[serde(with = "crate::vm::checkpoint_option")]
     pub complex_skill_ai: Option<Value>,
     #[serde(default)]
     pub verified_hp_shield_ai: bool,
     #[serde(default)]
     pub friend_select_caster: bool,
+    #[serde(default)]
+    pub plain_friend_select: bool,
     #[serde(default)]
     pub is_passive: bool,
     #[serde(default)]
@@ -49,7 +55,7 @@ fn default_equal_str() -> String {
     "Equal".to_string()
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
 pub struct EnemyUsabilityAxis {
     #[serde(default)]
     pub skill_name: String,
@@ -61,7 +67,7 @@ pub struct EnemyUsabilityAxis {
     pub check_score: f64,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
 pub struct EnemyAIDecision {
     #[serde(default)]
     pub decision_name: String,
@@ -101,7 +107,7 @@ impl EnemyAIDecision {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
 pub struct EnemyAISpec {
     #[serde(default = "default_one_i32")]
     pub initial_ai_flag: i32,
@@ -121,7 +127,7 @@ fn default_one_i32() -> i32 {
 
 /// Only the unexecuted tail of the current AI decision is known at an interrupt.
 /// A subsequent decision (including its target selection) runs after the window.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct EnemyTurnCursor {
     turn: i64,
     action_idx: usize,
@@ -131,23 +137,28 @@ struct EnemyTurnCursor {
     next_turn_one_more: bool,
 }
 
-/// The decision and sub-action number are committed, but no target or skill is consumed yet.
-#[derive(Debug, Clone)]
+/// A selector can suspend before UseSkill commits its sub-action number.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct EnemyTargetTail {
     actor: String,
-    key: String,
-    skill: EnemySkillMeta,
     cursor: EnemyTurnCursor,
+    draw: EnemyDraw,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+enum EnemyDraw {
+    UseSkill(String, EnemySkillMeta),
+    Selector(Box<DecisionTail>),
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct EnemySkillTail {
     cursor: EnemyTurnCursor,
     prev_sp_hit_base: f64,
     dmg_before: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct EnemyAIState {
     pub spec: Arc<EnemyAISpec>,
     pub phase: i32,
@@ -289,6 +300,46 @@ impl TurnSimulator {
         team
     }
 
+    fn candidate_overrides_enemy_select(&self, name: &str) -> bool {
+        let engine = &self.world.modifier_engine;
+        if engine.has_behavior_flag(name, "TauntForAutoLock", None)
+            || engine.has_behavior_flag(name, "Charm", None)
+        {
+            return true;
+        }
+        let mut seen_self_taunt = false;
+        for &uid in engine.owner_modifier_uids_slice(name, None) {
+            let Some(m) = engine.get_modifier(uid).filter(|m| !m.destroyed) else {
+                continue;
+            };
+            let Some(def) = self.world.bundle.lookup_instance_modifier(
+                m.def_id,
+                &m.name,
+                &m.reference_mod_name,
+                &m.ability_name,
+            ) else {
+                continue;
+            };
+            let has_restrict = def.target_select_restrict.is_some()
+                || !def.target_select_restrict_type.is_empty();
+            let has_taunt =
+                def.behavior_flags.contains("Taunt") || m.behavior_flags.contains("Taunt");
+            if !has_restrict && !has_taunt {
+                continue;
+            }
+            // A target's own EnemySelect TargetSelectRestrict (e.g. MCommon_CTRL_Taunt,
+            // DeadLock_Target) only constrains that target's own cast, not enemy aggro.
+            if def.target_select_restrict_type == "EnemySelect"
+                && def.target_select_restrict.is_some()
+            {
+                seen_self_taunt |= has_taunt;
+                continue;
+            }
+            return true;
+        }
+        engine.has_behavior_flag(name, "Taunt", None) && !seen_self_taunt
+    }
+
     pub(crate) fn resolve_enemy_skill_targets(
         &mut self,
         actor_name: &str,
@@ -337,6 +388,50 @@ impl TurnSimulator {
                     return Ok(Some(team));
                 }
                 if target_type == "FriendSelect" {
+                    // 4.8 UseSkill 0x18C0B8596..8648 and 0x18C0B86EA..882C: Next(0,Count)
+                    // over the selected list, or the legal same-team pool when no selector ran.
+                    if sk.plain_friend_select && sk.complex_skill_ai.is_none() {
+                        let pool = if ai_picked.is_empty() {
+                            &team[..]
+                        } else {
+                            ai_picked
+                        };
+                        let missing =
+                            if pool.is_empty() || pool.iter().any(|name| !team.contains(name)) {
+                                Some("empty or stale FriendSelect pool")
+                            } else if self.world.in_charm_action
+                                || self.world.charm_target_override.is_some()
+                                || self.world.charm_active_target.is_some()
+                                || self.world.pending_charm_skill.is_some()
+                                || self.world.target_restricted(actor_name)
+                                || pool.iter().any(|name| self.world.target_restricted(name))
+                            {
+                                Some("unresolved FriendSelect target override")
+                            } else {
+                                None
+                            };
+                        if let Some(reason) = missing {
+                            let candidates = self.world.target_candidates(&ctx, pool)?;
+                            return Err(self.world.unresolved_ai_target(
+                                &ctx,
+                                &sk.trigger_key,
+                                "UseSkill/FriendSelect",
+                                &Value::Null,
+                                candidates,
+                                reason,
+                            ));
+                        }
+                        if pool.len() == 1 {
+                            return Ok(Some(pool.to_vec()));
+                        }
+                        let index = self.world.pick_uniform_index(
+                            &ctx,
+                            RandomKind::EnemyTarget,
+                            pool.iter().cloned(),
+                            can_suspend,
+                        )?;
+                        return Ok(index.map(|i| vec![pool[i].clone()]));
+                    }
                     if ai_picked.len() == 1 && team.contains(&ai_picked[0]) {
                         return Ok(Some(ai_picked.to_vec()));
                     }
@@ -367,7 +462,7 @@ impl TurnSimulator {
                 if self.world.in_charm_action || self.world.charm_target_override.is_some()
                     || self.world.charm_active_target.is_some() || self.world.pending_charm_skill.is_some()
                     || self.world.target_restricted(actor_name)
-                    || living_allies.iter().any(|name| self.world.target_restricted(name))
+                    || living_allies.iter().any(|name| self.candidate_overrides_enemy_select(name))
                 {
                     return Err(gap("unresolved EnemySelect target override"));
                 }
@@ -579,18 +674,23 @@ impl TurnSimulator {
         };
         let st = obj.get("$type").and_then(Value::as_str).unwrap_or("");
         if seeded {
-            // MaxNumber, SortConfig, ComposeType, ModifierCaster, etc. change the selection rule.
-            let field = match st {
-                "RPG.GameCore.AIComposeSelector" => "SelectorList",
-                "RPG.GameCore.AITaskTargetTypeSelector" => "TargetType",
-                "RPG.GameCore.AIModifierNameSelector" => "ModifierName",
-                "RPG.GameCore.AIMonsterIDSelector" => "MonsterIDList",
-                "RPG.GameCore.AIMonsterRankSelector" => "PropertyStrategy",
+            // MaxNumber, SortConfig, etc. change sorting/truncation rules and stay rejected.
+            let allowed = match st {
+                "RPG.GameCore.AIComposeSelector" => ["SelectorList", "ComposeType"].as_slice(),
+                "RPG.GameCore.AITaskTargetTypeSelector" => ["TargetType"].as_slice(),
+                "RPG.GameCore.AIModifierNameSelector" => {
+                    ["ModifierName", "ModifierCaster", "RandomWhenEquals"].as_slice()
+                }
+                "RPG.GameCore.AIMonsterIDSelector" => ["MonsterIDList"].as_slice(),
+                "RPG.GameCore.AIMonsterRankSelector" => ["PropertyStrategy"].as_slice(),
                 _ => return Err(unsupported()),
             };
-            if obj.keys().any(|key| key != "$type" && key != field && key != "InverseResultFlag")
+            let required = allowed[0];
+            if obj
+                .keys()
+                .any(|key| key != "$type" && key != "InverseResultFlag" && !allowed.contains(&key.as_str()))
                 || obj.get("InverseResultFlag").is_some_and(|v| !v.is_boolean())
-                || !obj.contains_key(field)
+                || !obj.contains_key(required)
             {
                 return Err(unsupported());
             }
@@ -601,14 +701,38 @@ impl TurnSimulator {
             .unwrap_or(false);
         Ok(match st {
             "RPG.GameCore.AIComposeSelector" => {
-                let mut cur = pool.to_vec();
+                let compose = obj
+                    .get("ComposeType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("ByAnd");
+                if seeded
+                    && obj.contains_key("ComposeType")
+                    && !matches!(obj["ComposeType"].as_str(), Some("ByAnd" | "ByOr"))
+                {
+                    return Err(unsupported());
+                }
                 let list = obj.get("SelectorList").and_then(Value::as_array);
                 if seeded && list.is_none_or(Vec::is_empty) {
                     return Err(unsupported());
                 }
-                for sub in list.into_iter().flatten() {
-                    cur = self.apply_ai_skill_selector(&cur, sub, ai_ctx)?;
-                }
+                let cur = if compose == "ByOr" {
+                    let mut matched = FxHashSet::default();
+                    for sub in list.into_iter().flatten() {
+                        for cid in self.apply_ai_skill_selector(pool, sub, ai_ctx)? {
+                            matched.insert(cid);
+                        }
+                    }
+                    pool.iter()
+                        .filter(|cid| matched.contains(cid.as_str()))
+                        .cloned()
+                        .collect()
+                } else {
+                    let mut cur = pool.to_vec();
+                    for sub in list.into_iter().flatten() {
+                        cur = self.apply_ai_skill_selector(&cur, sub, ai_ctx)?;
+                    }
+                    cur
+                };
                 if inv {
                     let cur_set: FxHashSet<String> = cur.into_iter().collect();
                     pool.iter()
@@ -656,6 +780,21 @@ impl TurnSimulator {
                 matched
             }
             "RPG.GameCore.AIModifierNameSelector" => {
+                if seeded && obj.get("RandomWhenEquals").is_some_and(|v| !v.is_boolean()) {
+                    return Err(unsupported());
+                }
+                let caster_filter = match obj.get("ModifierCaster") {
+                    None => None,
+                    Some(mc)
+                        if mc.as_object().is_some_and(|o| o.len() == 2)
+                            && mc["$type"] == "RPG.GameCore.TargetAlias"
+                            && mc["Alias"] == "Caster" =>
+                    {
+                        Some(ai_ctx.caster_id.as_str())
+                    }
+                    Some(_) if seeded => return Err(unsupported()),
+                    Some(_) => None,
+                };
                 let mname = obj
                     .get("ModifierName")
                     .and_then(|v| v.get("Value").and_then(Value::as_str).or_else(|| v.as_str()))
@@ -665,7 +804,7 @@ impl TurnSimulator {
                 }
                 pool.iter()
                     .filter(|cid| {
-                        let has = self.world.modifier_engine.has_modifier(cid, mname, None);
+                        let has = self.world.modifier_engine.has_modifier(cid, mname, caster_filter);
                         if inv { !has } else { has }
                     })
                     .cloned()
@@ -730,10 +869,10 @@ impl TurnSimulator {
         next_turn_one_more: &mut bool,
         ai_flag_out: &mut i32,
         selected_targets: &mut FxHashMap<String, Vec<String>>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<Box<Selector>>, String> {
         if let Some(arr) = node.as_array() {
-            for item in arr {
-                self.eval_ai_root_task(
+            for (i, item) in arr.iter().enumerate() {
+                if let Some(mut pending) = self.eval_ai_root_task(
                     actor_name,
                     item,
                     skills_by_key,
@@ -743,12 +882,15 @@ impl TurnSimulator {
                     next_turn_one_more,
                     ai_flag_out,
                     selected_targets,
-                )?;
+                )? {
+                    pending.rest.extend_from_slice(&arr[i + 1..]);
+                    return Ok(Some(pending));
+                }
             }
-            return Ok(());
+            return Ok(None);
         }
         let Some(obj) = node.as_object() else {
-            return Ok(());
+            return Ok(None);
         };
         let nt = obj.get("$type").and_then(Value::as_str).unwrap_or("");
         match nt {
@@ -761,7 +903,7 @@ impl TurnSimulator {
             }
             "RPG.GameCore.SequenceConfig" => {
                 if let Some(tl) = obj.get("TaskList") {
-                    self.eval_ai_root_task(
+                    return self.eval_ai_root_task(
                         actor_name,
                         tl,
                         skills_by_key,
@@ -771,11 +913,20 @@ impl TurnSimulator {
                         next_turn_one_more,
                         ai_flag_out,
                         selected_targets,
-                    )?;
+                    );
                 }
             }
             "RPG.GameCore.PredicateTaskList" => {
                 let ok = match obj.get("Predicate") {
+                    Some(pred) if self.strict.active && self.world.free_run_rng_seed.is_some()
+                        && crate::vm::ir::pred_contains_random_chance(Some(pred)) =>
+                    {
+                        let mut tests = crate::vm::executor::PredicateCursor::new(pred);
+                        let Some(passed) = tests.eval(&self.world, ai_ctx, true)? else {
+                            return Ok(Some(Selector::predicate(tests, node)));
+                        };
+                        passed
+                    }
                     Some(pred) => self.ai_predicate(ai_ctx, pred)?,
                     None => true,
                 };
@@ -785,7 +936,7 @@ impl TurnSimulator {
                     obj.get("FailedTaskList")
                 };
                 if let Some(b) = branch {
-                    self.eval_ai_root_task(
+                    return self.eval_ai_root_task(
                         actor_name,
                         b,
                         skills_by_key,
@@ -795,7 +946,7 @@ impl TurnSimulator {
                         next_turn_one_more,
                         ai_flag_out,
                         selected_targets,
-                    )?;
+                    );
                 }
             }
             "RPG.GameCore.Retarget" => {
@@ -818,7 +969,7 @@ impl TurnSimulator {
                     obj.get("FailedTaskList")
                 };
                 if let Some(b) = branch {
-                    self.eval_ai_root_task(
+                    return self.eval_ai_root_task(
                         actor_name,
                         b,
                         skills_by_key,
@@ -828,7 +979,7 @@ impl TurnSimulator {
                         next_turn_one_more,
                         ai_flag_out,
                         selected_targets,
-                    )?;
+                    );
                 }
             }
             "RPG.GameCore.AddModifier" | "RPG.GameCore.RemoveModifier" => {
@@ -921,12 +1072,28 @@ impl TurnSimulator {
                             if let Some(skill) = skills_by_key.get(sk_name) {
                                 ctx.ability_name.clone_from(&skill.entry_ability);
                             }
+                            if seeded && !is_friend && self.shuffled_selector(sel) {
+                                let Some(skill) = skills_by_key.get(sk_name).filter(|skill| {
+                                    skill.skill_target_type == "EnemySelect"
+                                        || (skill.skill_target_type.is_empty() && skill.target_type == "EnemySelect")
+                                }) else {
+                                    return Err(self.world.random_gap(&ctx, RandomKind::EnemyTarget,
+                                        "unverified shuffled selector target type"));
+                                };
+                                if skill.entry_ability.is_empty() {
+                                    return Err(self.world.random_gap(&ctx, RandomKind::EnemyTarget,
+                                        "missing shuffled selector ability"));
+                                }
+                                return self.select_shuffled_target(sk_name, sel, cands, ctx, selected_targets);
+                            }
                             let filtered = self.apply_ai_skill_selector(&cands, sel, &ctx)?;
-                            if seeded && is_friend && filtered.len() != 1 {
+                            if seeded && is_friend && filtered.len() != 1 && (filtered.is_empty()
+                                || !skills_by_key.get(sk_name).is_some_and(|sk| sk.plain_friend_select))
+                            {
                                 let missing = if filtered.is_empty() {
                                     "empty eligible FriendSelect pool"
                                 } else {
-                                    "FriendSelect tie-breaking or distribution after AI filtering"
+                                    "unverified FriendSelect target restrictions"
                                 };
                                 let candidates = self.world.target_candidates(&ctx, &filtered)?;
                                 return Err(self.world.unresolved_ai_target(&ctx, sk_name,
@@ -940,7 +1107,16 @@ impl TurnSimulator {
                             return Err(self.world.random_gap(ai_ctx, RandomKind::EnemyTarget,
                                 &format!("unresolved SelectAISkillTarget {sk_name}: {selector}")));
                         }
-                        if !filtered.is_empty() {
+                        if seeded && is_friend {
+                            // 4.8 SelectAISkillTarget 0x18BDE6260..63FD appends unique IDs;
+                            // no RNG or choice until the actual UseSkill boundary.
+                            let pool = selected_targets.entry(sk_name.to_string()).or_default();
+                            for name in filtered {
+                                if !pool.contains(&name) {
+                                    pool.push(name);
+                                }
+                            }
+                        } else if !filtered.is_empty() {
                             selected_targets.insert(sk_name.to_string(), filtered);
                         }
                     }
@@ -952,7 +1128,7 @@ impl TurnSimulator {
             }
             _ => {}
         }
-        Ok(())
+        Ok(None)
     }
 
     pub(crate) fn enemy_sub_action_pending(&self, actor_name: &str) -> bool {
@@ -1142,7 +1318,7 @@ impl TurnSimulator {
             state.has_one_more = has_vm_om;
         }
 
-        let mut cursor = state
+        let cursor = state
             .cursor
             .take()
             .filter(|c| c.turn == self.world.current_turn_id)
@@ -1155,6 +1331,17 @@ impl TurnSimulator {
                 next_turn_one_more: state.has_one_more,
             });
 
+        self.run_enemy_actions(actor_name, state, cursor, turn_plan_idx)
+    }
+
+    fn run_enemy_actions(
+        &mut self,
+        actor_name: &str,
+        state: &mut EnemyAIState,
+        mut cursor: EnemyTurnCursor,
+        turn_plan_idx: Option<usize>,
+    ) -> Result<(), String> {
+        let h_aiflag = dotnet_hash("AIFlag");
         loop {
             let alive = self
                 .world
@@ -1359,80 +1546,21 @@ impl TurnSimulator {
                     ai_ctx.modifier_owner_id = Some(actor_name.to_string());
                     if has_dynamic_root {
                         state.ai_flag = prev_ai_flag;
-                        self.world
-                            .entity_dynamics
-                            .insert((actor_name.to_string(), h_aiflag), prev_ai_flag as f64);
-                        let mut dyn_skills = Vec::new();
-                        self.eval_ai_root_task(
-                            actor_name,
-                            &root_tasks_val,
-                            &state.spec.skills_by_key,
-                            &mut ai_ctx,
-                            &mut dyn_skills,
-                            &mut cursor.can_one_more,
-                            &mut cursor.next_turn_one_more,
-                            &mut state.ai_flag,
-                            &mut state.ai_selected_targets,
-                        )?;
-                        if !dyn_skills.is_empty() || self.world.free_run_rng_seed.is_some() {
-                            chosen_keys = dyn_skills;
-                        }
-                    } else {
-                        self.world
-                            .entity_dynamics
-                            .insert((actor_name.to_string(), h_aiflag), state.ai_flag as f64);
-                        if let Some(arr) = root_tasks_val.as_array() {
-                            for t in arr {
-                                let tt = t.get("$type").and_then(Value::as_str).unwrap_or("");
-                                if matches!(
-                                    tt,
-                                    "RPG.GameCore.AddModifier" | "RPG.GameCore.RemoveModifier"
-                                ) {
-                                    let mut dummy = Vec::new();
-                                    self.eval_ai_root_task(
-                                        actor_name,
-                                        t,
-                                        &state.spec.skills_by_key,
-                                        &mut ai_ctx,
-                                        &mut dummy,
-                                        &mut cursor.can_one_more,
-                                        &mut cursor.next_turn_one_more,
-                                        &mut state.ai_flag,
-                                        &mut state.ai_selected_targets,
-                                    )?;
-                                } else if matches!(
-                                    tt,
-                                    "RPG.GameCore.DefineDynamicValue"
-                                        | "RPG.GameCore.SetDynamicValue"
-                                ) {
-                                    let dk = t
-                                        .get("DynamicKey")
-                                        .and_then(|v| v.get("Value").and_then(Value::as_str))
-                                        .unwrap_or("");
-                                    if dk != "AIFlag" {
-                                        self.world.execute_task(t, &mut ai_ctx)?;
-                                    }
-                                } else if self.world.free_run_rng_seed.is_some()
-                                    && !matches!(tt, "RPG.GameCore.UseSkill" | "RPG.GameCore.UseSequencedSkill"
-                                        | "RPG.GameCore.SelectAISkillTarget") {
-                                    return Err(self.world.random_gap(&ai_ctx, RandomKind::EnemyTarget,
-                                        &format!("unsupported enemy AI task {tt}")));
-                                } else if tt == "RPG.GameCore.SelectAISkillTarget" {
-                                    let mut dummy = Vec::new();
-                                    self.eval_ai_root_task(
-                                        actor_name,
-                                        t,
-                                        &state.spec.skills_by_key,
-                                        &mut ai_ctx,
-                                        &mut dummy,
-                                        &mut cursor.can_one_more,
-                                        &mut cursor.next_turn_one_more,
-                                        &mut state.ai_flag,
-                                        &mut state.ai_selected_targets,
-                                    )?;
-                                }
-                            }
-                        }
+                    }
+                    self.world.entity_dynamics.insert(
+                        (actor_name.to_string(), h_aiflag), state.ai_flag as f64,
+                    );
+                    let mut keys = if has_dynamic_root { Vec::new() } else { std::mem::take(&mut chosen_keys) };
+                    if let Some(pending) = self.run_decision_tasks(
+                        actor_name, state, &mut cursor, &mut ai_ctx, &root_tasks_val,
+                        has_dynamic_root, &mut keys,
+                    )? {
+                        cursor.pending_skills = keys;
+                        self.pause_selector(actor_name, cursor, pending, ai_ctx, has_dynamic_root, dec.decision_name);
+                        return Ok(());
+                    }
+                    if !has_dynamic_root || !keys.is_empty() || self.world.free_run_rng_seed.is_some() {
+                        chosen_keys = keys;
                     }
                 }
                 if chosen_keys.is_empty() {
@@ -1488,9 +1616,8 @@ impl TurnSimulator {
             let Some(targets) = targets else {
                 self.strict.enemy_target = Some(Box::new(EnemyTargetTail {
                     actor: actor_name.into(),
-                    key: sk_key,
-                    skill: sk_meta,
                     cursor,
+                    draw: EnemyDraw::UseSkill(sk_key, sk_meta),
                 }));
                 return Ok(());
             };
@@ -1628,12 +1755,10 @@ impl TurnSimulator {
         tail: EnemyTargetTail,
         targets: Vec<String>,
     ) -> Result<(), String> {
-        let EnemyTargetTail {
-            actor,
-            key,
-            skill,
-            cursor,
-        } = tail;
+        let EnemyTargetTail { actor, cursor, draw } = tail;
+        let EnemyDraw::UseSkill(key, skill) = draw else {
+            return Err("expected a suspended UseSkill target".into());
+        };
         if let Some(cursor) = self.start_enemy_skill(&actor, key, skill, targets, cursor, None)? {
             self.resume_enemy_step(&actor, cursor)?;
         }

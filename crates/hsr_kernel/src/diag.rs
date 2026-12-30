@@ -31,6 +31,9 @@ pub struct DamageDiagRecord<S = String> {
     pub broken: f64,
     pub crit: f64,
     pub is_crit: bool,
+    /// If present, `is_crit` is not a draw result. Review this axis with native RNG.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_crit_rate: Option<f64>,
     pub is_dot: bool,
     pub toughness_damage: f64,
     pub final_dmg: f64,
@@ -67,6 +70,7 @@ impl<'a, S: From<&'a str>> From<&'a DamageEventRecord> for DamageDiagRecord<S> {
             broken: b.reduction_mult,
             crit: b.crit_mult,
             is_crit: b.is_crit,
+            expected_crit_rate: b.expected_crit_rate,
             is_dot: rec.is_dot,
             toughness_damage: rec.toughness_damage,
             final_dmg: b.final_damage,
@@ -110,7 +114,7 @@ pub fn sorted_unhandled_tasks(counts: &BTreeMap<String, usize>) -> Vec<(String, 
 }
 
 /// Diagnostic trace buffers for `BattleWorld` (all guarded by `trace_enabled` for zero-cost normal runs).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BattleDiagState {
     pub trace_enabled: bool,
     pub infinite_spawn_diag: Vec<(f64, String, usize, Vec<i32>)>,
@@ -139,6 +143,7 @@ mod tests {
                 base_dmg: 2000.0,
                 crit_mult: 2.5,
                 is_crit: true,
+                expected_crit_rate: None,
                 dmg_boost_mult: 1.8,
                 def_mult: 0.5,
                 res_mult: 1.0,

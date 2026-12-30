@@ -296,11 +296,12 @@ impl BattleWorld {
     }
 
 
-    pub(crate) fn exec_summon_monster(
+    pub(in crate::vm) fn exec_summon_monster(
         &mut self,
         map: &serde_json::Map<String, Value>,
         ctx: &mut ExecutionContext,
-    ) -> Result<(), String> {
+        can_suspend: bool,
+    ) -> crate::vm::executor::RunResult {
         const MAX_ENEMY_SLOTS: usize = 5;
         let Some(Value::Array(data_list)) = map.get("SummonMonsterDataList") else {
             return Ok(());
@@ -771,10 +772,12 @@ impl BattleWorld {
             let spawned_names: Vec<String> = spawned_entries.iter().map(|(n, _)| n.clone()).collect();
             self.named_targets_map
                 .insert("LastSummonMonsters".to_string(), spawned_names);
+            let mut steps = std::collections::VecDeque::new();
             for (sname, bp) in spawned_entries {
-                self.init_spawned_monster(&sname, &bp)?;
+                crate::vm::executor::InitStep::monster(&mut steps, &sname, &bp);
             }
-            self.sync_views();
+            steps.push_back(crate::vm::executor::InitStep::Sync);
+            return self.run_initialization(steps, can_suspend);
         }
         Ok(())
     }
@@ -895,133 +898,6 @@ impl BattleWorld {
         }
         self.init_spawned_monster(&summon_name, &bp)?;
         self.sync_views();
-        Ok(())
-    }
-
-    /// Initialize a newly spawned monster (OnListenCharacterCreate, halos, MaxHP sync,
-    /// AbilityList OnAdd, PassiveSkillInitiate / passive_start_abilities OnStart,
-    /// and Monster_Common_PassiveSkill_StanceBreak_Action).
-    pub fn init_spawned_monster(
-        &mut self,
-        sname: &str,
-        bp: &SummonMonsterBlueprint,
-    ) -> Result<(), String> {
-        self.init_spawned_monster_with_create(sname, bp, true)
-    }
-
-    pub fn init_spawned_monster_with_create(
-        &mut self,
-        sname: &str,
-        bp: &SummonMonsterBlueprint,
-        dispatch_create: bool,
-    ) -> Result<(), String> {
-        if dispatch_create {
-            let pre_max_hp = self.calculate_entity_stat(sname, StatType::MaxHpPercent, false, None);
-            let mut create_ctx = ExecutionContext::new(sname, "");
-            create_ctx.param_entity_id = Some(sname.to_string());
-            self.dispatch_param_flag_callback("CallBackBefore_OnListenCharacterCreate", &create_ctx)?;
-            self.dispatch_event("OnListenCharacterCreate", None, &mut create_ctx)?;
-            self.attach_halos_to_new_entity(sname)?;
-
-            // Scale HP proportionally only if MaxHP increased during OnListenCharacterCreate / halos,
-            // preserving any HP loss applied by OnListenCharacterCreate (e.g. LoseHPByRatio).
-            let new_max_hp = self.calculate_entity_stat(sname, StatType::MaxHpPercent, false, None);
-            if new_max_hp > pre_max_hp + 1e-6 {
-                if let Some(e) = self.get_entity_mut(sname) {
-                    if pre_max_hp > 0.0 {
-                        e.current_hp = (e.current_hp * (new_max_hp / pre_max_hp)).min(new_max_hp);
-                    } else {
-                        e.current_hp = new_max_hp;
-                    }
-                }
-            }
-        }
-
-        // Pass 1: AbilityList OnAdd (skipping Camera/BGM/MuteHitFly/StanceBreak_Action)
-        let mut has_stance_break_action = false;
-        let mut triggered: FxHashSet<String> = FxHashSet::default();
-        for ab_name in &bp.ability_list {
-            if ab_name.contains("StanceBreak_Action") {
-                has_stance_break_action = true;
-            }
-            if ab_name.is_empty()
-                || ab_name.ends_with("_Camera")
-                || ab_name.contains("_Camera_")
-                || ab_name.contains("BGM")
-                || ab_name.contains("MuteHitFly")
-                || ab_name.contains("StanceBreak_Action")
-            {
-                continue;
-            }
-            if self.bundle.abilities.contains_key(ab_name) {
-                let mut sub = ExecutionContext::new(sname, ab_name);
-                sub.ability_target_ids = vec![sname.to_string()];
-                sub.modifier_owner_id = Some(sname.to_string());
-                self.execute_ability(ab_name, sub, "OnAdd")?;
-            }
-        }
-
-        // Pass 2: PassiveSkillInitiate & Passive SkillList EntryAbility OnStart
-        for ab_name in &bp.ability_list {
-            if ab_name.contains("PassiveSkillInitiate")
-                && !triggered.contains(ab_name)
-                && self.bundle.abilities.contains_key(ab_name)
-            {
-                triggered.insert(ab_name.clone());
-                let mut sub = ExecutionContext::new(sname, ab_name);
-                sub.ability_target_ids = vec![sname.to_string()];
-                sub.modifier_owner_id = Some(sname.to_string());
-                self.execute_ability(ab_name, sub, "OnStart")?;
-            }
-        }
-        for ab_name in &bp.passive_start_abilities {
-            if ab_name.contains("StanceBreak_Action") {
-                has_stance_break_action = true;
-                continue;
-            }
-            if ab_name.is_empty()
-                || ab_name.contains("BGM")
-                || ab_name.contains("MuteHitFly")
-                || triggered.contains(ab_name)
-            {
-                continue;
-            }
-            if self.bundle.abilities.contains_key(ab_name) {
-                triggered.insert(ab_name.clone());
-                let mut sub = ExecutionContext::new(sname, ab_name);
-                sub.ability_target_ids = vec![sname.to_string()];
-                sub.modifier_owner_id = Some(sname.to_string());
-                self.execute_ability(ab_name, sub, "OnStart")?;
-            }
-        }
-        if has_stance_break_action
-            && self
-                .bundle
-                .abilities
-                .contains_key("Monster_Common_PassiveSkill_StanceBreak_Action")
-        {
-            let mut st_ctx = ExecutionContext::new(
-                sname,
-                "Monster_Common_PassiveSkill_StanceBreak_Action",
-            );
-            st_ctx.ability_target_ids = vec![sname.to_string()];
-            st_ctx.modifier_owner_id = Some(sname.to_string());
-            self.add_modifier_with_lifecycle(
-                sname,
-                "Local_ListenRedStance",
-                "",
-                None,
-                None,
-                None,
-                false,
-                None,
-                false,
-        FxHashMap::default(),
-        FxHashMap::default(),
-        false,
-        &st_ctx,
-            )?;
-        }
         Ok(())
     }
 

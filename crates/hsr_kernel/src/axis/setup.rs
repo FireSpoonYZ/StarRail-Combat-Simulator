@@ -1,5 +1,9 @@
 use super::loadout::{require_ability, Avatar, Loadout, Relic};
-use crate::builder::{enter_battle, prepare_battle, BattleOpening, BattleSetupSpec};
+use super::session::EntryControls;
+use crate::builder::{
+    enter_battle, prepare_battle, run_entry, BattleEntry, BattleOpening, BattleSetupSpec,
+    EntryContinuation,
+};
 use crate::damage::CritMode;
 use crate::simulator::TurnSimulator;
 use crate::stage::modes::{
@@ -212,7 +216,7 @@ impl BattleInput {
         setup_only: &mut AbilityIndex,
     ) -> Result<(TurnSimulator, ModeJudge), String> {
         self.prepare_inner(loader, Some(setup_only))?
-            .start_with_sources(seed, Some(setup_only))
+            .start_with_sources(seed, Some(setup_only), EntryControls::default())
             .map(|(sim, judge, _)| (sim, judge))
     }
 
@@ -453,36 +457,31 @@ impl BattleInput {
     }
 }
 
-impl PreparedBattle<'_> {
-    /// Enter battle from an untouched world, using this run's seed from the first callback.
-    pub fn build_with_judge(&self, seed: u64) -> Result<(TurnSimulator, ModeJudge), String> {
-        self.clone().start(seed).map(|(sim, judge, _)| (sim, judge))
-    }
+#[derive(Clone)]
+pub(super) struct PendingEntry {
+    setup: Arc<ResolvedSetup>,
+    pub tail: EntryContinuation,
+}
 
-    fn start(self, seed: u64) -> Result<(TurnSimulator, ModeJudge, BuildSummary), String> {
-        self.start_with_sources(seed, None)
+impl PendingEntry {
+    pub fn advance(&mut self, sim: &mut TurnSimulator, index: &AbilityIndex) -> Result<(), String> {
+        let entry = BattleEntry {
+            opening: &self.setup.opening,
+            spec: &self.setup.spec,
+            index,
+            setup_only: None,
+        };
+        run_entry(&entry, sim, &mut self.tail)?;
+        if self.tail.ability.is_none() {
+            self.setup.validate_entry(sim)?;
+        }
+        Ok(())
     }
+}
 
-    fn start_with_sources(
-        self,
-        seed: u64,
-        setup_only: Option<&AbilityIndex>,
-    ) -> Result<(TurnSimulator, ModeJudge, BuildSummary), String> {
-        let config = self.config;
-        let setup = &self.setup;
-        let judge = &setup.judge;
-        let expected_limit = setup.expected_limit;
-        let stage = &setup.opening.stage;
-        let first = &stage.waves[0];
-        let sim = enter_battle(
-            *self.sim,
-            &setup.opening,
-            &setup.spec,
-            &self.index,
-            setup_only,
-            Some(seed),
-            None::<fn(&mut TurnSimulator)>,
-        )?;
+impl ResolvedSetup {
+    fn validate_entry(&self, sim: &TurnSimulator) -> Result<(), String> {
+        let (judge, expected_limit) = (&self.judge, self.expected_limit);
         if let Some(gap) = sim.world.first_task_error() {
             return Err(gap.to_owned());
         }
@@ -496,12 +495,90 @@ impl PreparedBattle<'_> {
         {
             return Err(format!(
                 "stage {}: expected countdown {:?}, limit {:?}, got {:?}",
-                config.stage_id,
+                self.opening.stage.stage_id,
                 judge.countdown_actor(),
                 expected_limit,
                 sim.world.challenge_turn_limit
             ));
         }
+        Ok(())
+    }
+}
+
+impl PreparedBattle<'_> {
+    pub(super) fn checkpoint_bundle(&self) -> &Arc<crate::vm::ir::CompiledAbilityBundle> {
+        &self.sim.world.bundle
+    }
+
+    pub(super) fn checkpoint_judge(&self) -> Arc<ModeJudge> {
+        Arc::new(self.setup.judge.clone())
+    }
+
+    pub(super) fn checkpoint_entry(&self, tail: EntryContinuation) -> Box<PendingEntry> {
+        Box::new(PendingEntry { setup: self.setup.clone(), tail })
+    }
+
+    /// Enter battle from an untouched world, using this run's seed from the first callback.
+    pub fn build_with_judge(&self, seed: u64) -> Result<(TurnSimulator, ModeJudge), String> {
+        self.clone().start(seed).map(|(sim, judge, _)| (sim, judge))
+    }
+
+    fn start(self, seed: u64) -> Result<(TurnSimulator, ModeJudge, BuildSummary), String> {
+        self.start_with_sources(seed, None, EntryControls::default())
+    }
+
+    pub(super) fn build_controlled(
+        self,
+        seed: u64,
+        controls: EntryControls,
+    ) -> Result<(TurnSimulator, ModeJudge), String> {
+        self.start_with_sources(seed, None, controls)
+            .map(|(sim, judge, _)| (sim, judge))
+    }
+
+    fn seed_entry(&mut self, seed: u64, controls: EntryControls) -> Result<(), String> {
+        debug_assert_eq!(self.sim.world.random_cursor(), 0);
+        self.sim.world.set_free_run_rng_seed(Some(seed));
+        if controls.expected_crit {
+            self.sim.world.expect_ordinary_crits()?;
+        }
+        if controls.round_robin_all {
+            self.sim.world.round_robin_all_bounces(true)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn before_entry(
+        mut self,
+        seed: u64,
+        controls: EntryControls,
+    ) -> Result<(TurnSimulator, ModeJudge, Box<PendingEntry>), String> {
+        self.seed_entry(seed, controls)?;
+        let pending = PendingEntry { setup: self.setup, tail: EntryContinuation::default() };
+        Ok((*self.sim, pending.setup.judge.clone(), Box::new(pending)))
+    }
+
+    fn start_with_sources(
+        mut self,
+        seed: u64,
+        setup_only: Option<&AbilityIndex>,
+        controls: EntryControls,
+    ) -> Result<(TurnSimulator, ModeJudge, BuildSummary), String> {
+        self.seed_entry(seed, controls)?;
+        let config = self.config;
+        let setup = &self.setup;
+        let judge = &setup.judge;
+        let stage = &setup.opening.stage;
+        let first = &stage.waves[0];
+        let sim = enter_battle(
+            *self.sim,
+            &setup.opening,
+            &setup.spec,
+            &self.index,
+            setup_only,
+            None::<fn(&mut TurnSimulator)>,
+        )?;
+        setup.validate_entry(&sim)?;
         let mut members = Vec::new();
         for (slot, ((mut levels, avatar), member)) in setup
             .trained
@@ -600,6 +677,9 @@ impl PreparedBattle<'_> {
         Ok((sim, judge.clone(), summary))
     }
 }
+
+#[cfg(test)]
+mod checkpoint_tests;
 
 #[cfg(test)]
 mod tests {

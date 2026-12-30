@@ -11,7 +11,7 @@ use crate::simulator::strict::scheduled::{ElationTail, InsertTail};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SkillFrame {
     ctx: ExecutionContext,
     prev_skill_name: String,
@@ -19,9 +19,26 @@ pub(crate) struct SkillFrame {
     prev_turn_skill_targets: Vec<String>,
     energy: SkillEnergy,
     is_silence: bool,
+    opening: Option<Box<SkillOpening>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct SkillOpening {
+    next: usize,
+    in_hold: bool,
+    ability: ExecutionContext,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct UltimateTail {
+    ability: String,
+    targets: Vec<String>,
+    dmg_before: usize,
+    one_more_steps: usize,
+    resumable: bool,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SkillEnergy {
     prev_sp_base: Option<f64>,
     prev_sp_ratio_granted: bool,
@@ -29,7 +46,7 @@ pub(crate) struct SkillEnergy {
     sp_base_opt: Option<f64>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ControlAction {
     pub(crate) actor: String,
     ability_name: String,
@@ -42,7 +59,7 @@ pub(crate) struct ControlAction {
     is_battle_event: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ControlTail {
     pub(crate) action: ControlAction,
     pub(crate) one_more_steps: usize,
@@ -51,14 +68,15 @@ pub(crate) struct ControlTail {
     dmg_before: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SuspendedSkill {
     pub(crate) ability: Option<AbilityContinuation>,
     // Only the ability advances between draws; the enclosing action resumes once.
     tail: Arc<ActionTail>,
+    pub(super) wave: Option<WaveTail>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 enum ActionTail {
     PaidControl {
         action: ControlAction,
@@ -66,16 +84,14 @@ enum ActionTail {
         targets: Option<Vec<String>>,
     },
     Control(SkillFrame, ControlTail),
-    Ultimate {
-        frame: SkillFrame,
-        logged_targets: Vec<String>,
-        first_target: Option<String>,
-        dmg_before: usize,
-    },
+    Ultimate(SkillFrame, UltimateTail),
+    TurnOpening { enemy: bool, after_phase1: Option<bool> },
+    TurnPhase2 { actor: String, phase2_started: bool },
     WaveMonster(WaveTail),
     Enemy(SkillFrame, EnemySkillTail),
     Elation(SkillFrame, ElationTail),
     Insert(InsertTail),
+    InsertLog { actor: String, ability: String, skill_type: String, dmg_before: usize },
 }
 
 impl TurnSimulator {
@@ -646,58 +662,23 @@ impl TurnSimulator {
         frame_ctx.current_attack_type = attack_type.to_string();
         frame_ctx.param_entity_id = Some(actor_name.to_string());
 
-        let res = (|| -> Result<Option<AbilityContinuation>, String> {
-            if !is_silence {
-                if emit_ultra_prepare {
-                    self.world
-                        .dispatch_event("OnUltraSkillPrepare", Some(actor_name), &mut frame_ctx)?;
-                    self.world
-                        .dispatch_event("OnListenUltraSkillPrepare", None, &mut frame_ctx)?;
-                }
-                self.world
-                    .dispatch_event("OnBeforeAction", Some(actor_name), &mut frame_ctx)?;
-                self.world
-                    .dispatch_event("OnBeforeSkillCost", Some(actor_name), &mut frame_ctx)?;
-                self.world
-                    .dispatch_event("OnBeforeSkillUse", Some(actor_name), &mut frame_ctx)?;
-                if !already_in_hold {
-                    self.world.dispatch_param_flag_callback(
-                        "CallBackBefore_OnListenBeforeSkillUse",
-                        &frame_ctx,
-                    )?;
-                    self.world
-                        .dispatch_event("OnListenBeforeSkillUse", None, &mut frame_ctx)?;
-                }
-            }
-
-            if !ability_name.is_empty() {
-                if let Some(receipt) = self.strict.receipt.as_mut().filter(|r| r.ability.is_none()) {
-                    receipt.ability = Some(ability_name.to_owned());
-                    receipt.executed_targets = Some(targets.clone());
-                }
-                let mut ab_ctx =
-                    ExecutionContext::new(actor_name.to_string(), ability_name.to_string());
-                ab_ctx.skill_target_ids = targets.clone();
-                ab_ctx.ability_target_ids = targets;
-                ab_ctx.current_skill_type = skill_type.to_string();
-                ab_ctx.current_attack_type = attack_type.to_string();
-                if let Some(ld) = local_dynamics {
-                    ab_ctx.local_dynamics = ld;
-                }
-                if let Some(cs) = custom_strings {
-                    ab_ctx.custom_strings = cs;
-                }
-                if resumable {
-                    return self.world.execute_resumable_ability(ability_name, ab_ctx, "OnStart");
-                }
-                self.world.execute_ability(ability_name, ab_ctx, "OnStart")?;
-            }
-            Ok(None)
-        })();
-        let frame = SkillFrame {
+        let mut ab_ctx = ExecutionContext::new(actor_name, ability_name);
+        ab_ctx.skill_target_ids = targets.clone();
+        ab_ctx.ability_target_ids = targets;
+        ab_ctx.current_skill_type = skill_type.to_owned();
+        ab_ctx.current_attack_type = attack_type.to_owned();
+        ab_ctx.local_dynamics = local_dynamics.unwrap_or_default();
+        ab_ctx.custom_strings = custom_strings.unwrap_or_default();
+        let mut frame = SkillFrame {
             ctx: frame_ctx, prev_skill_name, prev_skill_actor, prev_turn_skill_targets,
-            energy, is_silence,
+            energy, is_silence, opening: None,
         };
+        let opening = SkillOpening {
+            next: if is_silence { 7 } else if emit_ultra_prepare { 0 } else { 2 },
+            in_hold: already_in_hold,
+            ability: ab_ctx,
+        };
+        let res = self.run_skill_opening(&mut frame, opening, resumable);
         if let Ok(Some(ability)) = res {
             return Ok(Some((ability, frame)));
         }
@@ -705,12 +686,54 @@ impl TurnSimulator {
         Ok(None)
     }
 
+    fn run_skill_opening(
+        &mut self, frame: &mut SkillFrame, mut opening: SkillOpening, resumable: bool,
+    ) -> Result<Option<AbilityContinuation>, String> {
+        let actor = &opening.ability.caster_id;
+        let events = [
+            ("OnUltraSkillPrepare", Some(actor.as_str())),
+            ("OnListenUltraSkillPrepare", None),
+            ("OnBeforeAction", Some(actor.as_str())),
+            ("OnBeforeSkillCost", Some(actor.as_str())),
+            ("OnBeforeSkillUse", Some(actor.as_str())),
+            ("CheckParamFlagCallBack", None),
+            ("OnListenBeforeSkillUse", None),
+        ];
+        let end = if opening.in_hold { 5 } else { events.len() };
+        while opening.next < end {
+            let (event, owner) = events[opening.next];
+            opening.next += 1;
+            if event == "CheckParamFlagCallBack" {
+                self.world.dispatch_param_flag_callback("CallBackBefore_OnListenBeforeSkillUse", &frame.ctx)?;
+            } else if resumable {
+                if let Some(paused) = self.world.dispatch_resumable_event(event, owner, &mut frame.ctx)? {
+                    frame.opening = Some(Box::new(opening));
+                    return Ok(Some(paused));
+                }
+            } else {
+                self.world.dispatch_event(event, owner, &mut frame.ctx)?;
+            }
+        }
+        let ability = &frame.ctx.ability_name;
+        if ability.is_empty() { return Ok(None); }
+        if let Some(receipt) = self.strict.receipt.as_mut().filter(|r| r.ability.is_none()) {
+            receipt.ability = Some(ability.clone());
+            receipt.executed_targets = Some(opening.ability.skill_target_ids.clone());
+        }
+        if resumable {
+            self.world.execute_resumable_ability(ability, opening.ability, "OnStart")
+        } else {
+            self.world.execute_ability(ability, opening.ability, "OnStart")?;
+            Ok(None)
+        }
+    }
+
     fn finish_skill_frame(
         &mut self, actor_name: &str, ability_name: &str, frame: SkillFrame, result: Result<(), String>,
     ) -> Result<(), String> {
         let SkillFrame {
             ctx: mut frame_ctx, prev_skill_name, prev_skill_actor, prev_turn_skill_targets,
-            energy, is_silence,
+            energy, is_silence, opening: _,
         } = frame;
         let res = (|| -> Result<(), String> {
             result?;
@@ -907,29 +930,28 @@ impl TurnSimulator {
         let targets = target_ids.unwrap_or_else(|| {
             self.resolve_skill_targets(actor_name, &ult_sk_key, &ult_ab, false, false)
         });
-        let locked_ult_targets = targets.clone();
-        let first_target = targets.first().cloned();
-        let dmg_before = self.world.damage_log.len();
+        let tail = UltimateTail {
+            ability: ult_ab,
+            targets: targets.clone(),
+            dmg_before: self.world.damage_log.len(),
+            one_more_steps: 0,
+            resumable: self.strict.active && self.decision().is_some(),
+        };
         if self.world.track_action_tags {
             self.world.action_template_tags.clear();
         }
         if let Some((ability, frame)) = self.execute_skill_frame_with_ctx(
-            actor_name, &ult_ab, &ult_sk_key, targets, "Ultra", "Ultra", true,
-            None, None, self.strict.active && self.decision().is_some(),
+            actor_name, &tail.ability, &ult_sk_key, targets, "Ultra", "Ultra", true,
+            None, None, tail.resumable,
         )? {
-            self.suspend_action(ability, ActionTail::Ultimate {
-                frame, logged_targets: locked_ult_targets, first_target, dmg_before,
-            });
+            self.suspend_action(ability, ActionTail::Ultimate(frame, tail));
             return Ok(true);
         }
-        self.finish_ultimate_action(actor_name, ult_ab, locked_ult_targets, first_target, dmg_before)
+        self.finish_ultimate_action(actor_name, tail)
     }
 
-    fn finish_ultimate_action(
-        &mut self, actor_name: &str, ult_ab: String, locked_ult_targets: Vec<String>,
-        first_target: Option<String>, dmg_before: usize,
-    ) -> Result<bool, String> {
-        let mut one_more_steps = 0usize;
+    fn finish_ultimate_action(&mut self, actor_name: &str, mut tail: UltimateTail) -> Result<bool, String> {
+        let locked_ult_targets = &tail.targets;
         while self
             .world
             .pending_use_skill_one_more
@@ -940,13 +962,13 @@ impl TurnSimulator {
                 .world
                 .get_entity(actor_name)
                 .is_some_and(|e| e.current_hp > 0.0 || e.is_infinite_hp);
-            if !alive || one_more_steps >= 16 {
+            if !alive || tail.one_more_steps >= 16 {
                 if let Some(q) = self.world.pending_use_skill_one_more.get_mut(actor_name) {
                     q.clear();
                 }
                 break;
             }
-            one_more_steps += 1;
+            tail.one_more_steps += 1;
             let (ctrl_type, child_idx, _) = self
                 .world
                 .pending_use_skill_one_more
@@ -1042,16 +1064,15 @@ impl TurnSimulator {
             } else {
                 self.resolve_skill_targets(actor_name, &sub_sk_key, &sub_ab, false, false)
             };
-            self.execute_skill_frame(
-                actor_name,
-                &sub_ab,
-                &sub_sk_key,
-                sub_targets,
-                sub_sk_type,
-                sub_sk_type,
-                false,
-            )?;
+            if let Some((ability, frame)) = self.execute_skill_frame_with_ctx(
+                actor_name, &sub_ab, &sub_sk_key, sub_targets, sub_sk_type, sub_sk_type,
+                false, None, None, tail.resumable,
+            )? {
+                self.suspend_action(ability, ActionTail::Ultimate(frame, tail));
+                return Ok(true);
+            }
         }
+        let UltimateTail { ability: ult_ab, targets: locked_ult_targets, dmg_before, one_more_steps, .. } = tail;
         if one_more_steps > 0
             && !self
                 .world
@@ -1078,7 +1099,7 @@ impl TurnSimulator {
             self.world.settle_attack_boundary()?;
         }
         if self.world.score_only {
-            self.record_turn_score(actor_name, "Ultimate", first_target.as_deref());
+            self.record_turn_score(actor_name, "Ultimate", locked_ult_targets.first().map(String::as_str));
         } else {
             let dmg_dealt: f64 = self
                 .world
@@ -2036,7 +2057,9 @@ impl TurnSimulator {
     }
 
     fn suspend_action(&mut self, ability: AbilityContinuation, tail: ActionTail) {
-        self.strict.skill = Some(Box::new(SuspendedSkill { ability: Some(ability), tail: Arc::new(tail) }));
+        self.strict.skill = Some(Box::new(SuspendedSkill {
+            ability: Some(ability), tail: Arc::new(tail), wave: None,
+        }));
     }
 
     pub(super) fn suspend_wave_monster(&mut self, ability: AbilityContinuation, tail: WaveTail) {
@@ -2055,14 +2078,79 @@ impl TurnSimulator {
         self.suspend_action(ability, ActionTail::Elation(frame, tail));
     }
 
+    pub(crate) fn suspend_turn_opening(
+        &mut self, ability: AbilityContinuation, enemy: bool, after_phase1: Option<bool>,
+    ) {
+        self.suspend_action(ability, ActionTail::TurnOpening { enemy, after_phase1 });
+    }
+
     pub(crate) fn suspend_insert(&mut self, ability: AbilityContinuation, tail: InsertTail) {
         self.suspend_action(ability, ActionTail::Insert(tail));
     }
 
+    pub(crate) fn suspend_insert_log(
+        &mut self, frame: AbilityContinuation, actor: String, ability: String, skill_type: String, dmg_before: usize,
+    ) {
+        self.suspend_action(frame, ActionTail::InsertLog { actor, ability, skill_type, dmg_before });
+    }
+
     pub(crate) fn finish_suspended_skill(
-        &mut self, skill: SuspendedSkill, result: Result<(), String>,
+        &mut self, skill: SuspendedSkill, result: Result<Box<ExecutionContext>, String>,
     ) -> Result<(), String> {
-        let (frame, tail) = match Arc::unwrap_or_clone(skill.tail) {
+        let mut tail = Arc::unwrap_or_clone(skill.tail);
+        let frame = match &mut tail {
+            ActionTail::Control(frame, _) | ActionTail::Ultimate(frame, _)
+            | ActionTail::Enemy(frame, _) | ActionTail::Elation(frame, _) => Some(frame),
+            ActionTail::TurnOpening { enemy, after_phase1 } => {
+                return self.run_turn_opening(*result?, *enemy, *after_phase1).map(|_| ());
+            }
+            ActionTail::TurnPhase2 { actor, phase2_started } => {
+                let mut ctx = result?;
+                if !*phase2_started {
+                    self.run_turn_phase2(actor, &mut ctx, true, true)?;
+                }
+                return Ok(());
+            }
+            _ => None,
+        };
+        let mut status = Ok(());
+        if let Some(frame) = frame.filter(|frame| frame.opening.is_some()) {
+            let opening = frame.opening.take().unwrap();
+            match result {
+                Ok(ctx) => {
+                    frame.ctx = *ctx;
+                    match self.run_skill_opening(frame, *opening, true) {
+                        Ok(Some(ability)) => {
+                            self.strict.skill = Some(Box::new(SuspendedSkill {
+                                ability: Some(ability), tail: Arc::new(tail), wave: skill.wave,
+                            }));
+                            return Ok(());
+                        }
+                        Ok(None) => (),
+                        Err(err) => status = Err(err),
+                    }
+                }
+                Err(err) => {
+                    frame.ctx = opening.ability;
+                    status = Err(err);
+                }
+            }
+        } else {
+            status = result.map(|_| ());
+        }
+        self.finish_action_tail(tail, status)?;
+        if let Some(wave) = skill.wave {
+            if let Some(next) = self.strict.skill.as_mut() {
+                next.wave = Some(wave);
+            } else {
+                self.finish_wave_monster(wave)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_action_tail(&mut self, tail: ActionTail, result: Result<(), String>) -> Result<(), String> {
+        let (frame, tail) = match tail {
             ActionTail::PaidControl { action, skill_key, targets } => {
                 result?;
                 let actor = action.actor.clone();
@@ -2070,12 +2158,13 @@ impl TurnSimulator {
                 return self.finish_control_turn(&actor);
             }
             ActionTail::Control(frame, tail) => (frame, tail),
-            ActionTail::Ultimate { frame, logged_targets, first_target, dmg_before } => {
+            ActionTail::TurnOpening { .. } | ActionTail::TurnPhase2 { .. } => unreachable!("handled before skill settlement"),
+            ActionTail::Ultimate(frame, tail) => {
                 let actor = frame.ctx.caster_id.clone();
                 let ability = frame.ctx.ability_name.clone();
                 self.finish_skill_frame(&actor, &ability, frame, result)?;
                 // The interrupted primary or insert still owns its turn and its tail.
-                return self.finish_ultimate_action(&actor, ability, logged_targets, first_target, dmg_before).map(|_| ());
+                return self.finish_ultimate_action(&actor, tail).map(|_| ());
             }
             ActionTail::WaveMonster(tail) => {
                 result?;
@@ -2087,7 +2176,12 @@ impl TurnSimulator {
                 let result = self.finish_skill_frame(&actor, &ability, frame, result);
                 return self.resume_enemy_skill(&actor, ability, tail, result);
             }
-            ActionTail::Insert(tail) => return self.finish_insert_ability(tail, result),
+            ActionTail::Insert(tail) => return self.finish_insert_ability(tail, result, true),
+            ActionTail::InsertLog { actor, ability, skill_type, dmg_before } => {
+                result?;
+                self.log_scheduled_action(actor, ability, skill_type, dmg_before);
+                return Ok(());
+            }
             ActionTail::Elation(frame, tail) => {
                 let result = self.finish_skill_frame(&tail.unit.tid, &tail.unit.entry_ab, frame, result);
                 return self.finish_elation_unit(tail, result);
@@ -2354,13 +2448,13 @@ impl TurnSimulator {
     }
 
     pub(crate) fn end_current_turn(&mut self, actor_name: &str) -> Result<(), String> {
-        if self.begin_turn_end(actor_name)? {
+        if self.begin_turn_end(actor_name, false)? {
             self.drain_scheduler()?;
         }
         self.finish_turn_end(actor_name)
     }
 
-    pub(crate) fn begin_turn_end(&mut self, actor_name: &str) -> Result<bool, String> {
+    pub(crate) fn begin_turn_end(&mut self, actor_name: &str, resumable: bool) -> Result<bool, String> {
         self.world.status_mgr.tick_on_turn_end(actor_name);
         let mut te_ctx = ExecutionContext::new(actor_name.to_string(), "");
         te_ctx.param_entity_id = Some(actor_name.to_string());
@@ -2378,12 +2472,29 @@ impl TurnSimulator {
             (!e.is_countdown || e.is_battle_event) && (e.current_hp > 0.0 || e.is_infinite_hp)
         });
         if run_phase2 {
-            self.world
-                .dispatch_event("OnListenTurnPhase2Begin", None, &mut te_ctx)?;
-            self.world
-                .dispatch_event("OnPhase2", Some(actor_name), &mut te_ctx)?;
+            self.run_turn_phase2(actor_name, &mut te_ctx, false, resumable)?;
         }
         Ok(run_phase2)
+    }
+
+    fn run_turn_phase2(
+        &mut self, actor: &str, ctx: &mut ExecutionContext, skip_begin: bool, resumable: bool,
+    ) -> Result<(), String> {
+        for (event, owner) in [("OnListenTurnPhase2Begin", None), ("OnPhase2", Some(actor))]
+            .into_iter().skip(usize::from(skip_begin))
+        {
+            if resumable {
+                if let Some(ability) = self.world.dispatch_resumable_event(event, owner, ctx)? {
+                    self.suspend_action(ability, ActionTail::TurnPhase2 {
+                        actor: actor.to_owned(), phase2_started: owner.is_some(),
+                    });
+                    break;
+                }
+            } else {
+                self.world.dispatch_event(event, owner, ctx)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn finish_turn_end(&mut self, actor_name: &str) -> Result<(), String> {

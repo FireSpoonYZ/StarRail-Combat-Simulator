@@ -146,7 +146,7 @@ pub struct InsertSource {
     pub ordinal: u64,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ActionScheduler {
     insert_counts: Arc<FxHashMap<InsertSite, u64>>,
     pub staging_intents: Vec<ScheduledActionIntent>,

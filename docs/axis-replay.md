@@ -77,15 +77,23 @@ fn recording(session: &Session<'_>) -> serde_json::Result<String> {
 ## 库入口
 
 - `hsr_kernel::axis::session::Session::new(&config, &mut loader, seed)` 创建活局；`advance()` 推到边界，`decision()` 只读冻结菜单，`submit(&step)` 严格校验，返回实际 `Receipt` 或 `Reject`。命令错误不会被补招、换靶或延后。`Reject::Gap` 后再调 `advance()` 读取保存的缺口。
+- 若要在**入场第一抽之前**设控制，用 `Session::new_before_entry(&config, &mut loader, seed, controls)` 或 `Session::from_prepared_before_entry(&prepared, seed, controls)`。`controls` 为 `EntryControls`；队伍与首波实体已建好，秘技、入场回调和倒计时还未结算。先登记名单、暂停或精确锁，再 `advance()`；准备失败在构造时返回，入场缺口在推进或恢复时报告。原 `new` / `from_prepared` 及其 `with_controls` 版本仍同步结算入场，返回后再开暂停不追溯以前的抽取。
+- 入场和换波的装备、被动、场地 `OnAdd`、秘技 `OnStart`、角色创建和 `OnEnterBattle` 在可续任务链上支持连续 `Chance`。这时没有玩家回执，`fork()` 后 `resolve_random(&id, None)` 按当前控制放行，显式选候选则标为 `Forced`；用 `advance()` 继续，无需重放秘技或重提操作。严格换波根也保留 `OnWaveMonster`、`OnEnterBattle` 和自动技能的剩余调度与收尾。嵌套触发、多目标与时间戳并行、命中监听、伤害分摊、护盾和共享 HP 保留各自的剩余步骤。技能前后和回合调度的部分宿主事件、独立击破/死亡、销毁、属性与动态值监听等仍有同步祖先，请求暂停时报缺口，不等于零概率。见[入场测试](../crates/hsr_kernel/src/axis/session/tests.rs)和[跨波回归](../crates/hsr_kernel/tests/axis_random_resume.rs)。
+- 若要核对全暴条件，非期望的入场前探索局可先 `audit_deterministic_crits()`，另开 `pause_crits(true)` 处理真实抽取。`first_zero_crit()` 单独返回首次可判暴但有效率 ≤0 的 `id`、`rate` 与下一抽 `cursor`，不消费随机；同一次归还中的后续抽取或缺口不会覆盖这条证据。有效率 ≥1 的判定不耗随机，强制结果、敌方属性源和不可判暴伤害不产生零率证据。审计本身不改变伤害、代选候选或计算整轴概率。
 - `snapshot()` 借用当前资源、实体、状态、倒计时和各调度队列，不推进时钟；`mode_progress` 是原生判定器的只读进度或缺口，不等于终局分数。`trace()` 按需展开输入、回执、行动、BP、逐次伤害和随机事件。快照不是存档，恢复用 `fork()` 保留活状态。`turns` 和独立被动触发明细 `auto_ultras` 的 `dmg_log_start..dmg_log_end` 都引用同一份 `damage`，不能重复计入相邻行动。`auto_ultras` 为空时省略；每条给出 `after_action`、触发者、技能、目标和能量前后值，不占用操作或新增行动序号。
 - `entity_dynamic(actor, key_hash)` 只读角色级原始计数，缺键返回 `None`，不会沿别的作用域补值。例如 `entity_dynamic("UID_1501", -473346646)` 是火花的连小计数，不是剩余奖池。
 - `Trace.target_selections` 与 `Trace.random` 分列：前者记录有据的确定性选择，`cursor` 是选择发生时的抽取位置；没有对应随机抽取，不能把个人 HP/盾当概率。选择依据不足时 `Gap.unresolved_target` 保留候选和未决规则，不回填目标。
 - `fork_batch(n)` 按需复制 `n` 个世界；`advance_batch` 接收 `(&mut Session, Option<&Step>)` 迭代器，逐条返回，`None` 仅推进而非等待。世界可留在调用方容器或用 `release(self)`/`drop` 释放。此接口没有预分配十万局，也没有承诺十万常驻容量。
 - 探索局可用 `force_random(id, value)` 锁定一个未来事件，或 `set_random_script(rolls)` 按顺序指定抽取值；`finish_random_controls()` 检查多余脚本和未命中锁。两类控制不能混用，指定抽取结果不代表在抽取前已挂起。
-- `round_robin_bounces(Some(actor))` 仅轮询指定角色在原生弹射任务的当次候选池；`None` 关闭，不固定敌人数或伤害。事件 `source` 标明 `RoundRobin`，不能用作正式复核。
+- 全员模式：探索用 `Session::from_prepared_with_controls` 或 `Session::new_with_controls`，传 `EntryControls { round_robin_all: true, ..Default::default() }`，从首次入场回调起生效。活局可用 `round_robin_all_bounces(true)` 从下一次抽取开始，传 `false` 取消。只替换 `Bounce` 随机落点，每个施放者实例独立从首个合法目标开始，下一次沿候选池顺序循环；上次目标离场时优先选它后面仍合法的目标。后进场的施放者自动适用，分叉保留进度。脚本或强制弹射抽取不能与全员轮询混用。关闭不改变已发生的受控记录。
+- 原名单模式：`round_robin_bounces_for(&actors)` 一次替换轮询名单，空列表关闭；原 `round_robin_bounces(Some(actor))` / `None` 仍可设置单人或关闭。各施放者从零独立计数，逐发按当次原生弹射候选池取模，分叉保留各自进度，不固定敌人数或伤害。事件 `source` 标明 `RoundRobin`，不能用作正式复核。
 - `Trace.controls` 与 `Gap.controls` 另记成功设置的锁、完整脚本、轮询、暂停开关和结束控制，附调用时已接收步数、任务数、随机游标、决策锚或待决随机 ID。复现探索缺口要在原位置按序应用这些变动；`pending_random` 是当前未抽点，`remaining_random_script` 是活动脚本余量（缺字段表示无脚本，`0` 表示耗尽但尚未结束），`Gap.controlled_draws` 是已提交的非自然结果，含手选续点。锁和手选不能在同一抽重复指定。普通 `replay_axis` 只复核自然局，不还原这些设置。
-- `pause_random_configs(true)`、`pause_random_chances(true)`、`pause_modifier_chances(true)`、`pause_enemy_targets(true)`、`pause_retargets(true)`、`pause_bounces(true)`、`pause_crits(true)` 分别申请在可续的多项 `RandomConfig`、非确定 `ByRandomChance`、已证状态命中、敌方随机选靶、`Retarget`、原生弹射和暴击抽取前停下。真实停点由 `advance()` 返回 `Chance`；可 `fork()` 后对同一 `id` 分别 `resolve_random(&id, Some(&candidate.value))`。传 `None` 交回内核抽取，原有脚本或锁若未结束仍生效。随后再用 `advance()` 取下一边界。未覆盖的执行栈报告缺口，不声称每次暴击都能暂停。
-- `pause_retargets` 在可续执行栈中支持已证 `ByRandom` 且 `MaxNumber` 可确定的单选和多选。过滤后逐次无放回抽取，每次都用新 `id` 和剩余池的条件概率。只剩唯一候选时不耗随机数，选齐才执行后续任务。例：[混沌 1038 上路 30128101](../crates/hsr_kernel/tests/axis_random_resume.rs) 无秘技、满队、种子 3301，13 步后随机游标 28 处四人各 1/4，游标 29 处余三人各 1/3，12 个有序分支都在第二人选完后才挂标。自然选择 1511→1503，七开关逐抽放行 30 次与无控重建相同。该开关不扩大弹射轮询范围；请求在洗牌 `TargetShuffle` 处暂停，或抽取上限、遍历顺序未证时，仍报告缺口。
+- 七个开关 `pause_random_configs`、`pause_random_chances`、`pause_modifier_chances`、`pause_enemy_targets`、`pause_retargets`、`pause_bounces`、`pause_crits` 分别控制配置与范围、非确定 `ByRandomChance`、状态命中、敌方选靶、重选与洗牌、弹射和暴击。传 `true` 请求在可续执行栈上抽前停下；`advance()` 返回 `Chance` 时，可 `fork()` 后对同一 `id` 分别 `resolve_random(&id, Some(&candidate.value))`。传 `None` 交回内核抽取，原有脚本或锁若未结束仍生效。随后再用 `advance()` 取下一边界。未覆盖的执行栈报告缺口，不声称每次暴击都能暂停。
+- `pause_retargets`：`Retarget.ByRandom` 缺 `MaxNumber` 时，过滤后按 4.8 逆序 Fisher–Yates 洗全池，不截断。`TargetShuffle` 使用同一算法：余 `m` 项时均匀选 `[0,m)` 的槽与 `m−1` 交换，直至只余一项。各次抽取给新的 `id` 和当时的条件概率，选齐才执行后续任务。正上限沿用旧轴逐次无放回抽取、保留余池相对顺序的约定，并非逐抽复刻客户端洗牌。例：[混沌 1038 上路 30128101](../crates/hsr_kernel/tests/axis_random_resume.rs) 无秘技、满队、种子 3301，13 步后游标 28 处四人各 1/4，游标 29 处余三人各 1/3，12 个有序分支都要选齐才挂标。自然选择 1511→1503，七开关逐抽放行 30 次与无控重建相同。
+- `RandomSelectInTargetList` 也由 `pause_retargets` 控制，均匀选取**能力实例原列表**的槽，单项仍抽一次。重复实体按 `索引:实体名` 区分，当前 `AbilityTargetEntity` 随选择改变，`AbilityTargetGroup`、`ParamEntity` 和弹射轮询不跟着改。空池或失效实体报缺口。
+- `pause_random_configs`：单抽 `RandomConfig` 按原序有符号权重求和 `S`，取第一个累计和大于 `[0,S)` 抽值的分支。每项概率来自在该区间新覆盖的长度，不是把负权清零再归一。`[-0.035,1.035]` 给 `[0,1]`，实际仍消耗一抽；零概率不能强制。总和非正、未知参数、未支持的掩码或多抽报告缺口。
+- `SetDynamicValueByRandom` 同属配置开关。原 `Min≥Max` 写 0 不抽；`IsInt=true` 时先对两端就近取整（正中取偶），上界排除，取整后两端重合则仍抽一次并写该值。超出 i32 或候选数超过 65536 时报告缺口。连续 `[Min,Max)` 可自然或脚本抽取，事件的 `continuous` 记录区间与样本，`selected_candidate()` 返回 `None`；兼容字段只记一个概率质量为 0 的观测值。不能强制、枚举或据此计算路径概率，申请暂停时在消耗前报告缺口。见[规则回归](../crates/hsr_kernel/src/vm/random/rules_tests.rs)。
+- 内核的固定种子只用于复现；已有可交换或纯表现的遍历、非负权仅一项可选及普通敌方单目标沿用旧轴不消耗的约定。若对已省略的遍历也补抽，原 431 步轴在接收 35 步后即错锚；只给原非负单正配置补抽则第 185 步错锚。这些兼容处理不等于客户端随机流逐位一致，也不能拿重放种子命中率代替分叉概率。
 - `build_with_judge` 用同一关卡和历史构造模拟器与原生判定器。仲裁 `activeKnights` 只接受当前同时生效的实战记录；`active_knight_stars` 缺史为 `null`，不等于绝境胜利奖励 `credited_knight_stars`。混沌与末日的 `endgame` 需显式 `groupId` 和 `tierce`，跨路数据用 `challengeHistory`，不可混用仲裁记录。只在无法按原生规则建局时返回建局缺口；若单路仍可运行，摘要与快照的 `history_gap` 报告历史或装备占用的未核项。缺必要角色身份时不推断整层/骑士汇总；缺装备实例号不以相同模板判冲突。
 - `verify_axis` 返回按验证种子顺序排列的摘要；`replay_axis` 从头复查指定局并保留可读活局，建局失败时无活局。均禁用探索控制和期望近似，不接收已有世界。
 - `Victory`、`EarlyVictory`（轴仍有余项）、`Defeat` 仅来自原生模式判定。`WrongAnchor`、`Illegal`、`Exhausted`（到达下一次决策仍无命令）、`Truncated`（保护上限）各自独立。`Unknown` 不算输；保留配置、种子、已接收前缀、失败尝试和内核报告的位置/原因。没有原生证据时，单侧结束不能推断胜负。
@@ -97,9 +105,15 @@ RUST_MIN_STACK=33554432 mise x rust@1.99.1 -- cargo test --offline --locked -p h
 RUST_MIN_STACK=33554432 mise x rust@1.99.1 -- cargo test --offline --locked -p hsr_kernel --test axis_review -- --ignored --nocapture --test-threads=1
 ```
 
-第一条还会检查混沌与末日的首个决策、倒计时和缺史。`axis480-moc-5701-node2.json` 仅作调用方提供上路历史的**格式案例**：它来自本项目先前版本、种子 3301、混沌 1038 第 5701 层。原槽 2/3 无秘技上路曾使用不可信的敌方选靶，严格模式在第 22 步后遇到三候选 `FriendSelect` 未决，不能以该记录证明现版上路可达或整层成绩。本测试只给定该历史，验证原槽 0/1、秘技顺序 1→0 的下路七步及正常胜、提前胜、保护截断的优先级。当前跨路实测另见[模式判定](axis-modes.md)。
+第一条还会检查混沌与末日的首个决策、倒计时和缺史。`axis480-moc-5701-node2.json` 仅作调用方提供上路历史的**格式案例**：它来自本项目先前版本、种子 3301、混沌 1038 第 5701 层。原槽 2/3 无秘技上路曾使用不可信的敌方选靶，第 22 步后的三候选 `FriendSelect` 现已在[模式测试](../crates/hsr_kernel/tests/axis_modes.rs)单独验证，但不能以旧记录证明现版上路或整层成绩。本测试只给定该历史，验证原槽 0/1、秘技顺序 1→0 的下路七步及正常胜、提前胜、保护截断的优先级。当前跨路实测另见[模式判定](axis-modes.md)。
 
 第二条与本文共用唯一原件 `crates/hsr_kernel/tests/fixtures/axis480-peak-cup-14.json`（SHA-256 `c9328731e3602be9bb12515a7b87b88ae69a478b74ea4b1eec02aaff7457b5e5`）。先取前 11 步，分别固定第 12 步为等待、虚照终结技，核验四个回归种子，并抽取一局从头复查选人和两杯抽取。只有在已核选择器、无强制改靶且实时 HP 加个人盾有明确唯一最高时使用玩家实测支持的选择规则；不是官方算法。
+
+若保留了排轴器的两个原始反馈包，可额外跑[旧缺口回归](../crates/hsr_kernel/examples/axis_random_rules.rs)。需显式提供目录，指定后缺件、错锚或分叉偏离均非零退出。混沌 `moc-retarget-7f31ea53` 的第 35 步后在游标 386 暂停，放行至 402（第 2 波 t6 a49，`UID_1506 Insert`）；王棋 `peak-weight-b7652b24` 193 步，游标 1756→1757（第 1 波 t26 a188，`UID_1501 Primary`）。两条均为 `Exhausted`，即等下一条合法输入，不是通关。
+
+```sh
+mise x rust@1.99.1 -- cargo run --release --offline --locked -p hsr_kernel --example axis_random_rules -- ../starrail/planner480/target/engine-feedback-480
+```
 
 ## v2 来源锚与独立复核
 

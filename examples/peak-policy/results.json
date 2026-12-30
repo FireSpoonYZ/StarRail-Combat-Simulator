@@ -1,0 +1,395 @@
+{
+  "seed": 710001,
+  "count": 128,
+  "tries": 8,
+  "first": {
+    "first": {
+      "runs": 128,
+      "wins": 0,
+      "hard": 0,
+      "cycles": {},
+      "other": {
+        "loss": 128
+      },
+      "median_win_av": null,
+      "fastest": null
+    }
+  },
+  "random": {
+    "first": {
+      "runs": 128,
+      "wins": 0,
+      "hard": 0,
+      "cycles": {},
+      "other": {
+        "loss": 128
+      },
+      "median_win_av": null,
+      "fastest": null
+    },
+    "all": {
+      "runs": 1024,
+      "wins": 0,
+      "hard": 0,
+      "cycles": {},
+      "other": {
+        "loss": 1018,
+        "unknown": 6
+      },
+      "median_win_av": null,
+      "fastest": null
+    },
+    "best": {
+      "runs": 128,
+      "wins": 0,
+      "hard": 0,
+      "cycles": {},
+      "other": {
+        "loss": 128
+      },
+      "median_win_av": null,
+      "fastest": null
+    }
+  },
+  "scratch": {
+    "first": {
+      "runs": 128,
+      "wins": 125,
+      "hard": 125,
+      "cycles": {
+        "1": 48,
+        "2": 77
+      },
+      "other": {
+        "loss": 3
+      },
+      "median_win_av": 407.96,
+      "fastest": {
+        "seed": 710023,
+        "trial": 0,
+        "status": "win",
+        "av": 304.7589334887196,
+        "phase": 3,
+        "remaining": 0.0,
+        "inputs": 395,
+        "choices": 244,
+        "cycles": 1,
+        "hard": true
+      }
+    },
+    "all": {
+      "runs": 1024,
+      "wins": 903,
+      "hard": 903,
+      "cycles": {
+        "0": 2,
+        "1": 368,
+        "2": 533
+      },
+      "other": {
+        "loss": 115,
+        "unknown": 6
+      },
+      "median_win_av": 408.204,
+      "fastest": {
+        "seed": 710073,
+        "trial": 2,
+        "status": "win",
+        "av": 294.3613533473431,
+        "phase": 3,
+        "remaining": 0.0,
+        "inputs": 389,
+        "choices": 245,
+        "cycles": 0,
+        "hard": true
+      }
+    },
+    "best": {
+      "runs": 128,
+      "wins": 128,
+      "hard": 128,
+      "cycles": {
+        "0": 2,
+        "1": 122,
+        "2": 4
+      },
+      "other": {},
+      "median_win_av": 351.407,
+      "fastest": {
+        "seed": 710073,
+        "trial": 2,
+        "status": "win",
+        "av": 294.3613533473431,
+        "phase": 3,
+        "remaining": 0.0,
+        "inputs": 389,
+        "choices": 245,
+        "cycles": 0,
+        "hard": true
+      }
+    }
+  },
+  "linear": {
+    "first": {
+      "runs": 128,
+      "wins": 125,
+      "hard": 125,
+      "cycles": {
+        "1": 102,
+        "2": 23
+      },
+      "other": {
+        "loss": 2,
+        "unknown": 1
+      },
+      "median_win_av": 364.97,
+      "fastest": {
+        "seed": 710065,
+        "trial": 0,
+        "status": "win",
+        "av": 303.53730562584883,
+        "phase": 3,
+        "remaining": 0.0,
+        "inputs": 383,
+        "choices": 227,
+        "cycles": 1,
+        "hard": true
+      }
+    },
+    "all": {
+      "runs": 1024,
+      "wins": 1011,
+      "hard": 1011,
+      "cycles": {
+        "0": 5,
+        "1": 722,
+        "2": 284
+      },
+      "other": {
+        "loss": 12,
+        "unknown": 1
+      },
+      "median_win_av": 379.135,
+      "fastest": {
+        "seed": 710099,
+        "trial": 7,
+        "status": "win",
+        "av": 293.8712684798371,
+        "phase": 3,
+        "remaining": 0.0,
+        "inputs": 395,
+        "choices": 226,
+        "cycles": 0,
+        "hard": true
+      }
+    },
+    "best": {
+      "runs": 128,
+      "wins": 128,
+      "hard": 128,
+      "cycles": {
+        "0": 3,
+        "1": 125
+      },
+      "other": {},
+      "median_win_av": 350.297,
+      "fastest": {
+        "seed": 710099,
+        "trial": 7,
+        "status": "win",
+        "av": 293.8712684798371,
+        "phase": 3,
+        "remaining": 0.0,
+        "inputs": 395,
+        "choices": 226,
+        "cycles": 0,
+        "hard": true
+      }
+    }
+  },
+  "model": {
+    "first": {
+      "runs": 128,
+      "wins": 123,
+      "hard": 123,
+      "cycles": {
+        "0": 2,
+        "1": 100,
+        "2": 21
+      },
+      "other": {
+        "loss": 4,
+        "unknown": 1
+      },
+      "median_win_av": 364.97,
+      "fastest": {
+        "seed": 710099,
+        "trial": 0,
+        "status": "win",
+        "av": 293.8712684798371,
+        "phase": 3,
+        "remaining": 0.0,
+        "inputs": 394,
+        "choices": 226,
+        "cycles": 0,
+        "hard": true
+      }
+    },
+    "all": {
+      "runs": 1024,
+      "wins": 999,
+      "hard": 999,
+      "cycles": {
+        "0": 14,
+        "1": 688,
+        "2": 297
+      },
+      "other": {
+        "loss": 24,
+        "unknown": 1
+      },
+      "median_win_av": 376.426,
+      "fastest": {
+        "seed": 710099,
+        "trial": 0,
+        "status": "win",
+        "av": 293.8712684798371,
+        "phase": 3,
+        "remaining": 0.0,
+        "inputs": 394,
+        "choices": 226,
+        "cycles": 0,
+        "hard": true
+      }
+    },
+    "best": {
+      "runs": 128,
+      "wins": 128,
+      "hard": 128,
+      "cycles": {
+        "0": 3,
+        "1": 123,
+        "2": 2
+      },
+      "other": {},
+      "median_win_av": 352.443,
+      "fastest": {
+        "seed": 710099,
+        "trial": 0,
+        "status": "win",
+        "av": 293.8712684798371,
+        "phase": 3,
+        "remaining": 0.0,
+        "inputs": 394,
+        "choices": 226,
+        "cycles": 0,
+        "hard": true
+      }
+    }
+  },
+  "original": {
+    "first": {
+      "runs": 128,
+      "wins": 113,
+      "hard": 113,
+      "cycles": {
+        "1": 66,
+        "2": 47
+      },
+      "other": {
+        "loss": 15
+      },
+      "median_win_av": 386.863,
+      "fastest": {
+        "seed": 710033,
+        "trial": 0,
+        "status": "win",
+        "av": 304.9035105472624,
+        "phase": 3,
+        "remaining": 0.0,
+        "inputs": 376,
+        "choices": 228,
+        "cycles": 1,
+        "hard": true
+      }
+    }
+  },
+  "stateless": {
+    "first": {
+      "runs": 128,
+      "wins": 127,
+      "hard": 127,
+      "cycles": {
+        "1": 107,
+        "2": 20
+      },
+      "other": {
+        "loss": 1
+      },
+      "median_win_av": 358.282,
+      "fastest": {
+        "seed": 710092,
+        "trial": 0,
+        "status": "win",
+        "av": 304.02503437628485,
+        "phase": 3,
+        "remaining": 0.0,
+        "inputs": 379,
+        "choices": 228,
+        "cycles": 1,
+        "hard": true
+      }
+    },
+    "all": {
+      "runs": 1024,
+      "wins": 1009,
+      "hard": 1009,
+      "cycles": {
+        "0": 5,
+        "1": 816,
+        "2": 188
+      },
+      "other": {
+        "loss": 14,
+        "unknown": 1
+      },
+      "median_win_av": 366.487,
+      "fastest": {
+        "seed": 710099,
+        "trial": 7,
+        "status": "win",
+        "av": 293.8712684798371,
+        "phase": 3,
+        "remaining": 0.0,
+        "inputs": 395,
+        "choices": 226,
+        "cycles": 0,
+        "hard": true
+      }
+    },
+    "best": {
+      "runs": 128,
+      "wins": 128,
+      "hard": 128,
+      "cycles": {
+        "0": 3,
+        "1": 123,
+        "2": 2
+      },
+      "other": {},
+      "median_win_av": 345.155,
+      "fastest": {
+        "seed": 710099,
+        "trial": 7,
+        "status": "win",
+        "av": 293.8712684798371,
+        "phase": 3,
+        "remaining": 0.0,
+        "inputs": 395,
+        "choices": 226,
+        "cycles": 0,
+        "hard": true
+      }
+    }
+  }
+}

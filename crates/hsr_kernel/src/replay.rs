@@ -8,7 +8,7 @@ use crate::simulator::TurnSimulator;
 use crate::vm::target_alias::ExecutionContext;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ReplayUltEntry {
     pub master_idx: usize,
     pub av: f64,
@@ -22,7 +22,7 @@ pub struct ReplayUltEntry {
     pub target_ids: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ReplayTurnMeta {
     pub master_idx: usize,
     pub av: f64,
@@ -30,7 +30,7 @@ pub struct ReplayTurnMeta {
     pub turn_seq: i32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ReplayActionEntry {
     pub master_idx: usize,
     pub av: f64,
@@ -40,7 +40,7 @@ pub struct ReplayActionEntry {
     pub target_ids: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ReplayPlan {
     pub ult_queue: std::collections::VecDeque<ReplayUltEntry>,
     pub turn_meta: Vec<ReplayTurnMeta>,
@@ -58,7 +58,7 @@ pub struct ReplayPlan {
     pub popped_turns: Vec<(String, String, usize, f64, f64)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ReplayBattleEventAction {
     pub av: f64,
     pub battle_event_id: i32,
@@ -67,7 +67,7 @@ pub struct ReplayBattleEventAction {
     pub used: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ReplayAhaTurn {
     pub av: f64,
     pub fixed_laugh_points: f64,

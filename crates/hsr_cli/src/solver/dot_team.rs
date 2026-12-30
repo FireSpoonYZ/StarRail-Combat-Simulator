@@ -678,7 +678,7 @@ mod tests {
     use super::*;
     use hsr_kernel::entity::Entity;
     use hsr_kernel::simulator::ActorSkillSet;
-    use hsr_kernel::vm::ir::{AbilityDef, CallbackDef, ModifierDef};
+    use hsr_kernel::vm::ir::{AbilityDef, ModifierDef};
     use hsr_kernel::vm::modifier_engine::AddModifierParams;
     use rustc_hash::FxHashMap;
     use serde_json::json;
@@ -1086,26 +1086,16 @@ mod tests {
         assert_eq!(profile.adaptive_sp_bias(&sim, "Battery", &signals), -2);
 
         // Verify modifier-callback scan picks up ByContainBehaviorFlag STAT_DOT.
-        let mut ab = AbilityDef::default();
-        let mut mdef = ModifierDef::default();
-        mdef.callbacks_by_event.insert(
-            "OnAfterAttack".to_string(),
-            vec![CallbackDef {
-                cb_idx: 0,
-                event: "OnAfterAttack".to_string(),
-                priority: 0,
-                has_attack_damage: false,
-                tasks: Arc::from(vec![json!({
+        Arc::make_mut(&mut sim.world.bundle).load_ability_value(
+            "Mod_Ab",
+            &json!({"Modifiers": {"MTest": {"_CallbackList": [{
+                "Event": "OnAfterAttack",
+                "CallbackConfig": [{
                     "$type": "RPG.GameCore.ByContainBehaviorFlag",
                     "Flag": "STAT_DOT_Electric"
-                })]),
-                compiled_tasks: Arc::from([]),
-            }],
+                }]
+            }]}}}),
         );
-        ab.modifiers.insert("MTest".to_string(), mdef);
-        Arc::make_mut(&mut sim.world.bundle)
-            .abilities
-            .insert("Mod_Ab".to_string(), ab);
         assert!(scan_ability(&sim, "Mod_Ab").has_dot_apply);
     }
 

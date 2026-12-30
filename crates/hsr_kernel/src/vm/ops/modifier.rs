@@ -10,13 +10,13 @@ use crate::vm::executor::{
     resolve_custom_str, AvatarChangeBlueprint, BattleEventBlueprint, BattleEventSkillMeta,
     BattleWorld, CommonSkillDef, DamageEventRecord, ElationSkillSpec, PendingAfterAttack,
     PendingElationEchoAdd, PendingElationStart, PendingElationUnit, PendingInsertAbility,
-    PendingInsertAction, RunResult, ServantBlueprint, SkillPropertyOverride, Stop, SummonMonsterBlueprint,
+    PendingInsertAction, RunResult, ServantBlueprint, SkillPropertyOverride, Stop, SummonMonsterBlueprint, Tasks,
 };
 use crate::vm::ir::{
     parse_hash_from_value, parse_postfix_expr, CompiledAbilityBundle, DynamicFloatSpec,
 };
 use crate::vm::modifier_engine::{
-    convert_property_pair, element_penetrate_prop, is_max_hp_affecting_prop, AddModifierParams,
+    convert_property_pair, element_penetrate_prop, is_max_hp_affecting_prop, AddModifierOutcome, AddModifierParams,
     ModifierDeathSource, ModifierEngine, ModifierState,
 };
 use crate::vm::predicates::{
@@ -27,13 +27,88 @@ use crate::vm::target_alias::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
-use std::cell::LazyCell;
+use std::{cell::LazyCell, sync::Arc};
 
 const RANGE_KEY_APC: u8 = 0;
 const RANGE_KEY_DVC: u8 = 1;
 const RANGE_KEY_EPC: u8 = 2;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct WatchRange {
+    value: f64,
+    delta: f64,
+    raw: f64,
+    changed: bool,
+    next: usize,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct ActiveWatch {
+    uid: u64,
+    owner: String,
+    watches: Arc<[crate::vm::ir::PropertyChangeWatch]>,
+    index: usize,
+    range: WatchRange,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(in crate::vm) struct WatchTail {
+    active: ActiveWatch,
+    rest: Vec<u64>,
+    clamped: FxHashMap<(String, String), f64>,
+}
+
+impl WatchTail {
+    pub(in crate::vm) fn resume(self, world: &mut BattleWorld, result: RunResult) -> RunResult {
+        if result.is_err() {
+            world.watch_depth = world.watch_depth.saturating_sub(1);
+            return result;
+        }
+        world.run_watches(self.rest.into_iter(), self.clamped, Some(self.active), true)
+    }
+}
+
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct DynamicCursor {
+    uid: u64,
+    watches: Arc<[crate::vm::ir::DynamicValueChangeWatch]>,
+    watch: usize,
+    range: usize,
+    meta: (String, String, String),
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(in crate::vm) struct DynamicTail {
+    active: DynamicCursor,
+    rest: Vec<u64>,
+    target: Option<String>,
+    key: i32,
+    value: f64,
+    delta: f64,
+}
+
+impl DynamicTail {
+    pub(in crate::vm) fn resume(self, world: &mut BattleWorld, result: RunResult) -> RunResult {
+        if result.is_err() {
+            world.watch_depth = world.watch_depth.saturating_sub(1);
+            return result;
+        }
+        world.run_dynamic_watches(
+            self.rest.into_iter(), self.target.as_deref(), self.key,
+            self.value, self.delta, Some(self.active), true,
+        )
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(in crate::vm) struct SubCursor {
+    index: usize,
+    targets: Vec<String>,
+    dynamics: FxHashMap<i32, f64>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(in crate::vm) struct PreparedModifier {
     targets: Vec<String>,
     mod_name: String,
@@ -45,6 +120,88 @@ pub(in crate::vm) struct PreparedModifier {
     resolved_dyn: FxHashMap<i32, f64>,
     custom_strings: FxHashMap<String, String>,
     chance: Option<f64>,
+}
+
+impl PreparedModifier {
+    pub(in crate::vm) fn valid_checkpoint(&self, step: &ModifierStep) -> bool {
+        match step {
+            ModifierStep::Next(i) => *i <= self.targets.len(),
+            ModifierStep::Chance(i, _) | ModifierStep::Added(i, ..) => *i < self.targets.len(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+enum AddStep {
+    Create,
+    Added,
+    Refresh,
+    Stack,
+    Sync(Option<u32>, Option<(i32, Option<f64>)>),
+    Notify,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(in crate::vm) struct AddBody {
+    step: AddStep,
+    owner: String,
+    name: String,
+    reference: String,
+    outcome: AddModifierOutcome,
+    original: ExecutionContext,
+    effective_ability: String,
+    master: Option<String>,
+    parent_dyn: Option<FxHashMap<i32, f64>>,
+    old_max: f64,
+    inserted_defer: bool,
+    dip: Option<(FxHashMap<String, f64>, FxHashMap<String, f64>)>,
+}
+
+impl AddBody {
+    pub(in crate::vm) fn resume(self, world: &mut BattleWorld, ctx: &mut ExecutionContext, result: RunResult) -> RunResult {
+        if let Some((props, converted)) = self.dip {
+            world.modifier_engine.restore_modifier_props_after_transient_dip(
+                self.outcome.uid, props, converted,
+            );
+            if result.is_err() {
+                if self.inserted_defer { world.deferred_hp_sync_uids.remove(&self.outcome.uid); }
+                return result;
+            }
+            world.apc_defer_depth += 1;
+        }
+        let saved = std::mem::take(ctx);
+        let mut callback = LazyCell::new(|| saved);
+        // Unlike the no-hook fast path, this modifier already owns callback locals.
+        LazyCell::force(&callback);
+        world.run_add_body(
+            &self.owner, &self.name, &self.reference, &self.outcome, &self.original,
+            &self.effective_ability, self.master.as_deref(), self.parent_dyn.as_ref(),
+            self.old_max, self.inserted_defer, &mut callback, self.step, result, true,
+        )
+    }
+}
+
+type SingleCallback = (usize, Arc<[crate::vm::ir::CompiledTask]>, Option<Arc<[Value]>>);
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(in crate::vm) struct SingleCallbacks {
+    previous: Option<(InsertListener, usize)>,
+    rest: Vec<SingleCallback>,
+}
+
+impl SingleCallbacks {
+    pub(in crate::vm) fn resume(self, world: &mut BattleWorld, ctx: &mut ExecutionContext, result: RunResult) -> RunResult {
+        ctx.listener_site = self.previous;
+        result?;
+        world.run_single_callbacks(self.rest.into_iter(), ctx, true)
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(in crate::vm) enum ModifierStep {
+    Next(usize),
+    Chance(usize, bool),
+    Added(usize, Option<String>, bool),
 }
 
 impl BattleWorld {
@@ -235,7 +392,7 @@ impl BattleWorld {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_add_modifier(
+    pub(in crate::vm) fn run_add_modifier(
         &mut self,
         owner_id: &str,
         mod_name: &str,
@@ -511,31 +668,122 @@ impl BattleWorld {
                 .modifier_engine
                 .take_modifier_props_for_transient_dip(out.uid)
             {
-                let dip_res = self.check_property_changes_immediate(Some(&dip_owner));
+                let dip_res = self.run_property_changes(Some(&dip_owner), can_suspend);
+                if let Err(Stop::Paused(mut p)) = dip_res {
+                    // The temporary removal must remain visible for the entire nested callback.
+                    p.push_parent(&mut cb_ctx);
+                    let child = out.uid;
+                    p.push_add_body(AddBody {
+                        step: AddStep::Refresh, owner: owner_id.into(), name: mod_name.into(),
+                        reference: ref_name.into(), outcome: out, original: ctx.clone(),
+                        effective_ability: eff_ab.into(), master: master_opt, parent_dyn,
+                        old_max, inserted_defer, dip: Some((saved_props, saved_conv)),
+                    });
+                    if let Some(parent) = halo_parent_uid {
+                        p.push_sub_link(parent, child, owner_id, mod_name);
+                    }
+                    return Err(Stop::Paused(p));
+                }
                 self.modifier_engine
                     .restore_modifier_props_after_transient_dip(out.uid, saved_props, saved_conv);
+                if inserted_defer && dip_res.is_err() {
+                    self.deferred_hp_sync_uids.remove(&out.uid);
+                }
                 dip_res?;
             }
         }
         self.apc_defer_depth += 1;
-        let add_body_res = (|| -> RunResult {
-            if out.is_new {
-                self.dispatch_single_modifier_event(out.uid, "OnCreate", &mut cb_ctx)?;
-                self.dispatch_single_modifier_event(out.uid, "OnAdded", &mut cb_ctx)?;
-            } else {
-                self.dispatch_single_modifier_event(out.uid, "OnRefresh", &mut cb_ctx)?;
+        let step = if out.is_new { AddStep::Create } else { AddStep::Refresh };
+        let mut result = self.run_add_body(owner_id, mod_name, ref_name, &out, ctx, eff_ab, master_opt.as_deref(),
+            parent_dyn.as_ref(), old_max, inserted_defer, &mut cb_ctx, step, Ok(()), can_suspend);
+        if let (Some(parent), Err(Stop::Paused(p))) = (halo_parent_uid, &mut result) {
+            p.push_sub_link(parent, out.uid, owner_id, mod_name);
+        }
+        result?;
+        Ok(Some(out.uid))
+    }
+
+    fn finish_on_stack(&mut self, out: &AddModifierOutcome, owner_id: &str, step: AddStep, ok: bool) {
+        let AddStep::Sync(prev_stack_ver, on_stack_trace_before) = step else { return };
+        if let Some(prev) = prev_stack_ver {
+            if let Some(m) = self.modifier_engine.by_uid.get_mut(&out.uid) {
+                if m.on_stack_version_cur == 1 {
+                    m.on_stack_version_max = 0;
+                    m.on_stack_version_cur = 0;
+                } else {
+                    m.on_stack_version_cur = prev;
+                }
             }
-            let on_stack_trace_before = if self.internal_trace.is_enabled() {
-                self.modifier_engine.get_modifier(out.uid).and_then(|m| {
-                    (!m.destroyed).then_some((m.layer, m.life_time))
-                })
-            } else {
-                None
-            };
-            {
+        }
+        if ok {
+            if let Some((before_layer, before_life_time)) = on_stack_trace_before {
+                if let Some(after) = self.modifier_engine.get_modifier(out.uid).and_then(|m| {
+                    (!m.destroyed).then(|| {
+                        (m.name.clone(), m.layer, m.life_time)
+                    })
+                }) {
+                    let (modifier, after_layer, after_life_time) = after;
+                    self.internal_trace.record(
+                        self.current_av,
+                        crate::internal_trace::InternalEventKind::ModifierOnStack {
+                            site: "legacy.add_modifier.on_stack_dispatch".to_string(),
+                            owner: owner_id.to_string(),
+                            modifier,
+                            uid: out.uid,
+                            is_new: out.is_new,
+                            replaced_existing: out.replaced_existing,
+                            before_layer,
+                            after_layer,
+                            before_life_time,
+                            after_life_time,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_add_body(
+        &mut self,
+        owner_id: &str,
+        mod_name: &str,
+        ref_name: &str,
+        out: &AddModifierOutcome,
+        ctx: &ExecutionContext,
+        eff_ab: &str,
+        master_ref: Option<&str>,
+        parent_dyn: Option<&FxHashMap<i32, f64>>,
+        old_max: f64,
+        inserted_defer: bool,
+        cb_ctx: &mut LazyCell<ExecutionContext, impl FnOnce() -> ExecutionContext>,
+        mut step: AddStep,
+        result: RunResult,
+        can_suspend: bool,
+    ) -> RunResult {
+        if matches!(step, AddStep::Sync(..)) {
+            self.finish_on_stack(out, owner_id, step, result.is_ok());
+        }
+        let mut add_body_res = result.and_then(|()| {
+            if step == AddStep::Create {
+                step = AddStep::Added;
+                self.dispatch_single_modifier_event(out.uid, "OnCreate", cb_ctx, can_suspend)?;
+            }
+            if matches!(step, AddStep::Added | AddStep::Refresh) {
+                let event = if out.is_new { "OnAdded" } else { "OnRefresh" };
+                step = AddStep::Stack;
+                self.dispatch_single_modifier_event(out.uid, event, cb_ctx, can_suspend)?;
+            }
+            if step == AddStep::Stack {
+                let on_stack_trace_before = if self.internal_trace.is_enabled() {
+                    self.modifier_engine.get_modifier(out.uid).and_then(|m| {
+                        (!m.destroyed).then_some((m.layer, m.life_time))
+                    })
+                } else {
+                    None
+                };
                 let equip_dyns = &self.equip_dynamics;
                 let entity_dyns = &self.entity_dynamics;
-                let master_ref = master_opt.as_deref();
                 self.modifier_engine.reset_properties_for_on_stack(
                     &self.bundle,
                     out.uid,
@@ -584,54 +832,26 @@ impl BattleWorld {
                         0.0
                     },
                 );
-            }
-            let prev_stack_ver = self.modifier_engine.by_uid.get_mut(&out.uid).map(|m| {
-                let prev = m.on_stack_version_cur;
-                let next_max = m.on_stack_version_max.saturating_add(1);
-                m.on_stack_version_max = next_max;
-                m.on_stack_version_cur = next_max;
-                prev
-            });
-            let on_stack_res = self.dispatch_single_modifier_event(out.uid, "OnStack", &mut cb_ctx);
-            if let Some(prev) = prev_stack_ver {
-                if let Some(m) = self.modifier_engine.by_uid.get_mut(&out.uid) {
-                    if m.on_stack_version_cur == 1 {
-                        m.on_stack_version_max = 0;
-                        m.on_stack_version_cur = 0;
-                    } else {
-                        m.on_stack_version_cur = prev;
-                    }
+                let prev_stack_ver = self.modifier_engine.by_uid.get_mut(&out.uid).map(|m| {
+                    let prev = m.on_stack_version_cur;
+                    let next_max = m.on_stack_version_max.saturating_add(1);
+                    m.on_stack_version_max = next_max;
+                    m.on_stack_version_cur = next_max;
+                    prev
+                });
+                step = AddStep::Sync(prev_stack_ver, on_stack_trace_before);
+                let result = self.dispatch_single_modifier_event(out.uid, "OnStack", cb_ctx, can_suspend);
+                if matches!(result, Err(Stop::Paused(_))) {
+                    return result;
                 }
+                self.finish_on_stack(out, owner_id, step, result.is_ok());
+                result?;
             }
-            on_stack_res?;
-            if let Some((before_layer, before_life_time)) = on_stack_trace_before {
-                if let Some(after) = self.modifier_engine.get_modifier(out.uid).and_then(|m| {
-                    (!m.destroyed).then(|| {
-                        (m.name.clone(), m.layer, m.life_time)
-                    })
-                }) {
-                    let (modifier, after_layer, after_life_time) = after;
-                    self.internal_trace.record(
-                        self.current_av,
-                        crate::internal_trace::InternalEventKind::ModifierOnStack {
-                            site: "legacy.add_modifier.on_stack_dispatch".to_string(),
-                            owner: owner_id.to_string(),
-                            modifier,
-                            uid: out.uid,
-                            is_new: out.is_new,
-                            replaced_existing: out.replaced_existing,
-                            before_layer,
-                            after_layer,
-                            before_life_time,
-                            after_life_time,
-                        },
-                    );
-                }
-            }
+            step = AddStep::Notify;
             if inserted_defer {
                 self.deferred_hp_sync_uids.remove(&out.uid);
             }
-            if !is_virtual_owner {
+            if !matches!(owner_id, "__LEVEL__" | "__LIGHT_TEAM__") {
                 self.sync_entity_hp_after_max_hp_change(owner_id, old_max, false);
             }
             let (has_dirty_hp, spd_ov, has_base_speed, has_res_delta) = self
@@ -732,13 +952,23 @@ impl BattleWorld {
                 }
             }
             Ok(())
-        })();
+        });
+        if step != AddStep::Notify {
+            if let Err(Stop::Paused(p)) = &mut add_body_res {
+                p.push_add_body(AddBody {
+                    step, owner: owner_id.into(), name: mod_name.into(), reference: ref_name.into(),
+                    outcome: out.clone(), original: ctx.clone(), effective_ability: eff_ab.into(),
+                    master: master_ref.map(str::to_owned), parent_dyn: parent_dyn.cloned(), old_max,
+                    inserted_defer, dip: None,
+                });
+                return add_body_res;
+            }
+        }
         if inserted_defer {
             self.deferred_hp_sync_uids.remove(&out.uid);
         }
-        let ability = &LazyCell::get(&cb_ctx).unwrap_or(ctx).ability_name;
-        self.finish_add_modifier(owner_id, mod_name, ref_name, ability, || &cb_ctx, &out, add_body_res)?;
-        Ok(Some(out.uid))
+        let ability = &LazyCell::get(cb_ctx).unwrap_or(ctx).ability_name;
+        self.finish_add_modifier(owner_id, mod_name, ref_name, ability, || cb_ctx, out, add_body_res, can_suspend)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1350,7 +1580,7 @@ impl BattleWorld {
                     mctx.modifier_uid = Some(uid);
                     mctx
                 });
-                self.dispatch_single_modifier_event(uid, "OnTurnEnd", &mut mctx)?;
+                self.dispatch_single_modifier_event(uid, "OnTurnEnd", &mut mctx, false).map_err(Stop::error)?;
             }
         }
         self.modifier_engine.destroyed_dyn_cache.clear();
@@ -1850,6 +2080,7 @@ impl BattleWorld {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::vm) fn attach_sub_modifiers<'a>(
         &mut self,
         parent_uid: u64,
@@ -1857,67 +2088,47 @@ impl BattleWorld {
         ref_name: &str,
         ability: &str,
         callback: impl FnOnce() -> &'a ExecutionContext,
-    ) -> Result<(), String> {
-        let eff_name = if !mod_name.is_empty() {
-            mod_name
-        } else {
-            ref_name
+        can_suspend: bool,
+        cursor: &mut Option<SubCursor>,
+    ) -> RunResult {
+        let name = if mod_name.is_empty() { ref_name } else { mod_name };
+        let Some(def) = self.bundle.lookup_modifier_with_ref(name, ref_name, ability) else {
+            return Ok(());
         };
-        let subs = {
-            let def_opt = self.bundle.lookup_modifier_with_ref(eff_name, ref_name, ability);
-            let Some(def) = def_opt else {
-                return Ok(());
-            };
-            if def.sub_modifiers.is_empty() {
-                return Ok(());
-            }
-            def.sub_modifiers.clone()
-        };
+        if def.sub_modifiers.is_empty() { return Ok(()); }
+        let subs = def.sub_modifiers.clone();
         let parent_ctx = callback();
-        for sub in subs {
-            self.sync_views();
-            if let Some(pred) = &sub.predicate {
-                if !eval_predicate(self, Some(pred), parent_ctx)? {
-                    continue;
+        let start = cursor.as_ref().map_or(0, |c| c.index);
+        for (index, sub) in subs.into_iter().enumerate().skip(start) {
+            let (targets, mut dynamics) = if let Some(saved) = cursor.take() {
+                (saved.targets, saved.dynamics)
+            } else {
+                self.sync_views();
+                if let Some(pred) = &sub.predicate {
+                    if !eval_predicate(self, Some(pred), parent_ctx)? { continue; }
                 }
-            }
-            let sub_targets = resolve_target_type(self, sub.target_type.as_ref(), parent_ctx);
-            if sub_targets.is_empty() {
-                continue;
-            }
-            let mut sub_dyn = FxHashMap::default();
-            for (dh, spec) in &sub.dynamic_values {
-                let v = spec.eval(|h| self.resolve_hash_value(h, parent_ctx), 0.0);
-                sub_dyn.insert(*dh, v);
-            }
-            let target_count = sub_targets.len();
-            for (idx, stid) in sub_targets.into_iter().enumerate() {
-                let dyn_map = if idx + 1 == target_count {
-                    std::mem::take(&mut sub_dyn)
-                } else {
-                    sub_dyn.clone()
-                };
-                if let Some(child_uid) = self.add_modifier_with_lifecycle(
-                    &stid,
-                    &sub.name,
-                    &sub.reference_mod_name,
-                    None,
-                    None,
-                    None,
-                    false,
-                    Some(parent_uid),
-        sub.is_halo,
-        dyn_map,
-        FxHashMap::default(),
-        false,
-        parent_ctx,
-                )? {
-                    self.modifier_engine.record_sub_modifier_link(
-                        parent_uid,
-                        stid,
-                        sub.name.clone(),
-                        child_uid,
-                    );
+                let targets = resolve_target_type(self, sub.target_type.as_ref(), parent_ctx);
+                if targets.is_empty() { continue; }
+                let dynamics = sub.dynamic_values.iter().map(|(key, spec)| {
+                    (*key, spec.eval(|h| self.resolve_hash_value(h, parent_ctx), 0.0))
+                }).collect();
+                (targets, dynamics)
+            };
+            let mut targets = targets.into_iter();
+            while let Some(target) = targets.next() {
+                let values = if targets.len() == 0 { std::mem::take(&mut dynamics) } else { dynamics.clone() };
+                let result = self.run_add_modifier(
+                    &target, &sub.name, &sub.reference_mod_name, None, None, None,
+                    false, Some(parent_uid), sub.is_halo, values, FxHashMap::default(),
+                    false, parent_ctx, can_suspend,
+                );
+                if let Err(stop @ Stop::Paused(_)) = result {
+                    // The child continuation links the exact instance before we advance to its siblings.
+                    *cursor = Some(SubCursor { index, targets: targets.collect(), dynamics });
+                    return Err(stop);
+                }
+                if let Some(child) = result? {
+                    self.modifier_engine.record_sub_modifier_link(parent_uid, target, sub.name.clone(), child);
                 }
             }
         }
@@ -1930,7 +2141,17 @@ impl BattleWorld {
         event_name: &str,
         ctx: &mut ExecutionContext,
     ) -> Result<(), String> {
-        for &uid in uids {
+        self.run_event_to_modifiers(uids, event_name, ctx, false).map_err(Stop::error)
+    }
+
+    pub(in crate::vm) fn run_event_to_modifiers(
+        &mut self,
+        uids: &[u64],
+        event_name: &str,
+        ctx: &mut ExecutionContext,
+        can_suspend: bool,
+    ) -> RunResult {
+        for (i, &uid) in uids.iter().enumerate() {
             let Some((owner_id, caster_id, ability_name)) = self
                 .modifier_engine
                 .get_modifier(uid)
@@ -1947,7 +2168,13 @@ impl BattleWorld {
                 mctx.modifier_uid = Some(uid);
                 mctx
             });
-            self.dispatch_single_modifier_event(uid, event_name, &mut mctx)?;
+            let mut result = self.dispatch_single_modifier_event(uid, event_name, &mut mctx, can_suspend);
+            drop(mctx);
+            if let Err(Stop::Paused(p)) = &mut result {
+                p.push_parent(ctx);
+                if i + 1 < uids.len() { p.push_modifier_events(&uids[i + 1..], event_name); }
+            }
+            result?;
         }
         Ok(())
     }
@@ -1957,7 +2184,8 @@ impl BattleWorld {
         uid: u64,
         event_name: &str,
         callback: &mut LazyCell<ExecutionContext, impl FnOnce() -> ExecutionContext>,
-    ) -> Result<(), String> {
+        can_suspend: bool,
+    ) -> RunResult {
         let need_raw_multi = self.oracle.v2_modifier_oracle_enabled;
         let Some((first_task, extra_tasks)) = self.modifier_engine.get_modifier(uid).and_then(|m| {
             let def = self.bundle.lookup_instance_modifier(
@@ -1998,20 +2226,28 @@ impl BattleWorld {
         }) else {
             return Ok(());
         };
-        let ctx = &mut **callback;
-        for (cb_idx, ctasks, raw_opt) in std::iter::once(first_task).chain(extra_tasks) {
+        self.run_single_callbacks(std::iter::once(first_task).chain(extra_tasks), callback, can_suspend)
+    }
+
+    fn run_single_callbacks(
+        &mut self,
+        mut callbacks: impl Iterator<Item = SingleCallback>,
+        ctx: &mut ExecutionContext,
+        can_suspend: bool,
+    ) -> RunResult {
+        while let Some((cb_idx, compiled, raw)) = callbacks.next() {
             let previous = ctx.listener_site.replace((InsertListener::Callback(cb_idx), self.task_path.len()));
-            let result = if let Some(raw) = raw_opt {
-                self.execute_tasks(&raw, ctx)
-            } else {
-                self.execute_compiled_tasks(&ctasks, ctx)
-            };
+            let tasks = raw.as_deref().map(Tasks::Raw).unwrap_or(Tasks::Compiled(&compiled));
+            let mut result = self.run_tasks(tasks, ctx, can_suspend, 0);
+            if let Err(Stop::Paused(p)) = &mut result {
+                p.push_callbacks(SingleCallbacks { previous, rest: callbacks.collect() });
+                return result;
+            }
             ctx.listener_site = previous;
             result?;
         }
         Ok(())
     }
-
 
     /// Pre-populate `last_apc_val` and `range_states` on all active modifiers after snapshot restore.
     pub fn seed_property_watches(&mut self) {
@@ -2093,7 +2329,22 @@ impl BattleWorld {
 
     /// Flush all entities whose `OnAbilityPropertyChange` checks were deferred.
     pub fn flush_dirty_apc(&mut self) -> Result<(), String> {
-        while !self.dirty_apc_entities.is_empty() {
+        self.run_dirty_apc(Vec::new(), false).map_err(Stop::error)
+    }
+
+    pub(in crate::vm) fn run_dirty_apc(&mut self, mut rest: Vec<String>, can_suspend: bool) -> RunResult {
+        loop {
+            while let Some(eid) = rest.pop() {
+                let mut result = self.run_property_changes(Some(&eid), can_suspend);
+                if let Err(Stop::Paused(p)) = &mut result {
+                    p.push_dirty_apc(rest);
+                    return result;
+                }
+                result?;
+            }
+            if self.dirty_apc_entities.is_empty() {
+                return Ok(());
+            }
             let mut batch: Vec<(usize, String)> = self
                 .dirty_apc_entities
                 .drain()
@@ -2107,11 +2358,8 @@ impl BattleWorld {
                 })
                 .collect();
             batch.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            for (_, eid) in batch {
-                self.check_property_changes_immediate(Some(&eid))?;
-            }
+            rest.extend(batch.into_iter().rev().map(|(_, eid)| eid));
         }
-        Ok(())
     }
 
     pub fn notify_clamped_property_change(
@@ -2130,6 +2378,10 @@ impl BattleWorld {
     }
 
     pub(crate) fn check_property_changes_immediate(&mut self, changed_owner: Option<&str>) -> Result<(), String> {
+        self.run_property_changes(changed_owner, false).map_err(Stop::error)
+    }
+
+    fn run_property_changes(&mut self, changed_owner: Option<&str>, can_suspend: bool) -> RunResult {
         if !self.modifier_engine.has_apc_watchers() || self.watch_depth >= 8 {
             return Ok(());
         }
@@ -2170,141 +2422,110 @@ impl BattleWorld {
             return Ok(());
         };
         self.watch_depth += 1;
-        let mut res = Ok(());
-        for uid in std::iter::once(f_uid).chain(extra_uids) {
-            if res.is_err() {
-                break;
-            }
-            let owned_owner;
-            let (owner_id, apc_list) = {
-                let Some(m) = self.modifier_engine.get_modifier(uid) else {
-                    continue;
+        self.run_watches(std::iter::once(f_uid).chain(extra_uids), clamped_deltas, None, can_suspend)
+    }
+
+    fn run_watches(
+        &mut self,
+        mut uids: impl Iterator<Item = u64>,
+        clamped: FxHashMap<(String, String), f64>,
+        mut pending: Option<ActiveWatch>,
+        can_suspend: bool,
+    ) -> RunResult {
+        let result = (|| {
+            loop {
+                let (uid, owner, watches, start, mut saved) = if let Some(w) = pending.take() {
+                    (w.uid, w.owner, w.watches, w.index, Some(w.range))
+                } else {
+                    let Some(uid) = uids.next() else { break };
+                    let Some(m) = self.modifier_engine.get_modifier(uid) else { continue };
+                    let Some(def) = self.bundle.lookup_instance_modifier(
+                        m.def_id, &m.name, &m.reference_mod_name, &m.ability_name,
+                    ) else { continue };
+                    (uid, m.owner_id.clone(), def.on_property_change.clone(), 0, None)
                 };
-                match self.bundle.lookup_instance_modifier(
-                    m.def_id,
-                    &m.name,
-                    &m.reference_mod_name,
-                    &m.ability_name,
-                ) {
-                    Some(def) if !def.on_property_change.is_empty() => {
-                        let owner = match changed_owner {
-                            Some(owner) if owner == m.owner_id => owner,
+                for (index, watch) in watches.iter().enumerate().skip(start) {
+                    // A listener can change the stat or remove its own modifier. Resume the
+                    // original range scan, not a fresh poll of the already-committed value.
+                    let mut range = if let Some(range) = saved.take() {
+                        range
+                    } else {
+                        let value = self.read_property_mut(&owner, &watch.property);
+                        let prev = self.last_apc_val.insert((uid, index), value);
+                        let delta = value - prev.unwrap_or(value);
+                        let raw = if clamped.is_empty() { None } else {
+                            clamped.get(&(owner.clone(), watch.property.clone())).copied()
+                        };
+                        let changed = prev.is_none() || delta.abs() >= 1e-9;
+                        if !changed && !raw.is_some_and(|d| d.abs() >= 1e-9) { continue; }
+                        WatchRange { value, delta, raw: raw.unwrap_or(delta), changed, next: 0 }
+                    };
+                    for (r, rng) in watch.ranges.iter().enumerate().skip(range.next) {
+                        if !range.changed && !rng.trigger_clamped_change { continue; }
+                        let make_ctx = |world: &BattleWorld| {
+                            let mut ctx = world.modifier_engine.get_modifier(uid)
+                                .map(|m| ExecutionContext::new(&m.caster_id, &m.ability_name))
+                                .unwrap_or_default();
+                            ctx.modifier_owner_id = Some(owner.clone());
+                            ctx.modifier_uid = Some(uid);
+                            ctx.param_entity_id = Some(owner.clone());
+                            ctx.change_value = range.delta;
+                            ctx.change_raw_delta = range.raw;
+                            ctx.change_clamped_add = (range.raw - range.delta).max(0.0);
+                            ctx.stack_property_force_refresh = true;
+                            ctx
+                        };
+                        let mut ctx = None;
+                        let (lo, hi) = match (rng.min.as_fixed(), rng.max.as_fixed()) {
+                            (Some(lo), Some(hi)) => (lo, hi),
                             _ => {
-                                owned_owner = m.owner_id.clone();
-                                &owned_owner
+                                let c = ctx.insert(make_ctx(self));
+                                (rng.min.eval(|h| self.resolve_hash_value(h, c), -1e18),
+                                 rng.max.eval(|h| self.resolve_hash_value(h, c), 1e18))
                             }
                         };
-                        (owner, std::sync::Arc::clone(&def.on_property_change))
-                    }
-                    _ => continue,
-                }
-            };
-            let mut cached_meta: Option<(String, String)> = None;
-            for (w_idx, watch) in apc_list.iter().enumerate() {
-                if res.is_err() {
-                    break;
-                }
-                let cur_val = self.read_property_mut(owner_id, &watch.property);
-                let prev_opt = self.last_apc_val.insert((uid, w_idx), cur_val);
-                let clamped_raw_delta = if clamped_deltas.is_empty() {
-                    None
-                } else {
-                    clamped_deltas
-                        .get(&(owner_id.to_owned(), watch.property.clone()))
-                        .copied()
-                };
-                let val_changed = prev_opt.is_none_or(|pv| (pv - cur_val).abs() >= 1e-9);
-                let has_clamped_delta = clamped_raw_delta.is_some_and(|rd| rd.abs() >= 1e-9);
-                if !val_changed && !has_clamped_delta {
-                    continue;
-                }
-                let clamped_delta = cur_val - prev_opt.unwrap_or(cur_val);
-                for (r_idx, rng) in watch.ranges.iter().enumerate() {
-                    if res.is_err() {
-                        break;
-                    }
-                    if !val_changed && !rng.trigger_clamped_change {
-                        continue;
-                    }
-                    let key = (RANGE_KEY_APC, w_idx, r_idx);
-                    if let (Some(lo), Some(hi)) = (rng.min.as_fixed(), rng.max.as_fixed()) {
-                        let in_range = rng.contains(cur_val, lo, hi);
-                        let was_in = self
-                            .modifier_engine
-                            .update_range_state(uid, key, in_range)
+                        let inside = rng.contains(range.value, lo, hi);
+                        let was = self.modifier_engine
+                            .update_range_state(uid, (RANGE_KEY_APC, index, r), inside)
                             .unwrap_or(false);
-                        let fire_enter = val_changed && !was_in && in_range && !rng.on_enter.is_empty();
-                        let fire_exit = val_changed && !fire_enter && was_in && !in_range && !rng.on_exit.is_empty();
-                        let fire_change = ((val_changed && in_range)
-                            || (rng.trigger_clamped_change && (val_changed || has_clamped_delta)))
-                            && !rng.on_change.is_empty();
-                        if !(fire_enter || fire_exit || fire_change) {
-                            continue;
+                        let transition = if range.changed && inside != was {
+                            if inside { &*rng.compiled_on_enter } else { &*rng.compiled_on_exit }
+                        } else { &[] };
+                        let change = if (range.changed && inside) || rng.trigger_clamped_change {
+                            &*rng.compiled_on_change
+                        } else { &[] };
+                        if transition.is_empty() && change.is_empty() { continue; }
+                        let mut ctx = ctx.unwrap_or_else(|| make_ctx(self));
+                        let mut result = Ok(());
+                        if !transition.is_empty() {
+                            result = self.run_tasks(Tasks::Compiled(transition), &mut ctx, can_suspend, 0);
                         }
-                        let (caster_id, ability_name) = cached_meta.get_or_insert_with(|| {
-                            self.modifier_engine
-                                .get_modifier(uid)
-                                .map(|m| (m.caster_id.clone(), m.ability_name.clone()))
-                                .unwrap_or_default()
-                        });
-                        let mut cb_ctx = ExecutionContext::new(caster_id.clone(), ability_name.clone());
-                        cb_ctx.modifier_owner_id = Some(owner_id.to_owned());
-                        cb_ctx.modifier_uid = Some(uid);
-                        cb_ctx.param_entity_id = Some(owner_id.to_owned());
-                        let raw_delta = clamped_raw_delta.unwrap_or(clamped_delta);
-                        cb_ctx.change_value = clamped_delta;
-                        cb_ctx.change_raw_delta = raw_delta;
-                        cb_ctx.change_clamped_add = (raw_delta - clamped_delta).max(0.0);
-                        cb_ctx.stack_property_force_refresh = true;
-                        if fire_enter {
-                            res = self.execute_compiled_tasks(&rng.compiled_on_enter, &mut cb_ctx);
-                        } else if fire_exit {
-                            res = self.execute_compiled_tasks(&rng.compiled_on_exit, &mut cb_ctx);
+                        if !change.is_empty() {
+                            if let Err(Stop::Paused(p)) = &mut result {
+                                p.push_tasks(Tasks::Compiled(change), 0);
+                            } else if result.is_ok() {
+                                result = self.run_tasks(Tasks::Compiled(change), &mut ctx, can_suspend, 0);
+                            }
                         }
-                        if res.is_ok() && fire_change {
-                            res = self.execute_compiled_tasks(&rng.compiled_on_change, &mut cb_ctx);
+                        if let Err(Stop::Paused(p)) = &mut result {
+                            range.next = r + 1;
+                            p.push_watches(WatchTail {
+                                active: ActiveWatch { uid, owner, watches: watches.clone(), index, range },
+                                rest: uids.collect(),
+                                clamped,
+                            });
+                            return result;
                         }
-                    } else {
-                        let (caster_id, ability_name) = cached_meta.get_or_insert_with(|| {
-                            self.modifier_engine
-                                .get_modifier(uid)
-                                .map(|m| (m.caster_id.clone(), m.ability_name.clone()))
-                                .unwrap_or_default()
-                        });
-                        let mut cb_ctx = ExecutionContext::new(caster_id.clone(), ability_name.clone());
-                        cb_ctx.modifier_owner_id = Some(owner_id.to_owned());
-                        cb_ctx.modifier_uid = Some(uid);
-                        cb_ctx.param_entity_id = Some(owner_id.to_owned());
-                        let raw_delta = clamped_raw_delta.unwrap_or(clamped_delta);
-                        cb_ctx.change_value = clamped_delta;
-                        cb_ctx.change_raw_delta = raw_delta;
-                        cb_ctx.change_clamped_add = (raw_delta - clamped_delta).max(0.0);
-                        cb_ctx.stack_property_force_refresh = true;
-                        let lo = rng.min.eval(|h| self.resolve_hash_value(h, &cb_ctx), -1e18);
-                        let hi = rng.max.eval(|h| self.resolve_hash_value(h, &cb_ctx), 1e18);
-                        let in_range = rng.contains(cur_val, lo, hi);
-                        let was_in = self
-                            .modifier_engine
-                            .update_range_state(uid, key, in_range)
-                            .unwrap_or(false);
-                        if val_changed && !was_in && in_range && !rng.compiled_on_enter.is_empty() {
-                            res = self.execute_compiled_tasks(&rng.compiled_on_enter, &mut cb_ctx);
-                        } else if val_changed && was_in && !in_range && !rng.compiled_on_exit.is_empty() {
-                            res = self.execute_compiled_tasks(&rng.compiled_on_exit, &mut cb_ctx);
-                        }
-                        if res.is_ok()
-                            && ((val_changed && in_range)
-                                || (rng.trigger_clamped_change && (val_changed || has_clamped_delta)))
-                            && !rng.compiled_on_change.is_empty()
-                        {
-                            res = self.execute_compiled_tasks(&rng.compiled_on_change, &mut cb_ctx);
-                        }
+                        result?;
                     }
                 }
             }
+            Ok(())
+        })();
+        if !matches!(result, Err(Stop::Paused(_))) {
+            self.watch_depth = self.watch_depth.saturating_sub(1);
         }
-        self.watch_depth = self.watch_depth.saturating_sub(1);
-        res
+        result
     }
 
     /// Check `OnDynamicValueChange` watchers when an entity or modifier dynamic value changes.
@@ -2316,6 +2537,19 @@ impl BattleWorld {
         old_val: f64,
         new_val: f64,
     ) -> Result<(), String> {
+        self.run_dynamic_changes(target_entity, mod_uid, key_hash, old_val, new_val, false)
+            .map_err(Stop::error)
+    }
+
+    pub(in crate::vm) fn run_dynamic_changes(
+        &mut self,
+        target_entity: Option<&str>,
+        mod_uid: Option<u64>,
+        key_hash: i32,
+        old_val: f64,
+        new_val: f64,
+        can_suspend: bool,
+    ) -> RunResult {
         if (new_val - old_val).abs() < 1e-12 || self.watch_depth >= 8 {
             return Ok(());
         }
@@ -2383,139 +2617,120 @@ impl BattleWorld {
             return Ok(());
         };
         self.watch_depth += 1;
-        let mut res = Ok(());
-        let delta = new_val - old_val;
-        for uid in std::iter::once(f_uid).chain(extra_uids) {
-            if res.is_err() {
-                break;
-            }
-            let dvc_list = {
-                let Some(m) = self.modifier_engine.get_modifier(uid) else {
-                    continue;
+        self.run_dynamic_watches(
+            std::iter::once(f_uid).chain(extra_uids), target_entity, key_hash,
+            new_val, new_val - old_val, None, can_suspend,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_dynamic_watches(
+        &mut self,
+        mut uids: impl Iterator<Item = u64>,
+        target: Option<&str>,
+        key: i32,
+        value: f64,
+        delta: f64,
+        mut active: Option<DynamicCursor>,
+        can_suspend: bool,
+    ) -> RunResult {
+        let result = (|| {
+            loop {
+                let (uid, watches, start, mut range_start, mut meta) = if let Some(cursor) = active.take() {
+                    (cursor.uid, cursor.watches, cursor.watch, cursor.range, Some(cursor.meta))
+                } else {
+                    let Some(uid) = uids.next() else { break };
+                    let Some(m) = self.modifier_engine.get_modifier(uid) else { continue };
+                    let Some(def) = self.bundle.lookup_instance_modifier(
+                        m.def_id, &m.name, &m.reference_mod_name, &m.ability_name,
+                    ) else { continue };
+                    (uid, def.on_dynamic_value_change.clone(), 0, 0, None)
                 };
-                match self.bundle.lookup_instance_modifier(
-                    m.def_id,
-                    &m.name,
-                    &m.reference_mod_name,
-                    &m.ability_name,
-                ) {
-                    Some(def) if !def.on_dynamic_value_change.is_empty() => {
-                        std::sync::Arc::clone(&def.on_dynamic_value_change)
-                    }
-                    _ => continue,
-                }
-            };
-            let mut cached_meta: Option<(String, String, String)> = None;
-            for (w_idx, watch) in dvc_list.iter().enumerate() {
-                if res.is_err() {
-                    break;
-                }
-                if watch.key_hash != key_hash {
-                    continue;
-                }
-                if let Some(te) = target_entity {
-                    let matches = self.modifier_engine.get_modifier(uid).is_some_and(|m| {
-                        let expected = if watch.scope_is_caster {
-                            m.caster_id.as_str()
-                        } else {
-                            m.owner_id.as_str()
+                for (w, watch) in watches.iter().enumerate().skip(start) {
+                    let first = std::mem::take(&mut range_start);
+                    if watch.key_hash != key { continue; }
+                    if first == 0 && target.is_some_and(|id| {
+                        !self.modifier_engine.get_modifier(uid).is_some_and(|m| {
+                            if watch.scope_is_caster { m.caster_id == id } else { m.owner_id == id }
+                        })
+                    }) { continue; }
+                    for (r, rng) in watch.ranges.iter().enumerate().skip(first) {
+                        let mut make_context = |world: &BattleWorld| {
+                            let (owner, caster, ability) = meta.get_or_insert_with(|| {
+                                world.modifier_engine.get_modifier(uid)
+                                    .map(|m| (m.owner_id.clone(), m.caster_id.clone(), m.ability_name.clone()))
+                                    .unwrap_or_default()
+                            });
+                            let mut ctx = ExecutionContext::new(caster.clone(), ability.clone());
+                            ctx.modifier_owner_id = Some(owner.clone());
+                            ctx.modifier_uid = Some(uid);
+                            ctx.param_entity_id = Some(owner.clone());
+                            ctx.change_value = delta;
+                            ctx.change_raw_delta = delta;
+                            ctx.change_clamped_add = delta;
+                            ctx
                         };
-                        expected == te
-                    });
-                    if !matches {
-                        continue;
-                    }
-                }
-                for (r_idx, rng) in watch.ranges.iter().enumerate() {
-                    if res.is_err() {
-                        break;
-                    }
-                    let key = (RANGE_KEY_DVC, w_idx, r_idx);
-                    let depth = self.task_path.len();
-                    let site = |event| Some((InsertListener::DynamicValue {
-                        watch: w_idx, range: r_idx, event,
-                    }, depth));
-                    if let (Some(lo), Some(hi)) = (rng.min.as_fixed(), rng.max.as_fixed()) {
-                        let in_range = rng.contains(new_val, lo, hi);
-                        let was_in = self
-                            .modifier_engine
-                            .update_range_state(uid, key, in_range)
+                        let mut ctx = None;
+                        let (lo, hi, fixed) = match (rng.min.as_fixed(), rng.max.as_fixed()) {
+                            (Some(lo), Some(hi)) => (lo, hi, true),
+                            _ => {
+                                let c = ctx.insert(make_context(self));
+                                (rng.min.eval(|h| self.resolve_hash_value(h, c), -1e18),
+                                 rng.max.eval(|h| self.resolve_hash_value(h, c), 1e18), false)
+                            }
+                        };
+                        let inside = rng.contains(value, lo, hi);
+                        let was = self.modifier_engine
+                            .update_range_state(uid, (RANGE_KEY_DVC, w, r), inside)
                             .unwrap_or(false);
-                        let fire_enter = !was_in && in_range && !rng.on_enter.is_empty();
-                        let fire_exit = !fire_enter && was_in && !in_range && !rng.on_exit.is_empty();
-                        // OnEnterRange takes precedence on the transition from
-                        // outside to inside the range. OnChange is for later
-                        // changes while already inside; firing both on entry
-                        // duplicates callbacks that declare identical tasks
-                        // (e.g. stacking modifiers).
-                        let fire_change = !fire_enter
-                            && (in_range || rng.trigger_clamped_change)
-                            && !rng.on_change.is_empty();
-                        if !(fire_enter || fire_exit || fire_change) {
-                            continue;
+                        let enter = !was && inside && !rng.compiled_on_enter.is_empty();
+                        let exit = was && !inside && !rng.compiled_on_exit.is_empty();
+                        // Fixed ranges suppress OnChange on entry; dynamic ranges may fire both.
+                        let change = !(fixed && enter) && (inside || rng.trigger_clamped_change)
+                            && !rng.compiled_on_change.is_empty();
+                        if !enter && !exit && !change { continue; }
+                        let mut ctx = ctx.unwrap_or_else(|| make_context(self));
+                        let depth = self.task_path.len();
+                        let site = |event| (InsertListener::DynamicValue { watch: w, range: r, event }, depth);
+                        let mut result = Ok(());
+                        if enter || exit {
+                            let (event, tasks) = if enter {
+                                (RangeEvent::OnEnterRange, &rng.compiled_on_enter)
+                            } else {
+                                (RangeEvent::OnExitRange, &rng.compiled_on_exit)
+                            };
+                            ctx.listener_site = Some(site(event));
+                            result = self.run_tasks(Tasks::Compiled(tasks), &mut ctx, can_suspend, 0);
                         }
-                        let (owner_id, caster_id, ability_name) = cached_meta.get_or_insert_with(|| {
-                            self.modifier_engine
-                                .get_modifier(uid)
-                                .map(|m| (m.owner_id.clone(), m.caster_id.clone(), m.ability_name.clone()))
-                                .unwrap_or_default()
-                        });
-                        let mut cb_ctx = ExecutionContext::new(caster_id.clone(), ability_name.clone());
-                        cb_ctx.modifier_owner_id = Some(owner_id.clone());
-                        cb_ctx.modifier_uid = Some(uid);
-                        cb_ctx.param_entity_id = Some(owner_id.clone());
-                        cb_ctx.change_value = delta;
-                        cb_ctx.change_raw_delta = delta;
-                        cb_ctx.change_clamped_add = delta;
-                        if fire_enter {
-                            cb_ctx.listener_site = site(RangeEvent::OnEnterRange);
-                            res = self.execute_compiled_tasks(&rng.compiled_on_enter, &mut cb_ctx);
-                        } else if fire_exit {
-                            cb_ctx.listener_site = site(RangeEvent::OnExitRange);
-                            res = self.execute_compiled_tasks(&rng.compiled_on_exit, &mut cb_ctx);
+                        if change {
+                            let site = site(RangeEvent::OnChange);
+                            if let Err(Stop::Paused(p)) = &mut result {
+                                p.push_dynamic_change(site, rng.compiled_on_change.clone());
+                            } else if result.is_ok() {
+                                ctx.listener_site = Some(site);
+                                result = self.run_tasks(Tasks::Compiled(&rng.compiled_on_change), &mut ctx, can_suspend, 0);
+                            }
                         }
-                        if res.is_ok() && fire_change {
-                            cb_ctx.listener_site = site(RangeEvent::OnChange);
-                            res = self.execute_compiled_tasks(&rng.compiled_on_change, &mut cb_ctx);
+                        if let Err(Stop::Paused(p)) = &mut result {
+                            p.push_dynamic_watches(DynamicTail {
+                                active: DynamicCursor {
+                                    uid, watches: watches.clone(), watch: w, range: r + 1,
+                                    meta: meta.expect("callback context"),
+                                },
+                                rest: uids.collect(), target: target.map(str::to_owned), key, value, delta,
+                            });
+                            return result;
                         }
-                    } else {
-                        let (owner_id, caster_id, ability_name) = cached_meta.get_or_insert_with(|| {
-                            self.modifier_engine
-                                .get_modifier(uid)
-                                .map(|m| (m.owner_id.clone(), m.caster_id.clone(), m.ability_name.clone()))
-                                .unwrap_or_default()
-                        });
-                        let mut cb_ctx = ExecutionContext::new(caster_id.clone(), ability_name.clone());
-                        cb_ctx.modifier_owner_id = Some(owner_id.clone());
-                        cb_ctx.modifier_uid = Some(uid);
-                        cb_ctx.param_entity_id = Some(owner_id.clone());
-                        cb_ctx.change_value = delta;
-                        cb_ctx.change_raw_delta = delta;
-                        cb_ctx.change_clamped_add = delta;
-                        let lo = rng.min.eval(|h| self.resolve_hash_value(h, &cb_ctx), -1e18);
-                        let hi = rng.max.eval(|h| self.resolve_hash_value(h, &cb_ctx), 1e18);
-                        let in_range = rng.contains(new_val, lo, hi);
-                        let was_in = self
-                            .modifier_engine
-                            .update_range_state(uid, key, in_range)
-                            .unwrap_or(false);
-                        if !was_in && in_range && !rng.compiled_on_enter.is_empty() {
-                            cb_ctx.listener_site = site(RangeEvent::OnEnterRange);
-                            res = self.execute_compiled_tasks(&rng.compiled_on_enter, &mut cb_ctx);
-                        } else if was_in && !in_range && !rng.compiled_on_exit.is_empty() {
-                            cb_ctx.listener_site = site(RangeEvent::OnExitRange);
-                            res = self.execute_compiled_tasks(&rng.compiled_on_exit, &mut cb_ctx);
-                        }
-                        if res.is_ok() && (in_range || rng.trigger_clamped_change) && !rng.compiled_on_change.is_empty() {
-                            cb_ctx.listener_site = site(RangeEvent::OnChange);
-                            res = self.execute_compiled_tasks(&rng.compiled_on_change, &mut cb_ctx);
-                        }
+                        result?;
                     }
                 }
             }
+            Ok(())
+        })();
+        if !matches!(result, Err(Stop::Paused(_))) {
+            self.watch_depth = self.watch_depth.saturating_sub(1);
         }
-        self.watch_depth = self.watch_depth.saturating_sub(1);
-        res
+        result
     }
 
     pub fn modify_elation_points(&mut self, value: f64, is_set: bool) -> Result<(), String> {
@@ -2750,12 +2965,24 @@ impl BattleWorld {
         can_suspend: bool,
     ) -> RunResult {
         self.sync_views_fast();
+        let targets = self.task_targets(map.get("TargetType"), ctx, can_suspend, || {
+            crate::vm::executor::TargetConsumer::Modifier(std::sync::Arc::new(map.clone()))
+        })?;
+        self.prepare_add_modifier(map, ctx, targets, can_suspend)
+    }
+
+    pub(in crate::vm) fn prepare_add_modifier(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+        targets: Vec<String>,
+        can_suspend: bool,
+    ) -> RunResult {
         let ref_name = str_val(map.get("ReferenceModifierName"));
         let mut mod_name = resolve_custom_str(map.get("ModifierName"), ctx);
         if mod_name.is_empty() {
             mod_name = ref_name.clone();
         }
-        let targets = resolve_target_type(self, map.get("TargetType"), ctx);
         let life_time = map
             .get("LifeTime")
             .map(|v| self.eval_dynamic_value(Some(v), ctx, 1.0));
@@ -2785,10 +3012,27 @@ impl BattleWorld {
         let chance_val = match map.get("Chance") {
             Some(spec) if self.free_run_rng_seed.is_some() => {
                 use crate::vm::random::RandomKind::ModifierChance;
-                if map.keys().any(|key| !matches!(key.as_str(), "$type" | "TargetType" | "ModifierName"
-                    | "Chance" | "LifeTime" | "DynamicValues" | "SuccessTaskList" | "FailTaskList"
-                    | "AliveOnly" | "StackingFlag" | "LayerAddWhenStack" | "ResistedTaskList"))
+                if map.keys().any(|key| !matches!(key.as_str(), "$type" | "TaskEnabled"
+                    | "TargetType" | "ModifierName" | "ReferenceModifierName"
+                    | "Chance" | "LifeTime" | "LifeStepImmediately"
+                    | "Count" | "MaxLayer" | "LayerAddWhenStack"
+                    | "DynamicValues" | "DynamicStrings"
+                    | "SuccessTaskList" | "FailTaskList" | "ResistedTaskList"
+                    | "AliveOnly" | "StackingFlag"
+                    // 4.8 RPG.GameCore.AddModifier pure UI/client presentation fields (0x84..0xB8).
+                    | "IsShowUIMessageFromModel" | "IsShowUIMessageOnUpdate"
+                    | "ShowUIMessageDelayTime" | "ShowUIMessageInternalTime"
+                    | "ShowUIMessageCanMerge" | "CustomUIModelAttachPointName"
+                    | "CustomOffset" | "ForceVisible" | "UseFixedPosition"
+                    | "ScreenSpaceFloatMsg" | "RefreshBuffUIDelayTime"
+                    | "InheritIconPosFromModifier"))
+                    || (map.contains_key("Count") && map.contains_key("LayerAddWhenStack"))
                     || map.get("StackingFlag").is_some_and(|flag| flag != "CharacterSkill")
+                    || ["TaskEnabled", "AliveOnly", "LifeStepImmediately"]
+                        .iter()
+                        .any(|k| map.get(*k).is_some_and(|v| v.as_bool().is_none()))
+                    || map.get("ReferenceModifierName").is_some_and(|v| v.as_str().is_none())
+                    || map.get("DynamicStrings").is_some_and(|v| v.as_object().is_none())
                     || ["SuccessTaskList", "FailTaskList"].iter().any(|k| map.get(*k).is_some_and(|v| !v.is_array()))
                     || (map.contains_key("ResistedTaskList") && !self.resistance_marker(map, ctx))
                 {
@@ -2821,7 +3065,7 @@ impl BattleWorld {
         ctx: &mut ExecutionContext,
         prepared: PreparedModifier,
         can_suspend: bool,
-        mut resumed: Option<(usize, bool)>,
+        mut resumed: Option<ModifierStep>,
     ) -> RunResult {
         let inherit = map.get("InheritCaster").and_then(Value::as_str).unwrap_or("");
         let alive_only = map.get("AliveOnly").and_then(Value::as_bool).unwrap_or(true);
@@ -2833,11 +3077,14 @@ impl BattleWorld {
             .get("FailTaskList")
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty());
-        // The lifecycle can yield once no target loop or success-task tail remains.
-        let suspend_lifecycle = can_suspend && prepared.targets.len() == 1 && !has_success_tasks;
+        let start = match &resumed {
+            Some(ModifierStep::Next(i)) => { let i = *i; resumed = None; i }
+            Some(ModifierStep::Chance(i, _) | ModifierStep::Added(i, ..)) => *i,
+            None => 0,
+        };
         let mod_name = &prepared.mod_name;
         let chance_val = prepared.chance;
-        for i in resumed.map_or(0, |(index, _)| index)..prepared.targets.len() {
+        for i in start..prepared.targets.len() {
             let tid = &prepared.targets[i];
             // A suspended target already passed the live filter and probability checks.
             if resumed.is_none() && alive_only && tid != "__LEVEL__" && tid != "__LIGHT_TEAM__" {
@@ -2849,92 +3096,100 @@ impl BattleWorld {
                     continue;
                 }
             }
-            let prev_caster = if inherit == "TargetSelf" {
-                Some(std::mem::replace(&mut ctx.caster_id, tid.clone()))
-            } else if inherit == "CasterSelf" {
-                ctx.modifier_owner_id
-                    .clone()
-                    .map(|oid| std::mem::replace(&mut ctx.caster_id, oid))
+            let (succeeded, hit_ok, add_caster, oracle_consumed) = if matches!(resumed, Some(ModifierStep::Added(..))) {
+                let Some(ModifierStep::Added(_, caster, consumed)) = resumed.take() else { unreachable!() };
+                (true, true, caster, consumed)
             } else {
-                None
-            };
-            let mut hit_ok = true;
-            let mut oracle_consumed = false;
-            if let Some((_, hit)) = resumed.take() {
-                hit_ok = hit;
-            } else if let Some(c) = chance_val {
-                if self.free_run_rng_seed.is_some() {
-                    let Some(hit) = self.pick_modifier_chance(ctx, tid, mod_name, c, can_suspend)? else {
-                        return Err(Stop::pause_modifier(map, prepared, i, ctx));
-                    };
-                    hit_ok = hit;
-                } else if c <= 0.0 {
-                    hit_ok = false;
+                let prev_caster = if inherit == "TargetSelf" {
+                    Some(std::mem::replace(&mut ctx.caster_id, tid.clone()))
+                } else if inherit == "CasterSelf" {
+                    ctx.modifier_owner_id
+                        .clone()
+                        .map(|oid| std::mem::replace(&mut ctx.caster_id, oid))
                 } else {
-                    let caster_is_enemy = self.get_entity(&ctx.caster_id).map(|e| e.is_enemy);
-                    let tgt_is_enemy = self.get_entity(tid).map(|e| e.is_enemy);
-                    if let (Some(c_enemy), Some(t_enemy)) = (caster_is_enemy, tgt_is_enemy) {
-                        if c_enemy && !t_enemy {
-                            if self.oracle.v2_modifier_oracle_enabled {
-                                hit_ok = self.check_v2_modifier_oracle(&ctx.caster_id, tid, mod_name, &ctx.ability_name);
-                                oracle_consumed = hit_ok;
-                            } else {
-                                let eff_res = self.calculate_entity_stat(tid, StatType::EffectRes, false, None);
-                                let atk_ehr = self
-                                    .get_entity(&ctx.caster_id)
-                                    .map(|e| e.base_effect_hit_rate)
-                                    .unwrap_or(0.0);
-                                if c * (1.0 + atk_ehr) * (1.0 - eff_res).max(0.0) < 0.5 {
-                                    hit_ok = false;
-                                }
-                            }
-                        } else if t_enemy {
-                            let atk_ehr = self.calculate_entity_stat(&ctx.caster_id, StatType::Ehr, false, None);
-                            let eff_res = self.calculate_entity_stat(tid, StatType::EffectRes, false, None);
-                            let eff_prob = c * (1.0 + atk_ehr) * (1.0 - eff_res).max(0.0);
-                            if eff_prob <= 1e-9 {
-                                hit_ok = false;
-                            } else if eff_prob < 1.0 - 1e-9 {
+                    None
+                };
+                let mut hit_ok = true;
+                let mut oracle_consumed = false;
+                if let Some(ModifierStep::Chance(_, hit)) = resumed.take() {
+                    hit_ok = hit;
+                } else if let Some(c) = chance_val {
+                    if self.free_run_rng_seed.is_some() {
+                        let Some(hit) = self.pick_modifier_chance(ctx, tid, mod_name, c, can_suspend)? else {
+                            if let Some(previous) = prev_caster { ctx.caster_id = previous; }
+                            return Err(Stop::pause_modifier(map, prepared, i, ctx));
+                        };
+                        hit_ok = hit;
+                    } else if c <= 0.0 {
+                        hit_ok = false;
+                    } else {
+                        let caster_is_enemy = self.get_entity(&ctx.caster_id).map(|e| e.is_enemy);
+                        let tgt_is_enemy = self.get_entity(tid).map(|e| e.is_enemy);
+                        if let (Some(c_enemy), Some(t_enemy)) = (caster_is_enemy, tgt_is_enemy) {
+                            if c_enemy && !t_enemy {
                                 if self.oracle.v2_modifier_oracle_enabled {
                                     hit_ok = self.check_v2_modifier_oracle(&ctx.caster_id, tid, mod_name, &ctx.ability_name);
                                     oracle_consumed = hit_ok;
-                                } else if has_success_tasks || has_fail_tasks {
-                                    hit_ok = eff_prob >= 0.5;
+                                } else {
+                                    let eff_res = self.calculate_entity_stat(tid, StatType::EffectRes, false, None);
+                                    let atk_ehr = self
+                                        .get_entity(&ctx.caster_id)
+                                        .map(|e| e.base_effect_hit_rate)
+                                        .unwrap_or(0.0);
+                                    if c * (1.0 + atk_ehr) * (1.0 - eff_res).max(0.0) < 0.5 {
+                                        hit_ok = false;
+                                    }
+                                }
+                            } else if t_enemy {
+                                let atk_ehr = self.calculate_entity_stat(&ctx.caster_id, StatType::Ehr, false, None);
+                                let eff_res = self.calculate_entity_stat(tid, StatType::EffectRes, false, None);
+                                let eff_prob = c * (1.0 + atk_ehr) * (1.0 - eff_res).max(0.0);
+                                if eff_prob <= 1e-9 {
+                                    hit_ok = false;
+                                } else if eff_prob < 1.0 - 1e-9 {
+                                    if self.oracle.v2_modifier_oracle_enabled {
+                                        hit_ok = self.check_v2_modifier_oracle(&ctx.caster_id, tid, mod_name, &ctx.ability_name);
+                                        oracle_consumed = hit_ok;
+                                    } else if has_success_tasks || has_fail_tasks {
+                                        hit_ok = eff_prob >= 0.5;
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-            let mut add_res = if hit_ok {
-                self.run_add_modifier(
-                    tid,
-                    mod_name,
-                    &prepared.ref_name,
-                    prepared.life_time,
-                    prepared.count,
-                    prepared.max_layer,
-                    prepared.is_layer_add,
-                    None,
-                    false,
-                    prepared.resolved_dyn.clone(),
-                    prepared.custom_strings.clone(),
-                    map.get("LifeStepImmediately").and_then(Value::as_bool).unwrap_or(false),
-                    ctx,
-                    suspend_lifecycle,
-                )
-            } else {
-                Ok(None)
+                let mut add_res = if hit_ok {
+                    self.run_add_modifier(
+                        tid,
+                        mod_name,
+                        &prepared.ref_name,
+                        prepared.life_time,
+                        prepared.count,
+                        prepared.max_layer,
+                        prepared.is_layer_add,
+                        None,
+                        false,
+                        prepared.resolved_dyn.clone(),
+                        prepared.custom_strings.clone(),
+                        map.get("LifeStepImmediately").and_then(Value::as_bool).unwrap_or(false),
+                        ctx,
+                        can_suspend,
+                    )
+                } else {
+                    Ok(None)
+                };
+                let add_caster = if prev_caster.is_some() {
+                    Some(std::mem::replace(&mut ctx.caster_id, prev_caster.unwrap()))
+                } else {
+                    None
+                };
+                if let Err(Stop::Paused(p)) = &mut add_res {
+                    p.push_parent(ctx);
+                    p.push_modifier_targets(map, prepared, ModifierStep::Added(i, add_caster, oracle_consumed));
+                    return add_res.map(|_| ());
+                }
+                (add_res?.is_some(), hit_ok, add_caster, oracle_consumed)
             };
-            let add_caster = if prev_caster.is_some() {
-                Some(std::mem::replace(&mut ctx.caster_id, prev_caster.unwrap()))
-            } else {
-                None
-            };
-            if let Err(Stop::Paused(p)) = &mut add_res {
-                p.push_parent(ctx);
-            }
-            let succeeded = add_res?.is_some();
             if succeeded {
                 if self.oracle.v2_modifier_oracle_enabled && !oracle_consumed {
                     let eff_c = add_caster.as_deref().unwrap_or(&ctx.caster_id);
@@ -2944,32 +3199,19 @@ impl BattleWorld {
                         let _ = self.check_v2_modifier_oracle(eff_c, tid, mod_name, &ctx.ability_name);
                     }
                 }
-                if let Some(Value::Array(st)) = map.get("SuccessTaskList") {
-                    let prev_p1 = std::mem::replace(&mut ctx.param_entity_id, Some(tid.clone()));
-                    let saved_ld = if ctx.local_dynamics.is_empty() { None } else { Some(ctx.local_dynamics.clone()) };
-                    let saved_td = ctx.template_dynamics.clone();
-                    let saved_cs = if ctx.custom_strings.is_empty() { None } else { Some(ctx.custom_strings.clone()) };
-                    let r = self.execute_tasks(st, ctx);
-                    ctx.param_entity_id = prev_p1;
-                    if let Some(p) = saved_ld { ctx.local_dynamics = p; } else if !ctx.local_dynamics.is_empty() { ctx.local_dynamics.clear(); }
-                    ctx.template_dynamics = saved_td;
-                    if let Some(p) = saved_cs { ctx.custom_strings = p; } else if !ctx.custom_strings.is_empty() { ctx.custom_strings.clear(); }
-                    r?;
-                }
-            } else if let Some(Value::Array(ft)) = map.get("FailTaskList") {
-                let prev_p1 = std::mem::replace(&mut ctx.param_entity_id, Some(tid.clone()));
-                let saved_ld = if ctx.local_dynamics.is_empty() { None } else { Some(ctx.local_dynamics.clone()) };
-                let saved_td = ctx.template_dynamics.clone();
-                let saved_cs = if ctx.custom_strings.is_empty() { None } else { Some(ctx.custom_strings.clone()) };
+            }
+            let key = if succeeded { "SuccessTaskList" } else { "FailTaskList" };
+            if let Some(Value::Array(tasks)) = map.get(key) {
                 let resisted = map.get("ResistedTaskList").and_then(Value::as_array)
                     .filter(|_| self.free_run_rng_seed.is_some() && chance_val.is_some() && !hit_ok);
-                let r = resisted.map_or(Ok(()), |tasks| self.execute_tasks(tasks, ctx))
-                    .and_then(|_| self.execute_tasks(ft, ctx));
-                ctx.param_entity_id = prev_p1;
-                if let Some(p) = saved_ld { ctx.local_dynamics = p; } else if !ctx.local_dynamics.is_empty() { ctx.local_dynamics.clear(); }
-                ctx.template_dynamics = saved_td;
-                if let Some(p) = saved_cs { ctx.custom_strings = p; } else if !ctx.custom_strings.is_empty() { ctx.custom_strings.clear(); }
-                r?;
+                let mut result = self.run_modifier_branch(tasks, resisted.map(Vec::as_slice), tid, ctx, can_suspend);
+                if let Err(Stop::Paused(p)) = &mut result {
+                    if i + 1 < prepared.targets.len() {
+                        p.push_modifier_targets(map, prepared, ModifierStep::Next(i + 1));
+                    }
+                    return result;
+                }
+                result?;
             }
         }
         Ok(())
@@ -3028,13 +3270,12 @@ impl BattleWorld {
         Ok(())
     }
 
-    pub(crate) fn exec_arm_infect_modifier(
+    pub(in crate::vm) fn infect_targets(
         &mut self,
         map: &serde_json::Map<String, Value>,
         ctx: &mut ExecutionContext,
+        targets: Vec<String>,
     ) -> Result<(), String> {
-        self.sync_views_fast();
-        let targets = resolve_target_type(self, map.get("TargetType"), ctx);
         if !targets.is_empty() {
             let infect_type = map
                 .get("InfectType")

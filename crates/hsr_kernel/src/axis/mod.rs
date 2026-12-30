@@ -1,4 +1,5 @@
 //! Strict data-backed battle inputs for fixed-axis execution.
+pub mod coverage;
 mod loadout;
 pub mod pool;
 pub mod session;

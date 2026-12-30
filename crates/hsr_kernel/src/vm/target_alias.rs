@@ -12,8 +12,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 use std::sync::Arc;
 
+mod resolution;
+pub(crate) use resolution::{TargetResolution, TargetStop};
+pub(in crate::vm) use resolution::{filter as filter_random_targets, shuffle as shuffle_targets};
+use resolution::{after, Combine, TargetFrame, TargetResult, Targets};
+
 /// Runtime context for executing an Ability, Modifier callback, Task, or Predicate.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ExecutionContext {
     pub caster_id: String,
     pub ability_name: String,
@@ -22,12 +27,16 @@ pub struct ExecutionContext {
     /// Static listener and parent task depth; inherited by suspended tasks.
     pub listener_site: Option<(crate::scheduler::InsertListener, usize)>,
     pub ability_target_ids: Vec<String>,
+    /// The original ability list while Retarget temporarily exposes a single visitor.
+    pub ability_owner_targets: Option<Vec<String>>,
+    pub ability_target_selection: Option<usize>,
     pub skill_target_ids: Vec<String>,
     pub attack_target_ids: Vec<String>,
     pub param_entity_id: Option<String>,
     pub param_entity2_id: Option<String>,
     pub param_skill_targets: Vec<String>,
     pub template_param_targets: Vec<String>,
+    #[serde(with = "crate::vm::checkpoint_option")]
     pub template_param_target_spec: Option<Arc<Value>>,
     pub local_dynamics: FxHashMap<i32, f64>,
     pub template_dynamics: Option<Arc<FxHashMap<i32, f64>>>,
@@ -73,6 +82,17 @@ impl ExecutionContext {
         }
     }
 
+    pub(crate) fn owner_ability_targets(&self) -> &[String] {
+        self.ability_owner_targets.as_deref().unwrap_or(&self.ability_target_ids)
+    }
+
+    pub(in crate::vm) fn current_ability_targets(&self) -> &[String] {
+        match self.ability_target_selection {
+            Some(index) => self.owner_ability_targets().get(index).map(std::slice::from_ref).unwrap_or_default(),
+            None => &self.ability_target_ids,
+        }
+    }
+
     pub fn clone_with_param(&self, param_entity_id: Option<String>) -> Self {
         let mut next = self.clone();
         next.param_entity_stack.push(self.param_entity_id.clone());
@@ -82,7 +102,7 @@ impl ExecutionContext {
 }
 
 /// Lightweight snapshot view of an entity needed by `TargetAlias` & `Predicate` evaluation.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct TargetEntityView {
     pub name: String,
     pub avatar_id: i32,
@@ -127,6 +147,8 @@ pub struct TargetEntityView {
     pub speed: f64,
     pub element: String,
     pub weaknesses: Vec<String>,
+    #[serde(default)]
+    pub base_weaknesses: Option<Vec<String>>,
     pub protected_weaknesses: Vec<String>,
     pub master_name: Option<String>,
     pub summoner_name: Option<String>,
@@ -158,6 +180,17 @@ impl TargetEntityView {
             || self.is_infinite_hp
             || self.in_deathrattle_limbo
             || self.in_servant_init
+    }
+
+    pub(crate) fn matches_alive_mask(&self, mask: &str) -> Option<bool> {
+        // 4.8 IsMatchedByAliveStateMask/2, 0x18FB220C8..22102: bits 8/9 test
+        // _IsOnStage independently of the low byte, including revivable limbo.
+        match mask {
+            "Bit_OnStage" => Some(!self.is_departed),
+            "Bit_UnStage" => Some(self.is_departed),
+            "Mask_AliveOrLimbo" => Some(self.is_alive() || self.vm_limbo_pending || self.in_revivable_limbo),
+            _ => self.matches_revivable_mask(mask),
+        }
     }
 
     // 4.8 AliveStateMask: Bit_LimboRevivable (4) is neither deathrattle (8) nor a death (32).
@@ -223,6 +256,9 @@ pub trait TargetWorld {
     }
     fn elation_time_units(&self) -> &[String] {
         &[]
+    }
+    fn random_enemy_alias(&self, _ctx: &ExecutionContext, pool: Vec<String>) -> Vec<String> {
+        pool
     }
     fn shuffle_targets(&self, _ctx: &ExecutionContext, _pool: &mut Vec<String>) -> bool {
         false
@@ -372,6 +408,9 @@ impl<'a> TargetWorld for LimboOverrideWorld<'a> {
     }
     fn elation_time_units(&self) -> &[String] {
         self.0.elation_time_units()
+    }
+    fn random_enemy_alias(&self, ctx: &ExecutionContext, pool: Vec<String>) -> Vec<String> {
+        self.0.random_enemy_alias(ctx, pool)
     }
     fn shuffle_targets(&self, ctx: &ExecutionContext, pool: &mut Vec<String>) -> bool {
         self.0.shuffle_targets(ctx, pool)
@@ -748,10 +787,10 @@ pub(crate) fn fast_trim(s: &str) -> &str {
     }
 }
 
-fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionContext) -> Vec<String> {
+fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionContext, native: Option<&super::world::BattleWorld>) -> TargetResult {
     let trimmed = fast_trim(token);
     if trimmed.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let parts_buf: Vec<&str>;
     let parts: &[&str] = if !trimmed.as_bytes().contains(&b'.') {
@@ -763,7 +802,7 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
             .filter(|s| !s.is_empty())
             .collect();
         if parts_buf.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         parts_buf.as_slice()
     };
@@ -771,7 +810,6 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
     let has_limbo_suffix = parts[1..].contains(&"GetAliveOrLimbo");
     let with_limbo = LimboOverrideWorld(world, true, world.include_phase_limbo());
     let light = if has_limbo_suffix { &with_limbo as &dyn TargetWorld } else { world };
-    let vie = viewer_is_enemy(world, ctx);
 
     let cur: Vec<String> = match base {
         "Caster" => {
@@ -882,6 +920,7 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
             }
         }
         "ParamEntity2" => ctx.param_entity2_id.clone().into_iter().collect(),
+        "AbilityTargetEntity" if ctx.ability_target_selection.is_some() => ctx.current_ability_targets().to_vec(),
         "AbilityTargetEntity" | "InherentTargetEntity" => {
             if !ctx.ability_target_ids.is_empty() {
                 ctx.ability_target_ids.clone()
@@ -909,7 +948,7 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
             }
             dedup_preserve(related)
         }
-        "AbilityTargetGroup" => ctx.ability_target_ids.clone(),
+        "AbilityTargetGroup" => ctx.owner_ability_targets().to_vec(),
         "AbilityTargetAdjoinEntity" => ctx
             .ability_target_ids
             .first()
@@ -926,8 +965,8 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
             .map(|id| adjoin_of(world, ctx, id, "right"))
             .unwrap_or_default(),
         "AbilityTargetAndAdjoinEntity" => {
-            let mut prim = resolve_single_token(world, "AbilityTargetEntity", ctx);
-            prim.extend(resolve_single_token(world, "AbilityTargetAdjoinEntity", ctx));
+            let mut prim = resolve_single_token(world, "AbilityTargetEntity", ctx, native)?;
+            prim.extend(resolve_single_token(world, "AbilityTargetAdjoinEntity", ctx, native)?);
             dedup_preserve(prim)
         }
         "SkillTargetEntityList" => {
@@ -1311,7 +1350,9 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
         }
         other => {
             if let Some(g_spec) = world.resolve_global_target_alias(other) {
-                resolve_target_type(world, Some(g_spec), ctx)
+                after(resolve_inner(world, Some(g_spec), ctx, native, None), || TargetFrame::Suffix {
+                    modifiers: parts[1..].iter().map(|s| s.to_string()).collect(),
+                })?
             } else if let Some(named) = world.named_targets(other) {
                 named
                     .iter()
@@ -1340,19 +1381,39 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
         }
     };
 
-    // Chained dot-modifiers
-    apply_dot_modifiers(world, cur, &parts[1..], ctx, vie)
+    let cur = if matches!(base, "TauntOrRandomEnemy" | "TauntOrRandomEnemyWithoutServant") {
+        match native {
+            Some(battle) => after(battle.pick_random_enemy_alias(ctx, cur, true), || TargetFrame::Suffix {
+                modifiers: parts[1..].iter().map(|s| s.to_string()).collect(),
+            })?,
+            None => world.random_enemy_alias(ctx, cur),
+        }
+    } else {
+        cur
+    };
+    apply_suffix(world, ctx, cur, parts[1..].iter().copied(), native)
 }
 
-fn apply_dot_modifiers(
+fn apply_suffix<'a>(
     world: &dyn TargetWorld,
-    mut cur: Vec<String>,
-    modifiers: &[&str],
     ctx: &ExecutionContext,
-    vie: Option<bool>,
-) -> Vec<String> {
-    for &m in modifiers {
+    mut cur: Targets,
+    mut modifiers: impl Iterator<Item = &'a str>,
+    native: Option<&super::world::BattleWorld>,
+) -> TargetResult {
+    let vie = viewer_is_enemy(world, ctx);
+    while let Some(m) = modifiers.next() {
         match m {
+            // 4.8 suffix 175 (0x19F1290CE) dispatches the same TargetShuffle.
+            "Shuffle" => {
+                if let Some(battle) = native {
+                    cur = after(resolution::shuffle(battle, ctx, cur, true, None), || TargetFrame::Suffix {
+                        modifiers: modifiers.by_ref().map(str::to_owned).collect(),
+                    })?;
+                } else {
+                    world.shuffle_targets(ctx, &mut cur);
+                }
+            }
             "GetServant" => {
                 let mut nxt = Vec::new();
                 for eid in &cur {
@@ -1609,14 +1670,14 @@ fn apply_dot_modifiers(
         }
     }
 
-    cur
+    Ok(cur)
 }
 
-fn resolve_alias_term(world: &dyn TargetWorld, term: &str, ctx: &ExecutionContext) -> Vec<String> {
+fn resolve_alias_term(
+    world: &dyn TargetWorld, term: &str, ctx: &ExecutionContext,
+    native: Option<&super::world::BattleWorld>,
+) -> TargetResult {
     let t = fast_trim(term);
-    if t.is_empty() {
-        return Vec::new();
-    }
     if t.starts_with('(') {
         let bytes = t.as_bytes();
         let mut depth = 0usize;
@@ -1634,92 +1695,69 @@ fn resolve_alias_term(world: &dyn TargetWorld, term: &str, ctx: &ExecutionContex
         }
         if let Some(ci) = close_idx {
             let inner = &t[1..ci];
-            let cur = resolve_target_alias(world, inner, ctx);
-            let rest = fast_trim(&t[ci + 1..]);
-            if rest.is_empty() {
-                return dedup_preserve(cur);
-            }
-            let mods: Vec<&str> = rest
-                .split('.')
-                .map(fast_trim)
-                .filter(|s| !s.is_empty())
-                .collect();
-            return dedup_preserve(apply_dot_modifiers(
-                world,
-                cur,
-                &mods,
-                ctx,
-                viewer_is_enemy(world, ctx),
-            ));
+            let mods = fast_trim(&t[ci + 1..]).split('.').map(fast_trim).filter(|s| !s.is_empty());
+            let cur = after(resolve_alias(world, inner, ctx, native, Vec::new(), '+'), || TargetFrame::Suffix {
+                modifiers: mods.clone().map(str::to_owned).collect(),
+            })?;
+            return apply_suffix(world, ctx, cur, mods, native);
         }
     }
-    resolve_single_token(world, t, ctx)
+    resolve_single_token(world, t, ctx, native)
 }
 
 /// Evaluate a compound `TargetAlias` expression supporting `(…)`, `+`, `-`, and `|`.
 pub fn resolve_target_alias(world: &dyn TargetWorld, alias: &str, ctx: &ExecutionContext) -> Vec<String> {
+    resolve_alias(world, alias, ctx, None, Vec::new(), '+').unwrap_or_default()
+}
+
+fn resolve_alias(
+    world: &dyn TargetWorld,
+    alias: &str,
+    ctx: &ExecutionContext,
+    native: Option<&super::world::BattleWorld>,
+    mut result: Targets,
+    mut op: char,
+) -> TargetResult {
     let s = fast_trim(alias);
     if s.is_empty() {
-        return Vec::new();
+        return Ok(result);
     }
-    // Fast paths for the hottest atomic aliases
-    match s {
-        "Caster" => return if ctx.caster_id.is_empty() { Vec::new() } else { vec![ctx.caster_id.clone()] },
-        "ParamEntity" => return ctx.param_entity_id.clone().into_iter().collect(),
-        "ModifierOwnerEntity" => {
-            let eid = ctx.modifier_owner_id.as_deref().unwrap_or(&ctx.caster_id);
-            return if eid.is_empty() { Vec::new() } else { vec![eid.to_string()] };
+    if result.is_empty() && op == '+' {
+        match s {
+            "Caster" => return Ok(if ctx.caster_id.is_empty() { Vec::new() } else { vec![ctx.caster_id.clone()] }),
+            "ParamEntity" => return Ok(ctx.param_entity_id.clone().into_iter().collect()),
+            "ModifierOwnerEntity" => {
+                let eid = ctx.modifier_owner_id.as_deref().unwrap_or(&ctx.caster_id);
+                return Ok(if eid.is_empty() { Vec::new() } else { vec![eid.to_string()] });
+            }
+            "ParamEntity2" => return Ok(ctx.param_entity2_id.clone().into_iter().collect()),
+            _ => {}
         }
-        "ParamEntity2" => return ctx.param_entity2_id.clone().into_iter().collect(),
-        _ => {}
     }
-
-    if !s.contains('+') && !s.contains('-') && !s.contains('|') && !s.contains('(') {
-        return dedup_preserve(resolve_single_token(world, s, ctx));
-    }
-
-    let mut result: Vec<String> = Vec::new();
-    let mut cur_op = '+';
-    let mut start = 0usize;
+    let mut start = 0;
     let mut depth = 0usize;
-    let bytes = s.as_bytes();
-    for i in 0..=bytes.len() {
-        if i < bytes.len() {
-            if bytes[i] == b'(' {
-                depth += 1;
-            } else if bytes[i] == b')' {
-                depth = depth.saturating_sub(1);
-            }
+    for (i, sep) in s.char_indices().map(|(i, c)| (i, Some(c))).chain(std::iter::once((s.len(), None))) {
+        match sep {
+            Some('(') => depth += 1,
+            Some(')') => depth = depth.saturating_sub(1),
+            Some('+' | '-' | '|') if depth == 0 => (),
+            None => (),
+            _ => continue,
         }
-        let is_sep = i == bytes.len() || (depth == 0 && matches!(bytes[i], b'+' | b'-' | b'|'));
-        if is_sep {
-            let term = s[start..i].trim();
-            if !term.is_empty() {
-                let items = resolve_alias_term(world, term, ctx);
-                match cur_op {
-                    '|' => {
-                        if result.is_empty() {
-                            result = dedup_preserve(items);
-                        }
-                    }
-                    '+' => {
-                        result.extend(items);
-                        result = dedup_preserve(result);
-                    }
-                    '-' => {
-                        let drop_set: FxHashSet<String> = items.into_iter().collect();
-                        result.retain(|x| !drop_set.contains(x));
-                    }
-                    _ => {}
-                }
-            }
-            if i < bytes.len() {
-                cur_op = bytes[i] as char;
-                start = i + 1;
-            }
+        if matches!(sep, Some('(' | ')')) { continue; }
+        let term = s[start..i].trim();
+        if !term.is_empty() {
+            let items = after(resolve_alias_term(world, term, ctx, native), || TargetFrame::Alias {
+                result: result.clone(), op, rest: s[i..].to_string(),
+            })?;
+            result = Combine::alias(op).merge(result, items);
+        }
+        if let Some(ch) = sep {
+            op = ch;
+            start = i + 1;
         }
     }
-    result
+    Ok(result)
 }
 
 /// Evaluate any official `TargetType` JSON node (`TargetAlias`, `TargetConcat`, `TargetSequence`, `TargetQuery`, etc.).
@@ -1728,94 +1766,61 @@ pub fn resolve_target_type(
     spec: Option<&Value>,
     ctx: &ExecutionContext,
 ) -> Vec<String> {
-    let Some(val) = spec else {
-        return if ctx.caster_id.is_empty() {
-            Vec::new()
-        } else {
-            vec![ctx.caster_id.clone()]
-        };
-    };
+    resolve_inner(world, spec, ctx, None, None).unwrap_or_default()
+}
+
+fn resolve_inner(
+    world: &dyn TargetWorld,
+    spec: Option<&Value>,
+    ctx: &ExecutionContext,
+    native: Option<&super::world::BattleWorld>,
+    resumed: Option<(usize, Targets)>,
+) -> TargetResult {
+    let val = spec.unwrap_or(&Value::Null);
     match val {
-        Value::Null => {
-            if ctx.caster_id.is_empty() {
-                Vec::new()
-            } else {
-                vec![ctx.caster_id.clone()]
-            }
-        }
+        Value::Null => Ok(if ctx.caster_id.is_empty() { Vec::new() } else { vec![ctx.caster_id.clone()] }),
         Value::String(s) => {
             let trimmed = fast_trim(s);
             if let Some(g_spec) = world.resolve_global_target_alias(trimmed) {
-                return resolve_target_type(world, Some(g_spec), ctx);
+                return resolve_inner(world, Some(g_spec), ctx, native, None);
             }
-            resolve_target_alias(world, trimmed, ctx)
+            resolve_alias(world, trimmed, ctx, native, Vec::new(), '+')
         }
         Value::Object(map) => {
             let t = map.get("$type").and_then(Value::as_str).unwrap_or("");
             if t == "RPG.GameCore.TargetAlias" || (t.is_empty() && map.contains_key("Alias")) {
                 let alias = fast_trim(map.get("Alias").and_then(Value::as_str).unwrap_or(""));
                 if let Some(g_spec) = world.resolve_global_target_alias(alias) {
-                    return resolve_target_type(world, Some(g_spec), ctx);
+                    return resolve_inner(world, Some(g_spec), ctx, native, None);
                 }
-                return resolve_target_alias(world, alias, ctx);
+                return resolve_alias(world, alias, ctx, native, Vec::new(), '+');
             }
-            if t == "RPG.GameCore.TargetConcat" {
-                let mut acc = Vec::new();
-                if let Some(Value::Array(arr)) = map.get("Targets") {
-                    for sub in arr {
-                        acc.extend(resolve_target_type(world, Some(sub), ctx));
-                    }
-                }
-                return dedup_preserve(acc);
-            }
-            if t == "RPG.GameCore.TargetCompute" {
-                let ctype = map
-                    .get("ComputeType")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Union");
-                let Some(Value::Array(arr)) = map.get("Targets") else {
-                    return Vec::new();
+            if matches!(t, "RPG.GameCore.TargetConcat" | "RPG.GameCore.TargetCompute") {
+                let op = match (t, map.get("ComputeType").and_then(Value::as_str)) {
+                    ("RPG.GameCore.TargetCompute", Some("Minus")) => Combine::Minus,
+                    ("RPG.GameCore.TargetCompute", Some("Intersect" | "Intersection")) => Combine::Intersect,
+                    _ => Combine::Union,
                 };
-                if arr.is_empty() {
-                    return Vec::new();
-                }
-                let mut acc = dedup_preserve(resolve_target_type(world, Some(&arr[0]), ctx));
-                for sub in &arr[1..] {
-                    let rhs = resolve_target_type(world, Some(sub), ctx);
-                    match ctype {
-                        "Minus" => {
-                            let rm: FxHashSet<&str> = rhs.iter().map(String::as_str).collect();
-                            acc.retain(|id| !rm.contains(id.as_str()));
-                        }
-                        "Intersect" | "Intersection" => {
-                            let keep: FxHashSet<&str> = rhs.iter().map(String::as_str).collect();
-                            acc.retain(|id| keep.contains(id.as_str()));
-                        }
-                        _ => {
-                            acc.extend(rhs);
-                            acc = dedup_preserve(acc);
-                        }
-                    }
-                }
-                return acc;
+                let Some(Value::Array(arr)) = map.get("Targets") else { return Ok(Vec::new()) };
+                return resolution::combine(world, ctx, native, op, None, arr);
             }
             if t == "RPG.GameCore.TargetFetchParamEntityList" {
                 if !ctx.param_skill_targets.is_empty() {
-                    return dedup_preserve(ctx.param_skill_targets.clone());
+                    return Ok(dedup_preserve(ctx.param_skill_targets.clone()));
                 }
                 if !ctx.ability_target_ids.is_empty() {
-                    return dedup_preserve(ctx.ability_target_ids.clone());
+                    return Ok(dedup_preserve(ctx.ability_target_ids.clone()));
                 }
                 if let Some(pid) = &ctx.param_entity_id {
-                    return vec![pid.clone()];
+                    return Ok(vec![pid.clone()]);
                 }
-                return Vec::new();
+                return Ok(Vec::new());
             }
             if t == "RPG.GameCore.TargetFetchCurrentDamageDefender" {
-                return ctx.current_damage_defender.clone().into_iter().collect();
+                return Ok(ctx.current_damage_defender.clone().into_iter().collect());
             }
             if t == "RPG.GameCore.TargetFetchElationTimeAllTargets" {
-                return world.elation_time_units().to_vec();
+                return Ok(world.elation_time_units().to_vec());
             }
             if t == "RPG.GameCore.TargetFetchUniqueNameEntity" {
                 let uname = match map.get("UniqueName") {
@@ -1828,7 +1833,7 @@ pub fn resolve_target_type(
                     _ => "",
                 };
                 if uname.is_empty() {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 }
                 let mut out = Vec::new();
                 if let Some(named) = world.named_targets(uname) {
@@ -1845,30 +1850,30 @@ pub fn resolve_target_type(
                         }
                     }
                 }
-                return dedup_preserve(out);
+                return Ok(dedup_preserve(out));
             }
             if t == "RPG.GameCore.TargetFetchCaster" || t == "RPG.GameCore.TargetFetchCurrentInsertTurnSource" {
-                return if ctx.caster_id.is_empty() {
+                return Ok(if ctx.caster_id.is_empty() {
                     Vec::new()
                 } else {
                     vec![ctx.caster_id.clone()]
-                };
+                });
             }
             if t == "RPG.GameCore.TargetFetchParamEntityByIndex" {
                 let idx = map.get("Index").and_then(Value::as_i64).unwrap_or(0) as usize;
                 if idx == 0 {
-                    return ctx.param_entity_id.clone().into_iter().collect();
+                    return Ok(ctx.param_entity_id.clone().into_iter().collect());
                 }
                 if ctx.param_entity_stack.len() >= idx {
-                    return ctx.param_entity_stack[ctx.param_entity_stack.len() - idx]
+                    return Ok(ctx.param_entity_stack[ctx.param_entity_stack.len() - idx]
                         .clone()
                         .into_iter()
-                        .collect();
+                        .collect());
                 }
                 if idx == 1 {
-                    return ctx.param_entity2_id.clone().into_iter().collect();
+                    return Ok(ctx.param_entity2_id.clone().into_iter().collect());
                 }
-                return Vec::new();
+                return Ok(Vec::new());
             }
             if t == "RPG.GameCore.TargetFetchPartner" {
                 let partner_id = map
@@ -1877,16 +1882,16 @@ pub fn resolve_target_type(
                     .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
                     .unwrap_or(0) as i32;
                 if partner_id <= 0 {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 }
-                return dedup_preserve(
+                return Ok(dedup_preserve(
                     world
                         .entities()
                         .iter()
                         .filter(|e| !e.is_enemy && e.avatar_id == partner_id)
                         .map(|e| e.name.clone())
                         .collect(),
-                );
+                ));
             }
             if t == "RPG.GameCore.TargetFetchMonsterByID" {
                 let mid = map
@@ -1894,11 +1899,11 @@ pub fn resolve_target_type(
                     .map(|v| world.eval_dynamic_num(v, ctx, 0.0).round_ties_even() as i32)
                     .unwrap_or(0);
                 if mid <= 0 {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 }
                 let alive_only = map.get("AliveOnly").and_then(Value::as_bool).unwrap_or(true);
                 let vie = viewer_is_enemy(world, ctx);
-                return dedup_preserve(
+                return Ok(dedup_preserve(
                     world
                         .entities()
                         .iter()
@@ -1910,7 +1915,7 @@ pub fn resolve_target_type(
                         })
                         .map(|e| e.name.clone())
                         .collect(),
-                );
+                ));
             }
             if t == "RPG.GameCore.TargetQuery" {
                 let team_mask = map.get("TeamTypeMask").and_then(Value::as_str).unwrap_or("");
@@ -1937,7 +1942,7 @@ pub fn resolve_target_type(
                                 return false;
                             }
                         }
-                        if let Some(matches) = e.matches_revivable_mask(alive_mask) {
+                        if let Some(matches) = e.matches_alive_mask(alive_mask) {
                             return matches && !e.is_unselectable_for(vie);
                         }
                         if dying {
@@ -1950,7 +1955,7 @@ pub fn resolve_target_type(
                 if dying && matched.len() >= 2 {
                     matched.sort_by_key(|(i, e)| (e.spawn_seq, *i));
                 }
-                return matched.into_iter().map(|(_, e)| e.name.clone()).collect();
+                return Ok(matched.into_iter().map(|(_, e)| e.name.clone()).collect());
             }
             if t == "RPG.GameCore.TargetFetchRelationGroupMember" {
                 let rel = map
@@ -1959,10 +1964,10 @@ pub fn resolve_target_type(
                     .filter(|s| !s.is_empty())
                     .unwrap_or("HPShare");
                 let Some(rel_map) = world.relation_group_map(rel) else {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 };
                 if rel_map.is_empty() {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 }
                 let anchor = ctx
                     .modifier_owner_id
@@ -1970,18 +1975,18 @@ pub fn resolve_target_type(
                     .filter(|s| !s.is_empty())
                     .unwrap_or(ctx.caster_id.as_str());
                 if anchor.is_empty() {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 }
                 let main_id = if let Some(mid) = rel_map.get(anchor) {
                     mid.as_str()
                 } else if rel_map.values().any(|v| v == anchor) {
                     anchor
                 } else {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 };
                 let mtype = map.get("MemberType").and_then(Value::as_str).unwrap_or("");
                 if mtype == "Main" {
-                    return vec![main_id.to_string()];
+                    return Ok(vec![main_id.to_string()]);
                 }
                 if mtype == "Sub" {
                     let mut subs: Vec<String> = Vec::new();
@@ -1999,37 +2004,37 @@ pub fn resolve_target_type(
                         .collect();
                     extra.sort();
                     subs.extend(extra);
-                    return subs;
+                    return Ok(subs);
                 }
-                return Vec::new();
+                return Ok(Vec::new());
             }
             if t == "RPG.GameCore.TargetSelector" {
-                let matched = map
-                    .get("Predicate")
-                    .map(|pred| world.eval_filter_predicate(pred, ctx))
-                    .unwrap_or(false);
-                let branch = if matched {
-                    map.get("SuccTarget")
-                } else {
-                    map.get("FailTarget")
-                };
-                return match branch {
-                    Some(b) => resolve_target_type(world, Some(b), ctx),
-                    None => Vec::new(),
-                };
+                return resolution::select(world, ctx, native, val);
             }
             if t == "RPG.GameCore.TargetSequence" {
                 if let Some(Value::Array(steps)) = map.get("Sequence") {
-                    if steps.is_empty() {
-                        return Vec::new();
+                    let Some(first) = steps.first() else { return Ok(Vec::new()) };
+                    let tail = |next| TargetFrame::Sequence {
+                        spec: Arc::new(val.clone()), next, limbo: world.include_limbo(),
+                        phase_limbo: world.include_phase_limbo(),
+                    };
+                    let (next, mut cur) = match resumed {
+                        Some(pair) => pair,
+                        None => (1, after(resolve_inner(world, Some(first), ctx, native, None), || tail(1))?),
+                    };
+                    if next == 0 || next > steps.len() {
+                        return Err(TargetStop::Error("invalid target sequence offset".into()));
                     }
-                    let mut cur = resolve_target_type(world, Some(&steps[0]), ctx);
-                    for step in &steps[1..] {
+                    for (i, step) in steps.iter().enumerate().skip(next) {
                         let Some(sm) = step.as_object() else { continue };
                         let st = sm.get("$type").and_then(Value::as_str).unwrap_or("");
                         match st {
                             "RPG.GameCore.TargetFilter" => {
                                 if let Some(pred) = sm.get("Predicate") {
+                                    if let Some(battle) = native.filter(|_| super::ir::pred_contains_random_chance(Some(pred))) {
+                                        cur = after(resolution::filter(battle, ctx, pred, Vec::new(), cur), || tail(i + 1))?;
+                                        continue;
+                                    }
                                     cur.retain(|tid| {
                                         let sub = ctx.clone_with_param(Some(tid.clone()));
                                         world.eval_filter_predicate(pred, &sub)
@@ -2216,7 +2221,7 @@ pub fn resolve_target_type(
                             "RPG.GameCore.TargetFilterAliveState" => {
                                 let mask = sm.get("Mask").and_then(Value::as_str).unwrap_or("Mask_AliveOnly");
                                 cur.retain(|tid| world.get_entity(tid).is_some_and(|e| {
-                                    e.matches_revivable_mask(mask).unwrap_or_else(|| {
+                                    e.matches_alive_mask(mask).unwrap_or_else(|| {
                                         if mask.contains("Dead") || mask.contains("Died") {
                                             e.current_hp <= 0.0
                                         } else {
@@ -2231,7 +2236,9 @@ pub fn resolve_target_type(
                                 );
                             }
                             "RPG.GameCore.TargetShuffle" => {
-                                if !world.shuffle_targets(ctx, &mut cur) && !ctx.suppress_damage_retarget_oracle {
+                                if let Some(battle) = native {
+                                    cur = after(resolution::shuffle(battle, ctx, cur, true, None), || tail(i + 1))?;
+                                } else if !world.shuffle_targets(ctx, &mut cur) && !ctx.suppress_damage_retarget_oracle {
                                     let dark_cands: Vec<String> = cur
                                         .iter()
                                         .filter(|cid| {
@@ -2516,20 +2523,8 @@ pub fn resolve_target_type(
                                 cur = dedup_preserve(nxt);
                             }
                             "RPG.GameCore.TargetFilterTargetType" => {
-                                if let Some(excl) = sm.get("ExcludeTargetType") {
-                                    let rm: FxHashSet<String> =
-                                        resolve_target_type(world, Some(excl), ctx)
-                                            .into_iter()
-                                            .collect();
-                                    cur.retain(|id| !rm.contains(id));
-                                }
-                                if let Some(incl) = sm.get("IncludeTargetType") {
-                                    let keep: FxHashSet<String> =
-                                        resolve_target_type(world, Some(incl), ctx)
-                                            .into_iter()
-                                            .collect();
-                                    cur.retain(|id| keep.contains(id));
-                                }
+                                cur = after(resolution::filter_types(world, ctx, native, cur,
+                                    sm.get("ExcludeTargetType"), sm.get("IncludeTargetType")), || tail(i + 1))?;
                             }
                             "RPG.GameCore.TargetSortByActionOrder" => {
                                 cur.sort_by(|a, b| {
@@ -2582,164 +2577,14 @@ pub fn resolve_target_type(
                                     .get("MatchFirst")
                                     .and_then(Value::as_bool)
                                     .unwrap_or(true);
-                                let defenders = resolve_target_type(world, sm.get("Defenders"), ctx);
-                                let mut weak_set: FxHashSet<&str> = FxHashSet::default();
-                                for did in &defenders {
-                                    if let Some(de) = world.get_entity(did) {
-                                        for w in &de.weaknesses {
-                                            weak_set.insert(w.as_str());
-                                        }
-                                    }
-                                }
-                                cur.sort_by(|a, b| {
-                                    let ma = world
-                                        .get_entity(a)
-                                        .map(|e| weak_set.contains(e.element.as_str()))
-                                        .unwrap_or(false);
-                                    let mb = world
-                                        .get_entity(b)
-                                        .map(|e| weak_set.contains(e.element.as_str()))
-                                        .unwrap_or(false);
-                                    let ord = ma.cmp(&mb);
-                                    if match_first { ord.reverse() } else { ord }
-                                });
+                                let defenders = after(resolve_inner(world, sm.get("Defenders"), ctx, native, None), ||
+                                    TargetFrame::Weakness { cur: cur.clone(), match_first })
+                                    .map_err(|e| e.then(|| tail(i + 1)))?;
+                                resolution::sort_weakness(world, &mut cur, &defenders, match_first);
                             }
                             "RPG.GameCore.TargetSortSequence" => {
                                 if let Some(Value::Array(sort_steps)) = sm.get("SortSequence") {
-                                    let pre_def_weaks: Vec<FxHashSet<String>> = sort_steps
-                                        .iter()
-                                        .map(|ss| {
-                                            if ss.get("$type").and_then(Value::as_str)
-                                                == Some("RPG.GameCore.TargetSortByWeaknessMatch")
-                                            {
-                                                let mut ws = FxHashSet::default();
-                                                for did in
-                                                    resolve_target_type(world, ss.get("Defenders"), ctx)
-                                                {
-                                                    if let Some(de) = world.get_entity(&did) {
-                                                        for w in &de.weaknesses {
-                                                            ws.insert(w.clone());
-                                                        }
-                                                    }
-                                                }
-                                                ws
-                                            } else {
-                                                FxHashSet::default()
-                                            }
-                                        })
-                                        .collect();
-                                    cur.sort_by(|a, b| {
-                                        for (idx, ss) in sort_steps.iter().enumerate() {
-                                            let Some(ssm) = ss.as_object() else { continue };
-                                            let sst = ssm
-                                                .get("$type")
-                                                .and_then(Value::as_str)
-                                                .unwrap_or("");
-                                            let ord = match sst {
-                                                "RPG.GameCore.TargetSortByAITag" => {
-                                                    let key = ssm
-                                                        .get("AITagKey")
-                                                        .and_then(Value::as_str)
-                                                        .unwrap_or("");
-                                                    let kh = crate::expr::dotnet_hash(key);
-                                                    let hi = ssm
-                                                        .get("HighestFirst")
-                                                        .and_then(Value::as_bool)
-                                                        .unwrap_or(true);
-                                                    let mc = ssm.get("MaxClamp").map(|v| {
-                                                        world.eval_dynamic_num(v, ctx, f64::INFINITY)
-                                                    });
-                                                    let mut va = world.entity_dynamic_value(a, kh);
-                                                    let mut vb = world.entity_dynamic_value(b, kh);
-                                                    if let Some(m) = mc {
-                                                        va = va.min(m);
-                                                        vb = vb.min(m);
-                                                    }
-                                                    let o = va
-                                                        .partial_cmp(&vb)
-                                                        .unwrap_or(std::cmp::Ordering::Equal);
-                                                    if hi { o.reverse() } else { o }
-                                                }
-                                                "RPG.GameCore.TargetSortByWeaknessMatch" => {
-                                                    let mf = ssm
-                                                        .get("MatchFirst")
-                                                        .and_then(Value::as_bool)
-                                                        .unwrap_or(true);
-                                                    let ws = &pre_def_weaks[idx];
-                                                    let ma = world
-                                                        .get_entity(a)
-                                                        .map(|e| ws.contains(&e.element))
-                                                        .unwrap_or(false);
-                                                    let mb = world
-                                                        .get_entity(b)
-                                                        .map(|e| ws.contains(&e.element))
-                                                        .unwrap_or(false);
-                                                    let o = ma.cmp(&mb);
-                                                    if mf { o.reverse() } else { o }
-                                                }
-                                                "RPG.GameCore.TargetSortByActionOrder" => {
-                                                    let ava = world
-                                                        .get_entity(a)
-                                                        .filter(|e| e.speed > 0.0)
-                                                        .map(|e| e.remaining_av)
-                                                        .unwrap_or(f64::INFINITY);
-                                                    let avb = world
-                                                        .get_entity(b)
-                                                        .filter(|e| e.speed > 0.0)
-                                                        .map(|e| e.remaining_av)
-                                                        .unwrap_or(f64::INFINITY);
-                                                    ava.partial_cmp(&avb)
-                                                        .unwrap_or(std::cmp::Ordering::Equal)
-                                                }
-                                                "RPG.GameCore.TargetSortByModifierValue" => {
-                                                    let mn = match ssm.get("ModifierName") {
-                                                        Some(Value::String(s)) => s.as_str(),
-                                                        Some(Value::Object(o)) => o
-                                                            .get("Value")
-                                                            .and_then(Value::as_str)
-                                                            .unwrap_or(""),
-                                                        _ => "",
-                                                    };
-                                                    let vt = ssm
-                                                        .get("ValueType")
-                                                        .and_then(Value::as_str)
-                                                        .unwrap_or("Layer");
-                                                    let hi = ssm
-                                                        .get("HighestFirst")
-                                                        .and_then(Value::as_bool)
-                                                        .unwrap_or(true);
-                                                    let va = world.modifier_value_for_entity(a, mn, vt);
-                                                    let vb = world.modifier_value_for_entity(b, mn, vt);
-                                                    let o = va
-                                                        .partial_cmp(&vb)
-                                                        .unwrap_or(std::cmp::Ordering::Equal);
-                                                    if hi { o.reverse() } else { o }
-                                                }
-                                                "RPG.GameCore.TargetSortByProperty" => {
-                                                    let prop = ssm
-                                                        .get("PropertyType")
-                                                        .or_else(|| ssm.get("Property"))
-                                                        .and_then(Value::as_str)
-                                                        .unwrap_or("CurrentHP");
-                                                    let hi = ssm
-                                                        .get("HighestFirst")
-                                                        .and_then(Value::as_bool)
-                                                        .unwrap_or(false);
-                                                    let va = world.entity_property(a, prop);
-                                                    let vb = world.entity_property(b, prop);
-                                                    let o = va
-                                                        .partial_cmp(&vb)
-                                                        .unwrap_or(std::cmp::Ordering::Equal);
-                                                    if hi { o.reverse() } else { o }
-                                                }
-                                                _ => std::cmp::Ordering::Equal,
-                                            };
-                                            if ord != std::cmp::Ordering::Equal {
-                                                return ord;
-                                            }
-                                        }
-                                        std::cmp::Ordering::Equal
-                                    });
+                                    cur = after(resolution::sort_sequence(world, ctx, native, cur, sort_steps, Vec::new()), || tail(i + 1))?;
                                 }
                             }
                             "RPG.GameCore.TargetFetchUnstageTarget" => {
@@ -2807,7 +2652,7 @@ pub fn resolve_target_type(
                                 };
                             }
                             _ => {
-                                cur = resolve_target_type(world, Some(step), ctx);
+                                cur = after(resolve_inner(world, Some(step), ctx, native, None), || tail(i + 1))?;
                             }
                         }
                     }
@@ -2826,7 +2671,7 @@ pub fn resolve_target_type(
                         });
                         if has_added_or_alive {
                             let limbo_world = LimboOverrideWorld(world, true, world.include_phase_limbo());
-                            return resolve_target_type(&limbo_world, spec, ctx);
+                            return resolve_inner(&limbo_world, spec, ctx, native, None);
                         }
                     }
                     if cur.is_empty() && !world.include_phase_limbo() {
@@ -2859,27 +2704,22 @@ pub fn resolve_target_type(
                         if has_monster_id_filter {
                             let phase_world =
                                 LimboOverrideWorld(world, world.include_limbo(), true);
-                            return resolve_target_type(&phase_world, spec, ctx);
+                            return resolve_inner(&phase_world, spec, ctx, native, None);
                         }
                     }
-                    return cur;
+                    return Ok(cur);
                 }
                 if let Some(Value::Array(arr)) = map.get("Targets") {
-                    for sub in arr {
-                        let r = resolve_target_type(world, Some(sub), ctx);
-                        if !r.is_empty() {
-                            return r;
-                        }
-                    }
+                    return resolution::combine(world, ctx, native, Combine::First, None, arr);
                 }
-                return Vec::new();
+                return Ok(Vec::new());
             }
             if let Some(alias) = map.get("Alias").and_then(Value::as_str) {
-                return resolve_target_alias(world, alias, ctx);
+                return resolve_alias(world, alias, ctx, native, Vec::new(), '+');
             }
-            Vec::new()
+            Ok(Vec::new())
         }
-        _ => Vec::new(),
+        _ => Ok(Vec::new()),
     }
 }
 

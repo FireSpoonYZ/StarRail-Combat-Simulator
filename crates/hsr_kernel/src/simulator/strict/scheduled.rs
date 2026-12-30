@@ -5,7 +5,7 @@ use crate::stage::runner::SkillEnergy;
 use crate::vm::executor::PendingElationUnit;
 use crate::vm::target_alias::ExecutionContext;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct InsertTail {
     pub(crate) actor_name: String,
     pub(crate) ability_name: String,
@@ -15,14 +15,14 @@ pub(crate) struct InsertTail {
     pub(crate) dmg_before: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ElationInsert {
     pub(crate) prev_ov: f64,
     pub(crate) prev_dyns: Vec<(i32, Option<f64>)>,
     pub(crate) param_strings: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ElationTail {
     pub(crate) unit: PendingElationUnit,
     dmg_before: usize,
@@ -35,6 +35,7 @@ impl TurnSimulator {
         &mut self,
         tail: InsertTail,
         result: Result<(), String>,
+        resumable: bool,
     ) -> Result<(), String> {
         let InsertTail {
             actor_name,
@@ -65,8 +66,11 @@ impl TurnSimulator {
             .push("CallBack_SettleSkillOrInsertAbility".to_string());
         self.world
             .dispatch_event("CheckParamFlagCallBack", None, &mut settle_ctx)?;
-        self.complete_deathrattle_action(&actor_name, priority_key.as_deref())?;
-        self.log_scheduled_action(actor_name, ability_name, skill_type, dmg_before);
+        if let Some(frame) = self.run_deathrattle_completion(&actor_name, priority_key.as_deref(), resumable)? {
+            self.suspend_insert_log(frame, actor_name, ability_name, skill_type, dmg_before);
+        } else {
+            self.log_scheduled_action(actor_name, ability_name, skill_type, dmg_before);
+        }
         Ok(())
     }
 
@@ -76,6 +80,7 @@ impl TurnSimulator {
         targets: Vec<String>,
         dmg_before: usize,
         insert: Option<ElationInsert>,
+        resumable: bool,
     ) -> Result<(), String> {
         let prev_sp_base = self.world.active_skill_sp_base;
         if unit.sp_base > 0.0 {
@@ -93,7 +98,7 @@ impl TurnSimulator {
             false,
             None,
             None,
-            self.strict.draining,
+            resumable,
         );
         let tail = ElationTail {
             unit,

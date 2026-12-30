@@ -203,7 +203,7 @@ fn stat_cache_slot(
     (exclude_transfers as usize) | ((is_enemy as usize) << 1) | (cat << 2)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct OwnerStatCache {
     valid_mask: u16,
     slot_idx: [u8; STAT_CACHE_SLOTS],
@@ -557,7 +557,7 @@ fn compute_stat_table_into(
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CasterSnapshot {
     pub caster_id: String,
     pub level: i32,
@@ -612,7 +612,7 @@ impl CasterSnapshot {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum ModifierState {
     Init = 0,
     #[default]
@@ -620,7 +620,7 @@ pub enum ModifierState {
     Destroyed = 2,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum ModifierDeathSource {
     #[default]
     None = 0,
@@ -629,7 +629,7 @@ pub enum ModifierDeathSource {
     CountZero = 9,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct VmModifierInstance {
     pub uid: u64,
     pub spawn_order: u64,
@@ -667,6 +667,7 @@ pub struct VmModifierInstance {
     pub team_block_max: f64,
     pub team_block_cur: f64,
     pub boost_point_dirty: i32,
+    #[serde(with = "crate::vm::checkpoint_option")]
     pub team_block_predicate: Option<serde_json::Value>,
     pub single_block_max: f64,
     pub single_block_cur: f64,
@@ -745,7 +746,7 @@ pub struct AddModifierParams<'a> {
 }
 
 /// Result of `ModifierEngine::add_modifier`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AddModifierOutcome {
     pub uid: u64,
     pub is_new: bool,
@@ -761,7 +762,7 @@ pub struct AddModifierOutcome {
 /// Zero-allocation callback entry returned by `collect_event_callbacks_compact`,
 /// already sorted in official execution order. Carries pre-cloned `Arc` task slices
 /// so `dispatch_event_ex` skips redundant modifier-definition & callback-list lookups.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CompactCallbackRef {
     pub priority: i32,
     pub spawn_order: u64,
@@ -866,10 +867,27 @@ const UID_PAGE: usize = 64;
 
 /// Dense sparse-set handles keep lookup and swap removal O(1). A fork only detaches
 /// the modifier being written, not every instance and its nested maps.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, serde::Serialize)]
+#[serde(transparent)]
 pub struct ModifierMap {
     dense: Vec<Arc<VmModifierInstance>>,
+    #[serde(skip)]
     uid_to_slot: Shared<Vec<Shared<[u32; UID_PAGE]>>>,
+}
+
+// A sparse page is an index, not independent state. Bound UIDs before growing it.
+const CHECKPOINT_UID_LIMIT: u64 = 1 << 24;
+
+impl<'de> serde::Deserialize<'de> for ModifierMap {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut map = Self::default();
+        for item in Vec::<VmModifierInstance>::deserialize(d)? {
+            if !(1..CHECKPOINT_UID_LIMIT).contains(&item.uid) || map.insert(item.uid, item).is_some() {
+                return Err(serde::de::Error::custom("invalid or duplicate modifier UID"));
+            }
+        }
+        Ok(map)
+    }
 }
 
 impl ModifierMap {
@@ -968,13 +986,13 @@ impl ModifierMap {
 type NamedModifiers = Shared<FxHashMap<Arc<str>, Shared<Vec<u64>>>>;
 
 // Keep both lists for the same event together so a fork detaches only that event.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 struct EventListeners {
     all: Vec<u64>,
     by_owner: FxHashMap<String, Vec<u64>>,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ModifierEngine {
     next_uid: u64,
     next_order: u64,
@@ -1016,7 +1034,7 @@ pub struct ModifierEngine {
     pub destroyed_dyn_cache: FxHashMap<u64, (String, String, FxHashMap<i32, f64>)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ModifierBindValueDelta {
     pub owner_id: String,
     pub unique_key: String,
@@ -1026,6 +1044,21 @@ pub struct ModifierBindValueDelta {
 }
 
 impl ModifierEngine {
+    pub(crate) fn valid_checkpoint(&self, bundle: &crate::vm::ir::CompiledAbilityBundle) -> bool {
+        let n = self.by_owner.len();
+        (1..CHECKPOINT_UID_LIMIT).contains(&self.next_uid)
+            && (1..CHECKPOINT_UID_LIMIT).contains(&self.next_order)
+            && n < u16::MAX as usize
+            && [self.owner_to_id.len(), self.stat_cache_by_owner.len(), self.owner_stat_epochs.len(),
+                self.owner_flag_bits.len(), self.owner_prop_uids.len()].into_iter().all(|len| len == n)
+            && self.owner_to_id.values().all(|&slot| (slot as usize) < n)
+            && self.by_uid.dense.iter().all(|m| {
+                m.uid < self.next_uid && m.spawn_order < self.next_order
+                    && m.owner_slot == self.get_owner_id(&m.owner_id).unwrap_or(u16::MAX)
+                    && (m.def_id == u32::MAX || bundle.get_modifier_by_id(m.def_id).is_some())
+            })
+    }
+
     pub fn set_bind_value_delta(&mut self, delta: ModifierBindValueDelta) {
         if !delta.unique_key.is_empty() {
             if let Some(existing) = self
@@ -3221,6 +3254,46 @@ impl ModifierEngine {
         }
         self.event_bucket_slice(event_name, hot_ev, owner_id, true)
             .is_some_and(|uids| !uids.is_empty())
+    }
+
+    pub(super) fn any_event_callback(
+        &self,
+        bundle: &CompiledAbilityBundle,
+        event: &str,
+        owner: Option<&str>,
+        matches: impl Fn(&crate::vm::ir::CallbackDef) -> bool,
+    ) -> bool {
+        let hot = crate::vm::ir::hot_event_index(event);
+        let Some(uids) = self.event_bucket_slice(event, hot, owner, owner.is_some()) else {
+            return false;
+        };
+        uids.iter().any(|&uid| {
+            let Some(m) = self.get_modifier(uid) else { return false };
+            bundle
+                .lookup_instance_modifier(m.def_id, &m.name, &m.reference_mod_name, &m.ability_name)
+                .and_then(|def| def.callbacks_by_event.get(event))
+                .is_some_and(|callbacks| callbacks.iter().any(&matches))
+        })
+    }
+
+    /// A possibly reachable callback is enough to keep the hit's native crit boundary.
+    pub(super) fn hit_reads_crit(
+        &self,
+        bundle: &CompiledAbilityBundle,
+        actor: &str,
+        target: &str,
+    ) -> bool {
+        [
+            ("OnAfterHit", Some(actor)),
+            ("OnAfterHitAll", Some(actor)),
+            ("OnAfterBeingHit", Some(target)),
+            ("OnAfterBeingHitAll", Some(target)),
+            ("OnListenAfterHit", None),
+            ("OnListenAfterBeingHit", None),
+            ("OnListenAfterBeingHitAll", None),
+        ]
+        .into_iter()
+        .any(|(event, owner)| self.any_event_callback(bundle, event, owner, |c| c.reads_crit))
     }
 
     /// Zero-String-allocation callback collector used on the hot `dispatch_event_ex` path.

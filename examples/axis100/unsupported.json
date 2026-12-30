@@ -1,0 +1,3 @@
+[
+{"name":"train-0246","split":"train","stratum":"train","team":"1220-1223-1304-1309","target":{"alpha":0.8,"av":250,"cycles":1},"unsupported":true,"path":"examples/axis100/unsupported/train-0246.json","sha256":"2ef29d3cf389c35589ebd98c4b8b94c93cb221a5ffc10fb06f9e7269cf74870c"}
+]

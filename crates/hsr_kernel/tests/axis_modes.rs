@@ -40,7 +40,11 @@ fn wait_or_basic(menu: Decision) -> Step {
     }
 }
 
-fn check_friend_select_gap(loader: &mut GameDataLoader, input: &BattleInput, count: usize) {
+fn check_friend_select_draw(loader: &mut GameDataLoader, input: &BattleInput, count: usize) {
+    use hsr_kernel::{
+        simulator::strict::Reject,
+        vm::random::{RandomKind, RandomSource},
+    };
     let mut session = Session::new(input, loader, SEED).unwrap();
     for _ in 0..count {
         let Boundary::Decision(menu) = session.advance() else {
@@ -48,35 +52,67 @@ fn check_friend_select_gap(loader: &mut GameDataLoader, input: &BattleInput, cou
         };
         session.submit(&wait_or_basic(menu)).unwrap();
     }
-    let Boundary::Unknown(gap) = session.advance() else {
-        panic!("expected FriendSelect gap")
+    session.pause_enemy_targets(true).unwrap();
+    let point = match session.advance() {
+        Boundary::Chance(point) => point,
+        got => panic!("expected a FriendSelect draw, got {got:?}"),
     };
-    assert_eq!(gap.prefix, session.prefix());
-    assert_eq!(gap.pending_random, None);
-    let target = gap.unresolved_target.as_ref().unwrap();
-    assert_eq!(target.selector, "SelectAISkillTarget/FriendSelect");
-    assert_eq!(target.id.actor, "Monster_100202022_2");
-    assert_eq!(target.skill, "Skill02");
+    assert_eq!(point.id.kind, RandomKind::EnemyTarget);
+    assert_eq!(point.id.actor, "Monster_100202022_2");
+    assert_eq!(point.id.ability, "Monster_W1_Soldier01_03_Skill02_Phase01");
     assert_eq!(
-        target.missing,
-        ["FriendSelect tie-breaking or distribution after AI filtering"]
-    );
-    assert_eq!(
-        target
+        point
             .candidates
             .iter()
-            .map(|c| c.entity.as_str())
+            .map(|c| c.value.as_str())
             .collect::<Vec<_>>(),
         ["Monster_1013010", "Monster_1012021_1", "Monster_1012021_2"]
     );
-    assert!(target.candidates.iter().all(|c| c.probability.is_none()));
-    let (review, _) = replay_axis(input, loader, session.prefix(), SEED);
-    assert_eq!(review.consumed, count);
-    eprintln!(
-        "stage {} seed {SEED}: {count} steps, unresolved {target:?}",
-        input.stage_id
+    assert!(point.candidates.iter().all(|c| c.probability == 1.0 / 3.0));
+    let mut wrong = point.id.clone();
+    wrong.spawn += 1;
+    assert_eq!(
+        session.resolve_random(&wrong, None),
+        Err(Reject::WrongAnchor)
     );
-    assert_eq!(review.outcome, Outcome::Unknown(gap));
+    assert!(matches!(
+        session.resolve_random(&point.id, Some(&point.id.actor)),
+        Err(Reject::Illegal(_))
+    ));
+    for (i, pick) in point.candidates.iter().enumerate() {
+        let mut branch = session.fork();
+        assert_eq!(
+            branch.resolve_random(&point.id, Some(&pick.value)),
+            Ok(None)
+        );
+        let trace = branch.trace();
+        let draw = &trace.random[point.cursor as usize];
+        assert_eq!((draw.selected, draw.source), (i, RandomSource::Forced));
+        let marked: Vec<_> = branch
+            .snapshot()
+            .modifiers
+            .into_iter()
+            .filter(|m| m.name == "Monster_W1_Soldier01_03_Buff" && m.caster == point.id.actor)
+            .map(|m| m.owner)
+            .collect();
+        assert_eq!(marked, [pick.value.as_str()]);
+    }
+    assert_eq!(session.advance(), Boundary::Chance(point.clone()));
+    assert_eq!(session.snapshot().random_cursor, point.cursor);
+    session.pause_enemy_targets(false).unwrap();
+    assert_eq!(session.resolve_random(&point.id, None), Ok(None));
+    let Boundary::Decision(next) = session.advance() else {
+        panic!("expected next menu")
+    };
+    let (review, replay) = replay_axis(input, loader, session.prefix(), SEED);
+    assert_eq!(review.consumed, count);
+    assert_eq!(review.outcome, Outcome::Exhausted { next: next.anchor });
+    let replay = replay.unwrap();
+    assert_eq!(session.trace().random, replay.trace().random);
+    assert_eq!(
+        serde_json::to_value(session.snapshot()).unwrap(),
+        serde_json::to_value(replay.snapshot()).unwrap()
+    );
 }
 
 // Check the frozen menu at each input, then replay exactly those steps from a fresh world.
@@ -279,7 +315,7 @@ fn axis_modes_live_turn_targets_wave_ticks_handoff_and_shadow_settlement() {
     });
     moc.avatars = trained.avatars[2..].to_vec();
     moc.pre_battle = None;
-    check_friend_select_gap(&mut loader, &moc, 22);
+    check_friend_select_draw(&mut loader, &moc, 22);
     let old: Vec<Step> =
         serde_json::from_str(include_str!("fixtures/axis480-moc-5701-node1.json")).unwrap();
     assert_eq!(old.len(), 71);
@@ -327,7 +363,7 @@ fn axis_modes_live_turn_targets_wave_ticks_handoff_and_shadow_settlement() {
     );
 
     moc.avatars = trained.avatars[..2].to_vec();
-    check_friend_select_gap(&mut loader, &moc, 7);
+    check_friend_select_draw(&mut loader, &moc, 7);
     // The historical node in this fixture is not today's upper result. Reuse its inputs only.
     let lower = axis_sources::moc_lower();
     assert_eq!(lower.len(), 7);

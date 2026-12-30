@@ -154,7 +154,7 @@ fn repeated_pause_keeps_on_add_then_on_start_and_absolute_task_path() {
 }
 
 #[test]
-fn unsupported_ancestor_is_a_gap_and_failed_resume_unwinds() {
+fn synchronous_ancestor_is_a_gap_and_failed_resume_unwinds() {
     let mut unsupported = actor();
     unsupported.bundle_mut().load_ability_value(
         "delayed",
@@ -165,7 +165,7 @@ fn unsupported_ancestor_is_a_gap_and_failed_resume_unwinds() {
     unsupported.pause_random_configs(true).unwrap();
     let ctx = ExecutionContext::new("actor", "delayed");
     let error = unsupported
-        .execute_resumable_ability("delayed", ctx, "OnStart")
+        .execute_ability("delayed", ctx, "OnStart")
         .unwrap_err();
     assert!(error.contains("unsupported random continuation"));
     assert_eq!(unsupported.random_error(), Some(error));
@@ -807,6 +807,45 @@ fn modifier_callbacks_and_children_share_locals_without_changing_the_caller() {
 }
 
 #[test]
+fn child_modifier_pauses_before_linking_and_resumes_only_the_remaining_siblings() {
+    let mut world = actor();
+    world.add_entity(Entity::new(EntityId(2), "other", 100., 1000., false));
+    world.bundle_mut().load_ability_value("cast", &json!({
+        "OnStart":[{"$type":"RPG.GameCore.AddModifier", "TargetType":{"Alias":"Caster"}, "ModifierName":"parent"},add(3,1)],
+        "Modifiers":{
+            "parent":{"AdditionConfig":{"SubModifierList":[
+                {"Name":"child","TargetType":{"Alias":"AllLightTeam"}},
+                {"Name":"last","TargetType":{"Alias":"Caster"}}
+            ]}},
+            "child":{"_CallbackList":[{"Event":"OnCreate","CallbackConfig":[add(1,1),draw(),add(2,1)]}]},
+            "last":{}
+        }
+    }));
+    let mut direct = world.clone();
+    let ctx = ExecutionContext::new("actor", "cast");
+    direct.execute_ability("cast", ctx.clone(), "OnStart").unwrap();
+    world.pause_random_configs(true).unwrap();
+    let mut paused = world.execute_resumable_ability("cast", ctx, "OnStart").unwrap();
+    let uid = world.modifier_engine.owner_modifier_uids_slice("actor",Some("parent"))[0];
+    for n in 0..2 {
+        let point = world.pending_random().unwrap();
+        assert_eq!(world.modifier_engine.get_modifier(uid).unwrap().sub_modifier_links.len(), n);
+        assert!(paused.as_ref().unwrap().valid_checkpoint(&point, &world.task_path));
+        let mut bytes = vec![];
+        ciborium::into_writer(&paused, &mut bytes).unwrap();
+        paused = ciborium::from_reader(bytes.as_slice()).unwrap();
+        world.resume_ability(&mut paused, &point.id, None).unwrap();
+    }
+    finished(&world);
+    assert_eq!(fields(&world)[..3], [Some(2.), Some(2.), Some(1.)]);
+    let links = &world.modifier_engine.get_modifier(uid).unwrap().sub_modifier_links;
+    assert_eq!(links.len(), 3);
+    assert_eq!(links, &direct.modifier_engine.get_modifier(uid).unwrap().sub_modifier_links);
+    assert_eq!(world.random_events(), direct.random_events());
+    assert_eq!(world.task_count, direct.task_count);
+}
+
+#[test]
 fn listener_siblings_inherit_parent_locals_but_share_hit_changes_even_on_error() {
     let mut world = actor();
     let change = json!({"$type":"RPG.GameCore.ModifyDamageData", "DamageValue":3});
@@ -920,35 +959,45 @@ fn listener_snapshot_and_lifecycle_continue_in_order_and_unwind_on_failure() {
 }
 
 #[test]
-fn unsupported_add_ancestors_refuse_a_listener_pause() {
-    for (event, success) in [
-        ("OnCreate", json!([])),
-        ("OnModifierAdd", json!([add(1, 1)])),
-    ] {
-        let mut world = actor();
-        world.bundle_mut().load_global_modifier_value(
-            "hook",
-            &json!({"_CallbackList":[{"Event":event,"CallbackConfig":[draw()]}]}),
-        );
-        world.bundle_mut().load_ability_value(
-            "cast",
-            &json!({"OnStart":[
-                {"$type":"RPG.GameCore.AddModifier", "TargetType":{"Alias":"Caster"},
-                 "ModifierName":"hook", "SuccessTaskList":success}, add(2,1)
-            ]}),
-        );
-        world.pause_random_configs(true).unwrap();
-        let error = world
-            .execute_resumable_ability("cast", ExecutionContext::new("actor", "cast"), "OnStart")
-            .unwrap_err();
-        assert!(error.contains("unsupported random continuation"), "{error}");
-        assert_eq!(world.apc_defer_depth, 0);
-        assert!(world.active_listener_events.is_empty());
-        assert!(world.deferred_hp_sync_uids.is_empty());
-        assert_eq!(fields(&world), [None; 6]);
-        assert_eq!(world.random_cursor(), 0);
-        finished(&world);
+fn modifier_hooks_and_success_tails_resume_before_the_next_target() {
+    let mut world = actor();
+    world.add_entity(Entity::new(EntityId(2), "friend", 90., 1000., false));
+    let hook = |event, k| json!({"Event":event,"CallbackConfig":[add(k,1),draw()]});
+    world.bundle_mut().load_global_modifier_value(
+        "hook",
+        &json!({"_CallbackList":[hook("OnCreate",1),hook("OnCreate",2),hook("OnAdded",3),
+              hook("OnStack",4),hook("OnModifierAdd",5)]}),
+    );
+    world.bundle_mut().load_ability_value(
+        "cast",
+        &json!({"OnStart":[local(19),
+            {"$type":"RPG.GameCore.AddModifier", "TargetType":{"Alias":"AllLightTeam"},
+             "ModifierName":"hook", "SuccessTaskList":[draw(),add(6,1)]}, copy_local(7)
+        ]}),
+    );
+    let ctx = ExecutionContext::new("actor", "cast");
+    let mut direct = world.clone();
+    direct.execute_ability("cast", ctx.clone(), "OnStart").unwrap();
+    world.pause_random_configs(true).unwrap();
+    let mut paused = world.execute_resumable_ability("cast", ctx, "OnStart").unwrap();
+    for cursor in 0..12 {
+        let point = world.pending_random().unwrap();
+        assert_eq!(point.cursor, cursor);
+        assert_eq!(world.apc_defer_depth, usize::from(cursor % 6 < 5));
+        assert_eq!(world.deferred_hp_sync_uids.len(), usize::from(cursor % 6 < 4));
+        assert_eq!(world.modifier_engine.has_modifier("friend", "hook", None), cursor >= 6);
+        assert_eq!(world.entity_dynamics.get_str("actor", 7), None);
+        world.resume_ability(&mut paused, &point.id, None).unwrap();
     }
+    assert!(paused.is_none());
+    assert_eq!(world.apc_defer_depth, 0);
+    assert!(world.active_listener_events.is_empty());
+    assert!(world.deferred_hp_sync_uids.is_empty());
+    assert_eq!(fields(&world), [2.,2.,2.,2.,2.,2.].map(Some));
+    assert_eq!(world.entity_dynamics.get_str("actor", 7), Some(19.));
+    assert_eq!(world.random_events(), direct.random_events());
+    assert_eq!(world.task_count, direct.task_count);
+    finished(&world);
 }
 
 #[test]
@@ -1086,6 +1135,106 @@ fn gluttony_480_random_bullet_resumes_the_original_modifier_template_and_shoot_t
     assert_eq!(world.random_events(), direct.random_events());
     assert_eq!(world.task_count, direct.task_count);
     assert_eq!(bullet(&world), bullet(&direct));
+}
+
+#[test]
+fn dynamic_watches_resume_before_derived_writes_and_remaining_targets() {
+    let mut world = actor();
+    world.add_entity(Entity::new(EntityId(2), "other", 100., 1000., false));
+    let rule = hsr_data::character::DERIVED_ADDITIVE_DYNAMIC_RULES.iter()
+        .find(|rule| rule.propagate_at_runtime).unwrap();
+    world.bundle_mut().load_global_modifier_value("watch", &json!({
+        "OnDynamicValueChange":[
+            {"Key":{"Hash":rule.bonus_hash},"Ranges":[
+                {"Min":1,"OnEnterRange":[add(1,1),draw(),add(2,1)],"OnChange":[add(6,1)]},
+                {"Min":1,"OnChange":[add(3,1)]}
+            ]},
+            {"Key":{"Hash":rule.derived_hash},"Ranges":[{"OnChange":[draw(),add(4,1)]}]}
+        ]
+    }));
+    for name in ["actor", "other"] {
+        world.entity_dynamics.insert_str(name, rule.base_hash, 10.);
+        world.entity_dynamics.insert_str(name, rule.derived_hash, 10.);
+        world.grant_modifier_simple(name, "actor", "watch").unwrap().unwrap();
+    }
+    world.bundle_mut().load_ability_value("cast", &json!({"OnStart":[
+        local(19), {"$type":"RPG.GameCore.SetDynamicValueByAddValue","TargetType":{"Alias":"AllLightTeam"},
+            "DynamicKey":{"Hash":rule.bonus_hash},"AddValue":2}, copy_local(5)
+    ]}));
+    let ctx = ExecutionContext::new("actor", "cast");
+    let mut direct = world.clone();
+    direct.execute_ability("cast", ctx.clone(), "OnStart").unwrap();
+    world.pause_random_configs(true).unwrap();
+    let mut paused = world.execute_resumable_ability("cast", ctx, "OnStart").unwrap();
+    assert_eq!(world.entity_dynamics.get_str("actor", rule.derived_hash), Some(10.));
+    assert_eq!(world.entity_dynamics.get_str("other", rule.bonus_hash), None);
+    for _ in 0..4 {
+        let point = world.pending_random().unwrap();
+        assert!(paused.as_ref().unwrap().valid_checkpoint(&point, &world.task_path));
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&paused, &mut bytes).unwrap();
+        paused = ciborium::from_reader(bytes.as_slice()).unwrap();
+        world.resume_ability(&mut paused, &point.id, None).unwrap();
+    }
+    finished(&world);
+    assert_eq!(world.watch_depth, 0);
+    assert_eq!(world.random_events(), direct.random_events());
+    assert_eq!(world.task_count, direct.task_count);
+    assert_eq!(fields(&world), fields(&direct));
+    assert_eq!(fields(&world)[4..], [Some(19.), None]);
+    for name in ["actor", "other"] {
+        let baseline = direct.entity_dynamics.get_str(name, rule.derived_hash);
+        assert_eq!(world.entity_dynamics.get_str(name, rule.derived_hash), baseline, "{name}: resumed");
+        assert_eq!(baseline, Some(12.), "{name}: uninterrupted");
+    }
+}
+
+#[test]
+fn break_listeners_resume_on_both_sides_of_damage_without_repeating_the_hit() {
+    let mut world = actor();
+    world.record_break_damage = true;
+    let mut mob = Entity::new(EntityId(2), "mob", 100., 100_000., true);
+    mob.max_toughness = 60.;
+    mob.current_toughness = 10.;
+    mob.max_red_stance = 15.;
+    mob.red_stance_count = 1;
+    mob.weaknesses = vec!["Fire".into()];
+    world.add_entity(mob);
+    for (event, owner, key) in [
+        ("OnBeforeBeingBreak", "mob", 1), ("OnTriggerBreak", "actor", 2),
+        ("OnListenBreak", "actor", 3), ("OnEnterRedStance", "mob", 4),
+    ] {
+        world.bundle_mut().load_global_modifier_value(event, &json!({
+            "_CallbackList":[{"Event":event, "CallbackConfig":[add(key,1),draw(),add(5,1)]}]
+        }));
+        world.grant_modifier_simple(owner, "actor", event).unwrap().unwrap();
+    }
+    world.bundle_mut().load_ability_value("cast", &json!({"OnStart":[
+        {"$type":"RPG.GameCore.DamageByAttackProperty", "TargetType":{"Alias":"AllDarkTeam"},
+         "AttackProperty":{"AttackType":"Normal","DamageType":{"DamageType":"Fire"},
+            "DamagePercentage":0.0,"StanceValue":30.0}}, add(6,1)
+    ]}));
+    let mut direct = world.clone();
+    let ctx = ExecutionContext::new("actor", "cast");
+    direct.execute_ability("cast", ctx.clone(), "OnStart").unwrap();
+    world.pause_random_configs(true).unwrap();
+    let mut paused = world.execute_resumable_ability("cast", ctx, "OnStart").unwrap();
+    for _ in 0..7 {
+        let point = world.pending_random().unwrap();
+        assert!(paused.as_ref().unwrap().valid_checkpoint(&point, &world.task_path));
+        assert_eq!(world.get_entity("mob").unwrap().current_toughness, 0.);
+        assert_eq!(fields(&world)[5], None);
+        world.resume_ability(&mut paused, &point.id, None).unwrap();
+    }
+    finished(&world);
+    assert_eq!(fields(&world), fields(&direct));
+    assert_eq!(fields(&world)[5], Some(1.));
+    assert_eq!(world.task_count, direct.task_count);
+    assert_eq!(world.random_events(), direct.random_events());
+    assert_eq!(world.damage_log.len(), direct.damage_log.len());
+    let mob = world.get_entity("mob").unwrap();
+    assert_eq!(mob.current_hp, direct.get_entity("mob").unwrap().current_hp);
+    assert_eq!((mob.current_red_stance, mob.red_stance_count), (0., 0));
 }
 
 #[test]
@@ -1384,7 +1533,7 @@ fn silverwolf_480_wave_monster_resumes_the_original_listener_pass() {
         .dispatch_event("OnWaveMonster", None, &mut ctx.clone())
         .unwrap();
     world.pause_retargets(true).unwrap();
-    let mut paused = world.dispatch_resumable_wave_monster(&mut ctx).unwrap();
+    let mut paused = world.dispatch_resumable_event("OnWaveMonster", None, &mut ctx).unwrap();
     let point = world.pending_random().unwrap();
     assert_eq!(
         (point.id.kind, point.id.wave, point.cursor),
@@ -1394,7 +1543,7 @@ fn silverwolf_480_wave_monster_resumes_the_original_listener_pass() {
     assert_eq!(fields(&world)[..2], [Some(1.), None]);
     assert!(world.modifier_engine.get_modifier(uid).is_some());
     assert!(world.scheduled_payloads.is_empty());
-    assert!(world.dispatch_resumable_wave_monster(&mut ctx).is_err());
+    assert!(world.dispatch_resumable_event("OnWaveMonster", None, &mut ctx).is_err());
     world.resume_ability(&mut paused, &point.id, None).unwrap();
     assert!(paused.is_none() && world.pending_random().is_none());
     assert_eq!(world.task_depth, 0);
@@ -1412,6 +1561,37 @@ fn silverwolf_480_wave_monster_resumes_the_original_listener_pass() {
     assert_eq!(source.site.modifier.as_deref(), Some(SUCCESSION));
     assert_eq!(source.site.callback, Some(InsertListener::Callback(5)));
     assert_eq!(source.site.path, [0, 0, 0]);
+}
+
+#[test]
+fn enter_battle_resumes_the_remaining_callbacks_without_restarting_entry() {
+    let mut world = actor();
+    world.bundle_mut().load_global_modifier_value(
+        "watch",
+        &json!({"_CallbackList":[
+            {"Event":"OnEnterBattle", "Priority":-1, "CallbackConfig":[add(1,1),draw(),add(2,1)]},
+            {"Event":"OnEnterBattle", "Priority":1, "CallbackConfig":[add(3,1),draw(),add(4,1)]}
+        ]}),
+    );
+    world.grant_modifier_simple("actor", "actor", "watch").unwrap().unwrap();
+    let mut direct = world.clone();
+    let mut ctx = ExecutionContext::new("__LEVEL__", "");
+    direct.dispatch_event("OnEnterBattle", None, &mut ctx.clone()).unwrap();
+    world.pause_random_configs(true).unwrap();
+    let mut paused = world.dispatch_resumable_event("OnEnterBattle", None, &mut ctx).unwrap();
+    for cursor in 0..2 {
+        let point = world.pending_random().unwrap();
+        assert_eq!(point.cursor, cursor);
+        assert_eq!(fields(&world)[..4], [Some(1.), (cursor == 1).then_some(1.), (cursor == 1).then_some(1.), None]);
+        assert!(world.dispatch_resumable_event("OnEnterBattle", None, &mut ctx).is_err());
+        world.resume_ability(&mut paused, &point.id, None).unwrap();
+    }
+    assert!(paused.is_none() && world.pending_random().is_none());
+    assert_eq!(fields(&world)[..4], [Some(1.); 4]);
+    assert_eq!(world.random_events(), direct.random_events());
+    assert_eq!(world.task_count, direct.task_count);
+    assert_eq!(world.task_depth, 0);
+    assert!(world.task_path.is_empty());
 }
 
 #[test]
@@ -1563,7 +1743,7 @@ fn retarget_preserves_remaining_targets_and_flushes_the_ready_batch_once() {
         {"$type":"RPG.GameCore.ModifyActionDelay", "TargetType":{"Alias":"ParamEntity"},"AddNormalizedValue":-1},
         {"$type":"RPG.GameCore.RandomConfig", "OddsList":[1,1],
          "TaskList":[add(1,1),{"$type":"BadTargetTask"}]},
-        {"$type":"RPG.GameCore.SetDynamicValue", "ContextScope":"TargetEntity", "TargetType":{"Alias":"AbilityTargetEntity"},
+        {"$type":"RPG.GameCore.SetDynamicValue", "ContextScope":"TargetEntity", "TargetType":{"Alias":"ParamEntity"},
          "DynamicKey":{"Hash":2}, "Value":1}
     ]});
     world
@@ -1640,6 +1820,48 @@ fn loop_target_list_resumes_in_order_with_isolated_locals_and_no_ready_batch() {
     assert_eq!(world.task_count, direct.task_count);
     assert_eq!(world.random_events(), direct.random_events());
     finished(&world);
+}
+
+#[test]
+fn monster_pool_draw_preserves_filter_order_duplicate_slots_and_checkpoint() {
+    let mut world = actor();
+    world.bundle_mut().monster_random_pools.insert(1, json!({
+        "RandomPoolID":1, "ElitePool":[70], "MinionPool":[41, 42]
+    }));
+    let task = json!({"$type":"RPG.GameCore.RandomSelectMonsterIDFromPool",
+        "RandomPoolID":1, "PoolFilter":["Minion","Elite","Minion"], "MonsterIDKey":"chosen"});
+    world.bundle_mut().load_ability_value("roll", &json!({"OnStart":[add(1,1),task,add(2,1)]}));
+    let ctx = ExecutionContext::new("actor", "roll");
+    let key = dotnet_hash("chosen");
+    let mut direct = world.clone();
+    direct.execute_ability("roll", ctx.clone(), "OnStart").unwrap();
+    world.pause_random_configs(true).unwrap();
+    let paused = world.execute_resumable_ability("roll", ctx, "OnStart").unwrap();
+    let point = world.pending_random().unwrap();
+    assert_eq!(world.entity_dynamics.get_str("actor", key), None);
+    assert_eq!(fields(&world)[..2], [Some(1.), None]);
+    assert_eq!(point.candidates.iter().map(|c| c.value.as_str()).collect::<Vec<_>>(),
+        ["0:41","1:42","2:70","3:41","4:42"]);
+    assert!(point.candidates.iter().all(|c| c.probability == 0.2));
+    assert!(paused.as_ref().unwrap().valid_checkpoint(&point, &world.task_path));
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&paused, &mut bytes).unwrap();
+    for choice in [Some("2:70"), Some("4:42"), None] {
+        let mut branch = world.clone();
+        let mut frame = ciborium::from_reader(bytes.as_slice()).unwrap();
+        branch.resume_ability(&mut frame, &point.id, choice).unwrap();
+        let selected = branch.entity_dynamics.get_str("actor", key);
+        if let Some(value) = choice {
+            assert_eq!(selected, Some(if value == "2:70" { 70. } else { 42. }));
+        } else {
+            assert_eq!(selected, direct.entity_dynamics.get_str("actor", key));
+            assert_eq!(branch.random_events(), direct.random_events());
+        }
+        assert_eq!(fields(&branch)[..2], [Some(1.), Some(1.)]);
+        assert_eq!(branch.random_cursor(), 1);
+        assert_eq!(branch.task_count, direct.task_count);
+        finished(&branch);
+    }
 }
 
 #[test]
@@ -1752,5 +1974,102 @@ fn projectile_resumes_only_the_remaining_hit_and_finish_callbacks() {
         .resume_ability(&mut paused, &second.id, Some("1"))
         .unwrap();
     assert_eq!(fields(&world), [1., 4., 1., 7., 1., 1.].map(Some));
+    finished(&world);
+}
+
+#[test]
+fn multi_entry_triggers_and_timed_parallel_branches_resume_exactly_once() {
+    for (kind, timed) in [("TriggerAbility", false), ("TriggerParallelAbility", false), ("TriggerParallelAbility", true)] {
+        let mut world = actor();
+        world.add_entity(Entity::new(EntityId(2), "friend", 90., 1000., false));
+        let choice = json!({"$type":"RPG.GameCore.ByRandomChance", "Chance":0.6});
+        let mut tasks = vec![add(1,1),draw(),add(2,1)];
+        if timed {
+            tasks.push(json!({"$type":"RPG.GameCore.PredicateTaskList", "Predicate":choice,
+                "SuccessTaskList":[{"$type":"RPG.GameCore.WaitParallelTimeStamp", "WaitTime":2.0}, draw()],
+                "FailedTaskList":[draw()]}));
+        }
+        tasks.push(add(3,1));
+        world.bundle_mut().load_ability_value("first", &json!({"OnAdd":[draw()], "OnStart":tasks}));
+        world.bundle_mut().load_ability_value("last", &json!({"OnStart":[draw(),add(4,1)]}));
+        let shuffle = json!({"$type":"RPG.GameCore.TargetSequence", "Sequence":[
+            {"Alias":"AllLightTeam"},{"$type":"RPG.GameCore.TargetShuffle"}
+        ]});
+        world.bundle_mut().load_ability_value("root", &json!({"OnStart":[local(19),
+            {"$type":format!("RPG.GameCore.{kind}"), "ParallelAbilityList":[
+                {"AbilityName":"first", "TargetType":shuffle, "AbilityInherentTargetType":shuffle},
+                {"AbilityName":"last", "TargetType":{"Alias":"Caster"}, "AbilityInherentTargetType":shuffle, "Delay":if timed {1.0} else {0.0}}
+            ]},
+            {"$type":"RPG.GameCore.PerformDelayExecute", "TargetType":{"Alias":"AllLightTeam"}, "PerformTaskList":[draw(),add(5,1)]},
+            copy_local(6)
+        ]}));
+        let ctx = ExecutionContext::new("actor", "root");
+        let mut direct = world.clone();
+        direct.execute_ability("root", ctx.clone(), "OnStart").unwrap();
+        world.pause_retargets(true).unwrap();
+        world.pause_random_configs(true).unwrap();
+        world.pause_random_chances(true).unwrap();
+        let mut paused = world.execute_resumable_ability("root", ctx, "OnStart").unwrap();
+        let count = if timed { 14 } else { 10 };
+        for cursor in 0..count {
+            let point = world.pending_random().unwrap();
+            assert_eq!(point.cursor, cursor);
+            let mut fork = world.clone();
+            let mut copy = paused.clone();
+            let mut wrong = point.id.clone();
+            wrong.occurrence += 1;
+            assert!(fork.resume_ability(&mut copy, &wrong, None).is_err());
+            assert_eq!(fork.pending_random(), Some(point.clone()));
+            fork.resume_ability(&mut copy, &point.id, Some(&point.candidates[0].value)).unwrap();
+            assert_eq!(world.random_cursor(), cursor);
+            world.resume_ability(&mut paused, &point.id, None).unwrap();
+        }
+        assert!(paused.is_none());
+        assert_eq!(fields(&world), [1., 1., 1., 1., 2., 19.].map(Some));
+        for k in 1..=3 { assert_eq!(world.entity_dynamics.get_str("friend", k), Some(1.)); }
+        assert_eq!(world.task_count, direct.task_count);
+        assert_eq!(world.random_events(), direct.random_events());
+        finished(&world);
+    }
+}
+
+#[test]
+fn condition_consumers_keep_short_circuits_counts_and_loop_offsets() {
+    let mut world = actor();
+    world.add_entity(Entity::new(EntityId(2), "friend", 90., 1000., false));
+    let chance = json!({"$type":"RPG.GameCore.ByRandomChance", "Chance":0.5});
+    world.bundle_mut().load_ability_value("cast", &json!({"OnStart":[
+        {"$type":"RPG.GameCore.PredicateTaskList", "Predicate":{
+          "$type":"RPG.GameCore.ByAnd", "PredicateList":[
+            {"$type":"RPG.GameCore.ByNot", "Inverse":true, "Predicate":chance},
+            {"$type":"RPG.GameCore.ByAny", "PredicateList":[chance,chance]},
+            {"$type":"RPG.GameCore.ByCompareCharacterNumber", "TargetType":{"Alias":"AllLightTeam"},
+             "Number":1,"Predicate":chance}
+          ]}, "SuccessTaskList":[add(1,1)], "FailedTaskList":[add(2,1)]},
+        {"$type":"RPG.GameCore.SwitchCase", "TaskList":[
+            {"Predicate":chance, "SuccessTaskList":[add(3,1)]},
+            {"Predicate":chance, "SuccessTaskList":[add(4,1)]}
+        ]},
+        {"$type":"RPG.GameCore.ConditionLoopExecuteTaskList", "MaxLoopCount":3, "Predicate":chance,
+          "TaskList":[draw(), add(5,1)]}, add(6,1)
+    ]}));
+    let ctx = ExecutionContext::new("actor", "cast");
+    world.set_random_script(vec![0.1,0.2,0.1,0.8,0.9,0.4,0.1,0.3,0.9]).unwrap();
+    let mut direct = world.clone();
+    direct.execute_ability("cast", ctx.clone(), "OnStart").unwrap();
+    world.pause_random_configs(true).unwrap();
+    world.pause_random_chances(true).unwrap();
+    let mut paused = world.execute_resumable_ability("cast", ctx, "OnStart").unwrap();
+    for cursor in 0..9 {
+        let point = world.pending_random().unwrap();
+        assert_eq!(point.cursor, cursor);
+        assert_eq!(point.id.target.as_deref(), match cursor {2 => Some("actor"), 3 => Some("friend"), _ => None});
+        world.resume_ability(&mut paused, &point.id, None).unwrap();
+    }
+    assert!(paused.is_none());
+    assert_eq!(fields(&world), [Some(1.), None, None, Some(1.), Some(1.), Some(1.)]);
+    assert_eq!(world.task_count, direct.task_count);
+    assert_eq!(world.random_events(), direct.random_events());
+    world.finish_random_controls().unwrap();
     finished(&world);
 }

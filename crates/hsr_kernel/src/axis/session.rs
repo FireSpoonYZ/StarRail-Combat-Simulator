@@ -1,5 +1,6 @@
 //! Live, strict scheduling and fixed-axis review. No target selection or policy lives here.
 
+mod checkpoint;
 mod observe;
 mod player;
 mod replay;
@@ -10,7 +11,7 @@ pub use observe::{DamageTrace, Modifier, Snapshot, Trace, Unit};
 pub use player::{PlayerAnchor, PlayerMarker, PlayerStep, PlayerUnit, PlayerView};
 pub use replay::{diagnose_legacy_axis, replay_axis, verify_axis, Outcome, Summary};
 
-use super::{BattleInput, PreparedBattle};
+use super::{setup::PendingEntry, BattleInput, PreparedBattle};
 use crate::damage::CritMode;
 use crate::simulator::strict::{Advance, Anchor, Command, Decision, Receipt, Reject};
 use crate::simulator::TurnSimulator;
@@ -18,7 +19,7 @@ use crate::sp::SPRecord;
 use crate::stage::modes::{ModeJudge, ModeScore};
 use crate::vm::history::History;
 use crate::vm::random::{
-    RandomEvent, RandomId, RandomKind, RandomPoint, RandomSource, UnresolvedTarget,
+    RandomEvent, RandomId, RandomKind, RandomPoint, RandomSource, UnresolvedTarget, ZeroCrit,
 };
 use crate::vm::world::Shared;
 use hsr_data::{AbilityIndex, GameDataLoader};
@@ -33,17 +34,35 @@ pub struct Step {
     pub command: Command,
 }
 
+/// Optional exploration controls applied before the first entry callback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EntryControls {
+    pub expected_crit: bool,
+    pub round_robin_all: bool,
+}
+
 /// Successful exploration settings, separate from player inputs and committed VM draws.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Control {
-    Force { id: RandomId, value: String },
+    Force {
+        id: RandomId,
+        value: String,
+    },
     Script(Vec<f64>),
     RoundRobinBounces(Option<String>),
-    Pause { kind: RandomKind, enabled: bool },
+    RoundRobinActors(Vec<String>),
+    RoundRobinAll(bool),
+    /// From before entry callbacks, for the entire session including forks.
+    ExpectedCrit,
+    AuditDeterministicCrit,
+    Pause {
+        kind: RandomKind,
+        enabled: bool,
+    },
     Finish,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ControlChange {
     pub after_steps: usize,
     pub tasks: u64,
@@ -89,7 +108,7 @@ fn data_sources(index: &AbilityIndex, detail: &str) -> BTreeMap<String, String> 
         .collect()
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     pub wave: i32,
     pub turn: i64,
@@ -117,6 +136,7 @@ pub struct Session<'cfg> {
     config: &'cfg BattleInput,
     seed: u64,
     sim: Box<TurnSimulator>,
+    entry: Option<Box<PendingEntry>>,
     judge: Arc<ModeJudge>,
     index: Arc<AbilityIndex>,
     prefix: History<Step>,
@@ -160,8 +180,77 @@ impl<'cfg> Session<'cfg> {
         loader: &mut GameDataLoader,
         seed: u64,
     ) -> Result<Self, Box<Gap<'cfg>>> {
-        let built = config.build_with_judge(loader, seed);
-        Self::from_build(config, loader.ability_index.as_ref(), seed, built)
+        Self::new_with_controls(config, loader, seed, EntryControls::default())
+    }
+
+    /// Exploration only, from the first entry effect. Ordinary hits use expected damage
+    /// without a draw. Critical triggers and local HP thresholds can still draw or pause.
+    /// Replay from scratch with native RNG to check kills, phase timing and the outcome.
+    pub fn new_expected(
+        config: &'cfg BattleInput,
+        loader: &mut GameDataLoader,
+        seed: u64,
+    ) -> Result<Self, Box<Gap<'cfg>>> {
+        Self::new_with_controls(
+            config,
+            loader,
+            seed,
+            EntryControls {
+                expected_crit: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn new_with_controls(
+        config: &'cfg BattleInput,
+        loader: &mut GameDataLoader,
+        seed: u64,
+        controls: EntryControls,
+    ) -> Result<Self, Box<Gap<'cfg>>> {
+        let built = config
+            .prepare(loader)
+            .and_then(|p| p.build_controlled(seed, controls));
+        Self::from_build(config, loader.ability_index.as_ref(), seed, built, controls)
+    }
+
+    /// Exploration only: install controls before the first entry callback. Entry effects
+    /// and any resulting gaps are reported by `advance`, unlike the eager constructors.
+    pub fn new_before_entry(
+        config: &'cfg BattleInput,
+        loader: &mut GameDataLoader,
+        seed: u64,
+        controls: EntryControls,
+    ) -> Result<Self, Box<Gap<'cfg>>> {
+        let prepared = config.prepare(loader);
+        Self::before_entry(config, loader.ability_index.as_ref(), prepared, seed, controls)
+    }
+
+    /// Like [`Self::new_before_entry`], reusing an immutable pre-entry setup.
+    pub fn from_prepared_before_entry(
+        prepared: &PreparedBattle<'cfg>,
+        seed: u64,
+        controls: EntryControls,
+    ) -> Result<Self, Box<Gap<'cfg>>> {
+        Self::before_entry(prepared.config, Some(&prepared.index), Ok(prepared.clone()), seed, controls)
+    }
+
+    fn before_entry(
+        config: &'cfg BattleInput,
+        index: Option<&Arc<AbilityIndex>>,
+        prepared: Result<PreparedBattle<'cfg>, String>,
+        seed: u64,
+        controls: EntryControls,
+    ) -> Result<Self, Box<Gap<'cfg>>> {
+        let mut entry = None;
+        let built = prepared.and_then(|p| {
+            let (sim, judge, pending) = p.before_entry(seed, controls)?;
+            entry = Some(pending);
+            Ok((sim, judge))
+        });
+        let mut session = Self::from_build(config, index, seed, built, controls)?;
+        session.entry = entry;
+        Ok(session)
     }
 
     /// Build one battle and synchronously release the loader, including on setup failure.
@@ -175,7 +264,13 @@ impl<'cfg> Session<'cfg> {
     ) -> Result<Self, Box<Gap<'cfg>>> {
         let mut setup_only = AbilityIndex::default();
         let built = config.build_compact_with_judge(&mut loader, seed, &mut setup_only);
-        let session = Self::from_build(config, loader.ability_index.as_ref(), seed, built);
+        let session = Self::from_build(
+            config,
+            loader.ability_index.as_ref(),
+            seed,
+            built,
+            EntryControls::default(),
+        );
         // Reuse the loader's parallel release only after entry and any Gap have finished.
         if !setup_only.abilities.is_empty() {
             loader.ability_index = Some(setup_only.into());
@@ -189,11 +284,35 @@ impl<'cfg> Session<'cfg> {
         prepared: &PreparedBattle<'cfg>,
         seed: u64,
     ) -> Result<Self, Box<Gap<'cfg>>> {
+        Self::from_prepared_with_controls(prepared, seed, EntryControls::default())
+    }
+
+    /// Like [`Self::new_expected`], reusing only the immutable pre-entry setup.
+    pub fn from_prepared_expected(
+        prepared: &PreparedBattle<'cfg>,
+        seed: u64,
+    ) -> Result<Self, Box<Gap<'cfg>>> {
+        Self::from_prepared_with_controls(
+            prepared,
+            seed,
+            EntryControls {
+                expected_crit: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn from_prepared_with_controls(
+        prepared: &PreparedBattle<'cfg>,
+        seed: u64,
+        controls: EntryControls,
+    ) -> Result<Self, Box<Gap<'cfg>>> {
         Self::from_build(
             prepared.config,
             Some(&prepared.index),
             seed,
-            prepared.build_with_judge(seed),
+            prepared.clone().build_controlled(seed, controls),
+            controls,
         )
     }
 
@@ -202,15 +321,33 @@ impl<'cfg> Session<'cfg> {
         index: Option<&Arc<AbilityIndex>>,
         seed: u64,
         built: Result<(TurnSimulator, ModeJudge), String>,
+        entry: EntryControls,
     ) -> Result<Self, Box<Gap<'cfg>>> {
+        let mut controls = Vec::new();
+        let initial = |control| ControlChange {
+            after_steps: 0,
+            tasks: 0,
+            random_cursor: 0,
+            decision: None,
+            pending: None,
+            control,
+        };
+        if entry.expected_crit {
+            controls.push(initial(Control::ExpectedCrit));
+        }
+        if entry.round_robin_all {
+            controls.push(initial(Control::RoundRobinAll(true)));
+        }
         let gap = |detail| {
-            Gap::before_battle(
+            let mut gap = Gap::before_battle(
                 config,
                 index.map(Arc::as_ref),
                 seed,
                 "BattleInput::build_with_judge",
                 detail,
-            )
+            );
+            gap.controls = controls.clone();
+            gap
         };
         let (mut sim, judge) = built.map_err(gap)?;
         let index = index
@@ -221,11 +358,12 @@ impl<'cfg> Session<'cfg> {
             seed,
             bp: Shared::new(std::mem::take(&mut sim.world.sp.history)),
             sim: Box::new(sim),
+            entry: None,
             judge: Arc::new(judge),
             index,
             prefix: History::default(),
             receipts: History::default(),
-            controls: History::default(),
+            controls: controls.into(),
             stopped: None,
         };
         let w = &session.sim.world;
@@ -233,6 +371,7 @@ impl<'cfg> Session<'cfg> {
             return Err(session.gap("BattleInput::build_with_judge", detail, None));
         }
         if w.crit_mode != CritMode::Sample
+            || w.expects_ordinary_crits() != entry.expected_crit
             || w.free_run_rng_seed != Some(seed)
             || !w.strict_unknown_tasks
             || !w.native_challenge
@@ -350,6 +489,19 @@ impl<'cfg> Session<'cfg> {
         Ok(())
     }
 
+    pub fn round_robin_bounces_for(&mut self, actors: &[String]) -> Result<(), String> {
+        self.sim.world.round_robin_bounces_for(actors)?;
+        self.record_control(Control::RoundRobinActors(actors.to_vec()));
+        Ok(())
+    }
+
+    /// Replace the previous rotation for future draws, including newly spawned casters.
+    pub fn round_robin_all_bounces(&mut self, enabled: bool) -> Result<(), String> {
+        self.sim.world.round_robin_all_bounces(enabled)?;
+        self.record_control(Control::RoundRobinAll(enabled));
+        Ok(())
+    }
+
     pub fn pause_random_configs(&mut self, enabled: bool) -> Result<(), String> {
         self.sim.world.pause_random_configs(enabled)?;
         self.record_control(Control::Pause {
@@ -413,6 +565,22 @@ impl<'cfg> Session<'cfg> {
         Ok(())
     }
 
+    /// Record the first eligible hit with zero critical chance, without adding a draw.
+    pub fn audit_deterministic_crits(&mut self) -> Result<(), String> {
+        if self.stopped.is_some() || self.entry.as_ref().is_none_or(|e| e.tail.ability.is_some())
+            || self.sim.world.expects_ordinary_crits()
+        {
+            return Err("critical audit requires a pre-entry session without expected crits".into());
+        }
+        self.sim.world.audit_deterministic_crits()?;
+        self.record_control(Control::AuditDeterministicCrit);
+        Ok(())
+    }
+
+    pub fn first_zero_crit(&self) -> Option<ZeroCrit> {
+        self.sim.world.first_zero_crit()
+    }
+
     /// None selects the kernel's ordinary draw. Automatic continuations have no player receipt.
     pub fn resolve_random(
         &mut self,
@@ -421,6 +589,18 @@ impl<'cfg> Session<'cfg> {
     ) -> Result<Option<Receipt>, Reject> {
         if self.stopped.is_some() {
             return Err(Reject::Illegal("session already stopped".into()));
+        }
+        if let Some(entry) = &mut self.entry {
+            if self.sim.world.pending_random().is_none_or(|point| &point.id != id) {
+                return Err(Reject::WrongAnchor);
+            }
+            let result = self.sim.world.resume_ability(&mut entry.tail.ability, id, choice);
+            let result = if entry.tail.ability.is_some() {
+                result.map_err(Reject::Illegal)
+            } else {
+                result.and_then(|_| self.advance_entry().map(|_| ())).map_err(Reject::Gap)
+            };
+            return self.check_result("resume_entry", result.map(|_| None), None);
         }
         let result = self.sim.resume_strict(id, choice);
         if let Ok(Some(receipt)) = &result {
@@ -451,14 +631,34 @@ impl<'cfg> Session<'cfg> {
         if let Some(done) = self.stopped.as_deref() {
             return done.clone();
         }
-        let result = self.advance_inner().unwrap_or_else(|detail| {
-            Boundary::Unknown(self.gap("advance_strict_until", detail, None))
-        });
+        let result = match self.advance_entry() {
+            Err(detail) => Boundary::Unknown(self.gap("enter_battle", detail, None)),
+            Ok(Some(point)) => Boundary::Chance(point),
+            Ok(None) => self.advance_inner().unwrap_or_else(|detail| {
+                Boundary::Unknown(self.gap("advance_strict_until", detail, None))
+            }),
+        };
         self.collect_bp();
         if !matches!(result, Boundary::Decision(_) | Boundary::Chance(_)) {
             self.stopped = Some(Arc::new(result.clone()));
         }
         result
+    }
+
+    fn advance_entry(&mut self) -> Result<Option<RandomPoint>, String> {
+        let Some(entry) = &mut self.entry else { return Ok(None) };
+        if entry.tail.ability.is_none() {
+            entry.advance(&mut self.sim, &self.index)?;
+        }
+        if let Some(detail) = Self::vm_error(&self.sim) {
+            return Err(detail);
+        }
+        if entry.tail.ability.is_some() {
+            return self.sim.world.pending_random().map(Some)
+                .ok_or_else(|| "missing pending entry draw".into());
+        }
+        self.entry = None;
+        Ok(None)
     }
 
     fn advance_inner(&mut self) -> Result<Boundary<'cfg>, String> {

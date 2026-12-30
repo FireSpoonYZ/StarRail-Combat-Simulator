@@ -252,7 +252,7 @@ impl std::fmt::Display for StatusError {
 
 impl std::error::Error for StatusError {}
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct StatusManager {
     statuses: FxHashMap<String, Vec<u64>>,
     next_uid: u64,

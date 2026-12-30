@@ -835,7 +835,9 @@ fn test_destroy_battle_character_clears_added_abilities_for_recreate() {
     assert!(world.get_entity("BattleEvent_99901").unwrap().is_player_controlled);
     world.get_entity_mut("BattleEvent_99901").unwrap().is_player_controlled = false;
     world.execute_task(&create_task, &mut ctx).unwrap();
-    assert!(world.get_entity("BattleEvent_99901").unwrap().is_player_controlled);
+    // Creating an active event again allocates a sibling, not a reset of the first.
+    assert!(!world.get_entity("BattleEvent_99901").unwrap().is_player_controlled);
+    assert!(world.get_entity("BattleEvent_99901_2").unwrap().is_player_controlled);
     world.named_targets_map.insert("BE_Unique".to_string(), vec!["BattleEvent_99901".to_string()]);
 
     // Destroy via DestroyBattleCharacter: must clear modifiers and added_abilities.
@@ -5478,7 +5480,12 @@ fn test_dynamic_context_restore_and_superbreak_default_trace() {
                 "Name": "Tpl_Restore",
                 "TaskList": []
             }
-        ]
+        ],
+        "OnStart": [{
+            "$type": "RPG.GameCore.IncludeTaskListTemplate",
+            "Name": "Tpl_Restore",
+            "DynamicValues": {"ShadowKey": {"FixedValue": {"Value": 9.0}}}
+        }]
     });
     world
         .bundle_mut()
@@ -5518,17 +5525,20 @@ fn test_dynamic_context_restore_and_superbreak_default_trace() {
                 None
             ),
             (
-                "world.exec_compiled_include_template.template_restore".to_string(),
-                Some(9.0),
-                None
-            ),
-            (
                 "world.exec_include_template.local_restore".to_string(),
                 Some(9.0),
                 Some(5.0)
             ),
         ]
     );
+    // Only the compiled call should emit a compiled restore record.
+    world.internal_trace.clear();
+    world.execute_ability("Ab_Tpl", ctx, "OnStart").unwrap();
+    assert!(world.internal_trace.records().iter().any(|r| matches!(
+        &r.event, InternalEventKind::DynamicContextRestore {
+            site, key_hash, before: Some(9.0), restored: None,
+        } if *key_hash == key && site == "world.exec_compiled_include_template.template_restore"
+    )));
 }
 
 #[test]
@@ -10856,4 +10866,154 @@ fn test_danheng_il_exrank01_propagates_bp_exchange_max() {
 
     assert_eq!(world.entity_dynamics.get_str("DanHengIL", -15214227), Some(1.0));
     assert_eq!(world.entity_dynamics.get_str("DanHengIL", 1370255962), Some(4.0));
+}
+
+#[test]
+fn test_set_dynamic_value_by_pre_calc_stance_damage_xueyi_cases() {
+    let mut world = BattleWorld::new();
+
+    let mut xueyi = Entity::new(EntityId(1), "Xueyi", 120.0, 3000.0, false);
+    xueyi.element = "Quantum".to_string();
+    xueyi.base_atk = 2500.0;
+    xueyi.base_white_atk = 1000.0;
+    world.add_entity(xueyi);
+
+    let mut enemy = Entity::new(EntityId(2), "Enemy", 100.0, 50_000.0, true);
+    enemy.max_toughness = 180.0;
+    enemy.current_toughness = 90.0;
+    enemy.current_stance_count = 1;
+    enemy.weaknesses = vec!["Fire".to_string()]; // No Quantum weakness
+    world.add_entity(enemy);
+
+    let key_hash = dotnet_hash("MDF_PreCalcStanceDamage");
+    let make_task = |stance: f64, add_force: bool, force_ratio: f64| {
+        serde_json::json!({
+            "$type": "RPG.GameCore.SetDynamicValueByPreCalcStanceDamage",
+            "DynamicKey": "MDF_PreCalcStanceDamage",
+            "AttackerTargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "Caster" },
+            "DefenderTargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "ParamEntity" },
+            "AttackType": "Ultra",
+            "DamageType": { "DamageType": "Quantum" },
+            "StanceValue": { "IsDynamic": false, "FixedValue": { "Value": stance } },
+            "AddForceStanceDamageFlag": add_force,
+            "ForceStanceBreakRatio": { "IsDynamic": false, "FixedValue": { "Value": force_ratio } }
+        })
+    };
+
+    let mut ctx = ExecutionContext::new("Xueyi", "Avatar_Xueyi_00_Skill03_Phase02");
+    ctx.param_entity_id = Some("Enemy".to_string());
+
+    // 1. Off-weakness with ForceStanceDamage (ratio 1.0): 120 stance capped by 90 remaining toughness.
+    world.execute_task(&make_task(120.0, true, 1.0), &mut ctx).unwrap();
+    assert_eq!(world.entity_dynamics.get_str("Xueyi", key_hash), Some(90.0));
+
+    // 2. Off-weakness with ForceStanceBreakRatio = 0.5 and +50% Attacker_StanceBreakAddedRatio:
+    //    120 * 1.5 * 0.5 = 90 -> within remaining toughness 150.
+    world.get_entity_mut("Enemy").unwrap().current_toughness = 150.0;
+    let mut ddata = FxHashMap::default();
+    ddata.insert("Attacker_StanceBreakAddedRatio".to_string(), 0.5);
+    ctx.damage_data = Some(ddata);
+    world.execute_task(&make_task(120.0, true, 0.5), &mut ctx).unwrap();
+    assert_eq!(world.entity_dynamics.get_str("Xueyi", key_hash), Some(90.0));
+    ctx.damage_data = None;
+
+    // 3. Off-weakness without ForceStanceDamage: 0 stance damage.
+    world.execute_task(&make_task(120.0, false, 1.0), &mut ctx).unwrap();
+    assert_eq!(world.entity_dynamics.get_str("Xueyi", key_hash), Some(0.0));
+
+    // 4. Matching weakness without ForceStanceDamage: full 120 applied against 150 remaining.
+    world.get_entity_mut("Enemy").unwrap().weaknesses.push("Quantum".to_string());
+    world.execute_task(&make_task(120.0, false, 0.5), &mut ctx).unwrap();
+    assert_eq!(world.entity_dynamics.get_str("Xueyi", key_hash), Some(120.0));
+
+    // 5. Toughness locked -> 0.
+    world.get_entity_mut("Enemy").unwrap().toughness_locked = true;
+    world.execute_task(&make_task(120.0, true, 1.0), &mut ctx).unwrap();
+    assert_eq!(world.entity_dynamics.get_str("Xueyi", key_hash), Some(0.0));
+    world.get_entity_mut("Enemy").unwrap().toughness_locked = false;
+
+    // 6. Already broken without exo-toughness -> 0; with exo-toughness -> capped by red stance.
+    {
+        let e = world.get_entity_mut("Enemy").unwrap();
+        e.is_broken = true;
+        e.current_toughness = 0.0;
+    }
+    world.execute_task(&make_task(120.0, true, 1.0), &mut ctx).unwrap();
+    assert_eq!(world.entity_dynamics.get_str("Xueyi", key_hash), Some(0.0));
+
+    {
+        let e = world.get_entity_mut("Enemy").unwrap();
+        e.red_stance_active = true;
+        e.red_stance_count = 1;
+        e.max_red_stance = 45.0;
+        e.current_red_stance = 45.0;
+    }
+    world.execute_task(&make_task(120.0, false, 1.0), &mut ctx).unwrap();
+    assert_eq!(world.entity_dynamics.get_str("Xueyi", key_hash), Some(45.0));
+}
+
+#[test]
+fn test_set_dynamic_value_by_pre_calc_stance_damage_rejects_unverifiable_config() {
+    let mut world = BattleWorld::new();
+    let mut xueyi = Entity::new(EntityId(1), "Xueyi", 120.0, 3000.0, false);
+    xueyi.element = "Quantum".to_string();
+    world.add_entity(xueyi);
+    let mut enemy = Entity::new(EntityId(2), "Enemy", 100.0, 50_000.0, true);
+    enemy.max_toughness = 120.0;
+    enemy.current_toughness = 120.0;
+    world.add_entity(enemy);
+
+    let key_hash = dotnet_hash("MDF_PreCalcStanceDamage");
+    let mut ctx = ExecutionContext::new("Xueyi", "Avatar_Xueyi_00_Skill03_Phase02");
+    ctx.param_entity_id = Some("Enemy".to_string());
+
+    // Unsupported DamageType SourceType must fail instead of writing 0.
+    let bad_dmg_type = serde_json::json!({
+        "$type": "RPG.GameCore.SetDynamicValueByPreCalcStanceDamage",
+        "DynamicKey": "MDF_PreCalcStanceDamage",
+        "AttackerTargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "Caster" },
+        "DefenderTargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "ParamEntity" },
+        "AttackType": "Ultra",
+        "DamageType": { "SourceType": "UnknownDynamicSource" },
+        "StanceValue": { "IsDynamic": false, "FixedValue": { "Value": 120.0 } }
+    });
+    let err = world.execute_task(&bad_dmg_type, &mut ctx).unwrap_err();
+    assert!(err.contains("SetDynamicValueByPreCalcStanceDamage"));
+    assert_eq!(world.entity_dynamics.get_str("Xueyi", key_hash), None);
+
+    // Missing StanceValue must fail instead of writing 0.
+    let missing_stance = serde_json::json!({
+        "$type": "RPG.GameCore.SetDynamicValueByPreCalcStanceDamage",
+        "DynamicKey": "MDF_PreCalcStanceDamage",
+        "AttackerTargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "Caster" },
+        "DefenderTargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "ParamEntity" },
+        "AttackType": "Ultra",
+        "DamageType": { "DamageType": "Quantum" }
+    });
+    let err = world.execute_task(&missing_stance, &mut ctx).unwrap_err();
+    assert!(err.contains("missing StanceValue"));
+    assert_eq!(world.entity_dynamics.get_str("Xueyi", key_hash), None);
+}
+
+#[test]
+fn test_random_select_monster_id_from_pool_rejects_missing_table_without_writing() {
+    let mut world = BattleWorld::new();
+    let tv = Entity::new(EntityId(1), "Monster_3012010_2", 100.0, 20_000.0, true);
+    world.add_entity(tv);
+
+    let key_hash = dotnet_hash("MonsterIDKey");
+    let task = serde_json::json!({
+        "$type": "RPG.GameCore.RandomSelectMonsterIDFromPool",
+        "RandomPoolID": { "IsDynamic": false, "FixedValue": { "Value": 1.0 } },
+        "PoolFilter": ["Elite"],
+        "MonsterIDKey": "MonsterIDKey"
+    });
+    let mut ctx = ExecutionContext::new("Monster_3012010_2", "Monster_W3_TV_01_Skill01_Phase02");
+    let err = world.execute_task(&task, &mut ctx).unwrap_err();
+    assert!(err.contains("RandomSelectMonsterIDFromPool"));
+    assert!(world.first_task_error().is_some());
+    assert_eq!(
+        world.entity_dynamics.get_str("Monster_3012010_2", key_hash),
+        None
+    );
 }

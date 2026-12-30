@@ -37,7 +37,7 @@ pub use crate::stage::enemy_ai::{
     EnemyAIDecision, EnemyAISpec, EnemyAIState, EnemySkillMeta, EnemyUsabilityAxis,
 };
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ActorSkillSet {
     pub basic_ability: String,
     pub basic_sp_delta: i32,
@@ -101,7 +101,7 @@ impl ActorSkillSet {
 /// Definition of a subsequent enemy wave for multi-wave encounters (MoC / AS / PF).
 
 /// Compact per-action record logged by `TurnSimulator`.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TurnEventRecord {
     pub turn_id: i64,
     pub action_seq: u64,
@@ -120,7 +120,7 @@ pub struct TurnEventRecord {
 }
 
 /// AutoUseUltraSkill is a passive trigger, not a new action or a player command.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AutoUltraRecord {
     pub wave: i32,
     pub turn_id: i64,
@@ -173,7 +173,7 @@ impl SchedulerWorld for SimSchedulerWorld {
 }
 
 /// Complete pure-Rust battle simulator with 1-to-1 parity to `simulator/core.py::TurnSimulator`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TurnSimulator {
     pub world: BattleWorld,
     pub auto_ult: bool,
@@ -890,11 +890,36 @@ impl TurnSimulator {
 
         let mut tb_ctx = ExecutionContext::new(actor_name.clone(), "");
         tb_ctx.param_entity_id = Some(actor_name.clone());
-        self.world
-            .dispatch_event("OnListenTurnBegin", None, &mut tb_ctx)?;
-        let countdown = self.world.get_entity(&actor_name).is_some_and(|e| e.is_countdown);
-        self.world
-            .dispatch_event("OnPhase1", Some(&actor_name), &mut tb_ctx)?;
+        if self.strict.active {
+            if let Some(frame) = self.world.dispatch_resumable_event("OnListenTurnBegin", None, &mut tb_ctx)? {
+                self.suspend_turn_opening(frame, is_enemy_actor, None);
+                return Ok(self.world.current_turn_entity.clone());
+            }
+        } else {
+            self.world.dispatch_event("OnListenTurnBegin", None, &mut tb_ctx)?;
+        }
+        self.run_turn_opening(tb_ctx, is_enemy_actor, None)
+    }
+
+    pub(crate) fn run_turn_opening(
+        &mut self, mut tb_ctx: ExecutionContext, is_enemy_actor: bool, after_phase1: Option<bool>,
+    ) -> Result<Option<String>, String> {
+        let actor_name = tb_ctx.caster_id.clone();
+        let countdown = match after_phase1 {
+            Some(countdown) => countdown,
+            None => {
+                let countdown = self.world.get_entity(&actor_name).is_some_and(|e| e.is_countdown);
+                if self.strict.active {
+                    if let Some(frame) = self.world.dispatch_resumable_event("OnPhase1", Some(&actor_name), &mut tb_ctx)? {
+                        self.suspend_turn_opening(frame, is_enemy_actor, Some(countdown));
+                        return Ok(self.world.current_turn_entity.clone());
+                    }
+                } else {
+                    self.world.dispatch_event("OnPhase1", Some(&actor_name), &mut tb_ctx)?;
+                }
+                countdown
+            }
+        };
         if countdown {
             self.record_countdown_tick(&actor_name);
         }
@@ -1779,20 +1804,26 @@ impl TurnSimulator {
         queued
     }
 
-    pub(crate) fn complete_deathrattle_action(
+    fn complete_deathrattle_action(
         &mut self,
         actor_name: &str,
         priority_key: Option<&str>,
     ) -> Result<(), String> {
+        self.run_deathrattle_completion(actor_name, priority_key, false).map(|_| ())
+    }
+
+    fn run_deathrattle_completion(
+        &mut self, actor_name: &str, priority_key: Option<&str>, resumable: bool,
+    ) -> Result<Option<crate::vm::executor::AbilityContinuation>, String> {
         if self.world.is_avatar_revive(actor_name, priority_key) {
-            return self.world.finish_avatar_revives();
+            return self.world.finish_avatar_revives().map(|_| None);
         }
         if matches!(
             priority_key,
             Some("MonsterDeathRattleTogether")
                 | Some("DuringElationTime_MonsterDeathRattleTogether")
         ) {
-            return self.complete_deathrattle_together();
+            return self.complete_deathrattle_together().map(|_| None);
         }
         if priority_key == Some("MonsterChangePhase") {
             if let Some(e) = self.world.get_entity_mut(actor_name) {
@@ -1810,7 +1841,7 @@ impl TurnSimulator {
                 .get_entity(actor_name)
                 .is_some_and(|e| e.in_deathrattle_limbo && e.pending_deathrattle_actions > 0);
         if !should_complete {
-            return Ok(());
+            return Ok(None);
         }
         let in_elation = self.world.in_elation_time;
         let together_clear = self.world.pending_deathrattle_together == 0;
@@ -1825,9 +1856,9 @@ impl TurnSimulator {
             false
         };
         if should_finalize {
-            self.world.finalize_limbo_entity(actor_name)?;
+            return self.world.finalize_limbo_at_draw(actor_name, resumable);
         }
-        Ok(())
+        Ok(None)
     }
 
     pub(crate) fn complete_deathrattle_together(&mut self) -> Result<(), String> {
@@ -2382,8 +2413,18 @@ impl TurnSimulator {
     }
 
     pub fn drain_scheduler(&mut self) -> Result<usize, String> {
+        self.drain_scheduler_with_wave_budget(None)
+    }
+
+    pub(crate) fn drain_scheduler_with_wave_budget(
+        &mut self, wave_slots: Option<&mut usize>,
+    ) -> Result<usize, String> {
+        let resumable = self.strict.draining || wave_slots.is_some();
+        let mut budget = MAX_SCHEDULED_ACTIONS_PER_DRAIN;
+        let remaining = wave_slots.unwrap_or(&mut budget);
         let mut executed = 0usize;
-        for _ in 0..MAX_SCHEDULED_ACTIONS_PER_DRAIN {
+        while *remaining > 0 {
+            *remaining -= 1;
             if self.strict.draining && executed > 0 {
                 return Ok(executed);
             }
@@ -2652,7 +2693,7 @@ impl TurnSimulator {
                                 "CallBackBefore_OnListenInsertAbilityStart",
                                 &ins_pre_ctx,
                             )?;
-                            let result = if self.strict.draining {
+                            let result = if resumable {
                                 self.world.execute_resumable_ability(&ability_name, ctx, "OnStart")
                             } else {
                                 self.world.execute_ability(&ability_name, ctx, "OnStart").map(|_| None)
@@ -2665,7 +2706,10 @@ impl TurnSimulator {
                                 self.suspend_insert(ability, tail);
                                 return Ok(executed);
                             }
-                            self.finish_insert_ability(tail, result.map(|_| ()))?;
+                            self.finish_insert_ability(tail, result.map(|_| ()), resumable)?;
+                            if self.strict.skill.is_some() {
+                                return Ok(executed);
+                            }
                             executed += 1;
                         }
                         ScheduledPayload::ElationUnit { unit } => {
@@ -2722,7 +2766,7 @@ impl TurnSimulator {
                                     if self.world.track_action_tags {
                                         self.world.action_template_tags.clear();
                                     }
-                                    self.run_elation_unit(unit, eff_tgts, dmg_before, None)?;
+                                    self.run_elation_unit(unit, eff_tgts, dmg_before, None, resumable)?;
                                     if self.strict.skill.is_some() {
                                         return Ok(executed);
                                     }
@@ -2832,7 +2876,7 @@ impl TurnSimulator {
                                 self.world.set_entity_dynamic_and_notify(&unit.tid, *kh, *dv)?;
                             }
                             let insert = ElationInsert { prev_ov, prev_dyns, param_strings: item.param_strings };
-                            self.run_elation_unit(unit, eff_tgts, dmg_before, Some(insert))?;
+                            self.run_elation_unit(unit, eff_tgts, dmg_before, Some(insert), resumable)?;
                             if self.strict.skill.is_some() {
                                 return Ok(executed);
                             }

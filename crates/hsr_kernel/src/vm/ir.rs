@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::sync::{Arc, LazyLock, RwLock};
 
 /// Pre-compiled representation of an official `DynamicFloat` / `FixedValue` / `PostfixExpr`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DynamicFloatSpec {
     Fixed(f64),
     Postfix(CompiledPostfixExpr),
@@ -217,30 +217,31 @@ impl StackingType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ValueBindType {
     Layer,
     MaxLayer,
     LifeTime,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct ValueBindSpec {
     pub hash: i32,
     pub bind_type: ValueBindType,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallbackDef {
     pub cb_idx: usize,
     pub event: String,
     pub priority: i32,
     pub has_attack_damage: bool,
+    pub(crate) reads_crit: bool,
     pub tasks: Arc<[Value]>,
     pub compiled_tasks: Arc<[CompiledTask]>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RangeWatchDef {
     pub min: DynamicFloatSpec,
     pub max: DynamicFloatSpec,
@@ -277,25 +278,27 @@ impl RangeWatchDef {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PropertyChangeWatch {
     pub property: String,
     pub ranges: Vec<RangeWatchDef>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DynamicValueChangeWatch {
     pub key_hash: i32,
     pub scope_is_caster: bool,
     pub ranges: Vec<RangeWatchDef>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubModifierSpec {
     pub name: String,
     pub reference_mod_name: String,
+    #[serde(with = "crate::vm::checkpoint_option")]
     pub target_type: Option<Value>,
     pub is_halo: bool,
+    #[serde(with = "crate::vm::checkpoint_option")]
     pub predicate: Option<Value>,
     pub dynamic_values: Vec<(i32, DynamicFloatSpec)>,
 }
@@ -415,6 +418,20 @@ impl Default for ModifierDef {
             compiled_templates: FxHashMap::default(),
             ui_priority: String::new(),
         }
+    }
+}
+
+fn reads_crit(node: &Value) -> bool {
+    match node {
+        Value::Object(map) => {
+            matches!(
+                map.get("$type").and_then(Value::as_str),
+                Some("RPG.GameCore.ByIsDamageCritical" | "ByIsDamageCritical")
+            ) || map.get("Property").and_then(Value::as_str) == Some("IsCrit")
+                || map.values().any(reads_crit)
+        }
+        Value::Array(items) => items.iter().any(reads_crit),
+        _ => false,
     }
 }
 
@@ -731,6 +748,7 @@ impl ModifierDef {
                         event: ev.to_string(),
                         priority: prio,
                         has_attack_damage: has_atk,
+                        reads_crit: tasks.iter().any(reads_crit),
                         tasks,
                         compiled_tasks,
                     });
@@ -975,7 +993,7 @@ impl TaskOpTag {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum CompareOp {
     Equal,
@@ -1015,7 +1033,7 @@ impl CompareOp {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum TeamMatchKind {
     Light,
@@ -1024,7 +1042,7 @@ pub enum TeamMatchKind {
     None,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum CompiledTargetAlias {
     Caster,
@@ -1107,7 +1125,7 @@ impl CompiledTargetAlias {
 }
 
 /// Pre-compiled representation of hot leaf `ConfigAbility` predicates.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CompiledPred {
     TargetAliveState {
         target: CompiledTargetAlias,
@@ -1336,6 +1354,10 @@ fn try_compile_predicate(map: &serde_json::Map<String, Value>) -> Option<Compile
             let target = CompiledTargetAlias::from_spec(map.get("TargetType"))?;
             let mask = map.get("AliveStateMask").and_then(Value::as_str).unwrap_or("");
             let alive_state = map.get("AliveState").and_then(Value::as_str);
+            // The compact two-boolean leaf cannot retain the independent stage bits.
+            if matches!(mask, "Bit_OnStage" | "Bit_UnStage") {
+                return None;
+            }
             let (want_dead, allow_limbo) = compile_alive_mask(mask, alive_state);
             Some(CompiledPred::TargetAliveState {
                 target,
@@ -1608,7 +1630,7 @@ fn try_compile_predicate(map: &serde_json::Map<String, Value>) -> Option<Compile
 }
 
 /// Direct pre-compiled predicate AST node (zero pointer-hash table lookup on hot paths).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CompiledPredNode {
     AlwaysTrue,
     And {
@@ -1693,21 +1715,21 @@ impl CompiledPredNode {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompiledIncludeTemplate {
     pub name: Box<str>,
     pub is_super_break: bool,
     pub dyn_values: Box<[(i32, DynamicFloatSpec)]>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompiledSetDynamicValue {
     pub key_hash: i32,
     pub value: DynamicFloatSpec,
     pub raw: Value,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompiledSetDynamicValueByAddValue {
     pub key_hash: i32,
     pub delta: DynamicFloatSpec,
@@ -1717,14 +1739,14 @@ pub struct CompiledSetDynamicValueByAddValue {
     pub raw: Value,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompiledModifyDamageDataEntry {
     pub key: Box<str>,
     pub value: DynamicFloatSpec,
     pub is_set: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompiledStackProperty {
     pub prop_name: Box<str>,
     pub value: DynamicFloatSpec,
@@ -1737,7 +1759,7 @@ pub struct CompiledStackProperty {
     pub is_base_speed: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModDynFunc {
     Set,
     Add,
@@ -1747,7 +1769,7 @@ pub enum ModDynFunc {
     MinSet,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompiledSetModifierDynamicValue {
     pub key_hash: i32,
     pub value: DynamicFloatSpec,
@@ -1755,7 +1777,7 @@ pub struct CompiledSetModifierDynamicValue {
 }
 
 /// Direct pre-compiled task IR node for the hottest `ConfigAbility` control-flow and leaf tasks.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CompiledTask {
     Sequence(Arc<[CompiledTask]>),
     PredicateTaskList {
@@ -1781,14 +1803,14 @@ fn slice_has_direct_random_config(val: Option<&Value>) -> bool {
     })
 }
 
-fn pred_contains_random_chance(v: Option<&Value>) -> bool {
+pub(crate) fn pred_contains_random_chance(v: Option<&Value>) -> bool {
     let Some(val) = v else {
         return false;
     };
     let Some(map) = val.as_object() else {
         return false;
     };
-    if map.get("$type").and_then(Value::as_str) == Some("RPG.GameCore.ByRandomChance") {
+    if matches!(map.get("$type").and_then(Value::as_str), Some("RPG.GameCore.ByRandomChance" | "ByRandomChance")) {
         return true;
     }
     if let Some(arr) = map.get("PredicateList").and_then(Value::as_array) {
@@ -2187,6 +2209,7 @@ pub struct CompiledAbilityBundle {
     pub compiled_global_templates: DefinitionMap<Arc<[CompiledTask]>>,
     pub global_target_aliases: FxHashMap<String, Value>,
     pub global_alias_shadows_atomic: bool,
+    pub monster_random_pools: std::collections::BTreeMap<i64, Value>,
     pub modifier_status_types: FxHashMap<String, String>,
     pub modifier_can_dispel: FxHashMap<String, bool>,
     modifier_index: FxHashMap<String, String>,
@@ -2213,6 +2236,7 @@ impl Clone for CompiledAbilityBundle {
             compiled_global_templates: self.compiled_global_templates.clone(),
             global_target_aliases: self.global_target_aliases.clone(),
             global_alias_shadows_atomic: self.global_alias_shadows_atomic,
+            monster_random_pools: self.monster_random_pools.clone(),
             modifier_status_types: self.modifier_status_types.clone(),
             modifier_can_dispel: self.modifier_can_dispel.clone(),
             modifier_index: self.modifier_index.clone(),
@@ -2412,6 +2436,19 @@ fn index_ability_caches(def: &AbilityDef, cache: &mut FxHashMap<usize, CompiledP
 }
 
 impl CompiledAbilityBundle {
+    // Numeric modifier handles and template resolution must agree even after a cold rebuild.
+    pub(crate) fn checkpoint_layout(&self) -> impl Serialize + '_ {
+        let mut abilities: Vec<_> = self.abilities.keys().collect();
+        let mut modifiers: Vec<_> = self.modifier_id_by_ab_mod.iter().collect();
+        let mut globals: Vec<_> = self.global_modifier_ids.iter().collect();
+        let mut templates: Vec<_> = self.template_index.iter().collect();
+        abilities.sort_unstable();
+        modifiers.sort_unstable();
+        globals.sort_unstable();
+        templates.sort_unstable();
+        (abilities, modifiers, globals, templates, &self.monster_random_pools)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

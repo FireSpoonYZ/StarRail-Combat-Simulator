@@ -6,7 +6,7 @@ mod axis_sources;
 use hsr_data::{AbilityIndex, GameDataLoader};
 use hsr_kernel::{
     axis::{
-        session::{replay_axis, Boundary, Outcome, Session, Step},
+        session::{replay_axis, Boundary, EntryControls, Outcome, Session, Step},
         BattleInput, ChallengeOptions, Endgame, PeakOptions, Tier,
     },
     priority_table::ActionKind,
@@ -121,6 +121,11 @@ fn pause_every_draw<'a>(
     seed: u64,
 ) -> Session<'a> {
     let mut session = Session::new(config, loader, seed).unwrap();
+    pause_draws(&mut session);
+    session
+}
+
+fn pause_draws(session: &mut Session<'_>) {
     session.pause_bounces(true).unwrap();
     session.pause_crits(true).unwrap();
     session.pause_random_configs(true).unwrap();
@@ -128,7 +133,6 @@ fn pause_every_draw<'a>(
     session.pause_enemy_targets(true).unwrap();
     session.pause_modifier_chances(true).unwrap();
     session.pause_retargets(true).unwrap();
-    session
 }
 
 fn assert_same_battle<'s>(
@@ -145,8 +149,8 @@ fn assert_same_battle<'s>(
         assert_eq!(draw.source, RandomSource::Natural);
     }
     let mut trace = session.trace();
-    assert_eq!(trace.controls.len(), 7);
-    trace.controls = &[]; // Only the exploratory session enabled the pause switches.
+    assert_eq!(trace.controls.len(), expected.controls.len() + 7);
+    trace.controls = &trace.controls[..expected.controls.len()]; // Keep any shared entry controls.
     assert!(serde_json::to_vec(&trace).unwrap() == serde_json::to_vec(&expected).unwrap());
     assert!(
         serde_json::to_value(session.snapshot()).unwrap()
@@ -268,20 +272,32 @@ fn knight_30512012_pauses_on_retarget_and_modifier_chance_until_timeout() {
         }
     };
     assert_eq!(session.prefix().len(), 382);
-    assert_eq!(points.len(), 510);
+    // Previously 510: the standalone random alias was not sampled, and the
+    // later RetargetList.ByRandom skipped its full-list permutation.
+    assert_eq!(points.len(), 536);
     assert_eq!(points[56].id.kind, RandomKind::ModifierChance);
     assert_eq!(points[56].id.target.as_deref(), Some("UID_1511"));
     assert_eq!(points[96].id.kind, RandomKind::Retarget);
     assert_eq!(points[96].id.path, [0, 0, 0]);
+    assert_eq!(points[113].id.ability, "Monster_XP_Elite01_00_Skill05_Phase02");
+    assert_eq!(points[113].id.path, [0, 0]);
+    for (point, count) in points[113..116].iter().zip([4, 3, 2]) {
+        assert_eq!(point.id.kind, RandomKind::Retarget);
+        assert_eq!(point.candidates.len(), count);
+    }
+    assert_eq!(points[532].id.ability, "Monster_W4_Claymore_00_Skill04_Phase02");
+    assert_eq!(points[532].id.kind, RandomKind::Retarget);
+    assert_eq!(points[532].id.path, [0, 1]);
+    assert_eq!(points[532].candidates.len(), 2);
     assert_eq!(
         draw_counts(&points),
         HashMap::from([
-            (RandomKind::Bounce, 285),
+            (RandomKind::Bounce, 287),
             (RandomKind::Crit, 125),
-            (RandomKind::ByRandomChance, 25),
+            (RandomKind::ByRandomChance, 21),
             (RandomKind::EnemyTarget, 19),
             (RandomKind::ModifierChance, 41),
-            (RandomKind::Retarget, 15),
+            (RandomKind::Retarget, 43),
         ])
     );
     let (review, direct) = replay_axis(&config, &mut loader, session.prefix(), 3301);
@@ -414,4 +430,158 @@ fn unicorn_30128101_retarget_draws_both_before_marking_either() {
     assert_eq!(review.outcome, Outcome::Exhausted { next: d.anchor });
     assert_same_battle(&session, &direct.unwrap(), &points);
     println!("13 v2 steps: 4 x 3 target forks at c28/c29, all 30 natural stops match replay");
+}
+
+#[test]
+#[ignore = "requires fixed 4.8.0 battle data and a large test stack"]
+fn moc_30128041_resumes_wave_elation_and_after_attack_before_any_input() {
+    let (mut loader, config) = fixture();
+    let original = axis_sources::moc_30128041(config);
+    // One extra crit roll for Sparxie removes the earlier draws, not the wave-two hits.
+    let mut single = original.clone();
+    let subs = &mut single.avatars[1].relics[5].subs;
+    for (i, count) in [(1, 3), (2, 1)] {
+        subs[i].count = count;
+        subs[i].steps = count;
+    }
+    for (config, first, total) in [(original, 24, 37), (single, 0, 7)] {
+        let mut session =
+            Session::new_before_entry(&config, &mut loader, 117, Default::default()).unwrap();
+        pause_draws(&mut session);
+        let mut points = Vec::new();
+        let score = loop {
+            match session.advance() {
+                Boundary::Chance(p) => {
+                    assert_eq!(p.cursor as usize, points.len());
+                    if (first..first + 4).contains(&p.cursor) {
+                        let snap = session.snapshot();
+                        assert_eq!((snap.wave, snap.turn, snap.action), (2, 0, 5));
+                        assert!(snap.in_elation_time && session.prefix().is_empty());
+                        assert_eq!((p.id.kind, p.id.attack), (RandomKind::Crit, 65));
+                        assert_eq!(p.id.actor, "UID_1511");
+                        assert_eq!(p.id.target_spawn, 11 + (p.cursor % 2) as usize);
+                        assert_eq!(p.candidates[0].probability, 0.7856000009999999);
+                        if p.cursor < first + 2 {
+                            assert_eq!(p.id.ability, "Avatar_Nihilux_10_Skill04_Phase02");
+                            assert_eq!(p.id.path, [2, 2]);
+                        } else {
+                            assert_eq!(p.id.ability, "Avatar_Pearl_00_Skill04_Phase02");
+                            assert_eq!(p.id.path, [2, 4, 0]);
+                        }
+                        if p.cursor == first {
+                            let mut partial = session.fork();
+                            partial.pause_crits(false).unwrap();
+                            assert_eq!(partial.resolve_random(&p.id, None), Ok(None));
+                            let Boundary::Chance(next) = partial.advance() else {
+                                panic!("expected enemy selection after the automatic skill")
+                            };
+                            assert_eq!(
+                                (next.cursor, next.id.kind),
+                                (first + 4, RandomKind::EnemyTarget)
+                            );
+                            assert!(!partial.snapshot().in_elation_time);
+                        }
+                        let hits = session.trace().damage.len();
+                        for value in ["true", "false"] {
+                            let mut branch = session.fork();
+                            assert_eq!(branch.resolve_random(&p.id, Some(value)), Ok(None));
+                            let trace = branch.trace();
+                            assert_eq!(trace.damage[hits].is_crit, value == "true");
+                            assert_eq!(trace.random.last().unwrap().source, RandomSource::Forced);
+                            assert_eq!(trace.random.len(), points.len() + 1);
+                            assert!(trace.receipts.is_empty());
+                        }
+                        let mut stale = p.id.clone();
+                        stale.wave = 1;
+                        assert_eq!(
+                            session.resolve_random(&stale, None),
+                            Err(Reject::WrongAnchor)
+                        );
+                        assert!(matches!(
+                            session.resolve_random(&p.id, Some("invalid")),
+                            Err(Reject::Illegal(_))
+                        ));
+                        assert_eq!(session.advance(), Boundary::Chance(p.clone()));
+                        assert_eq!(session.trace().damage.len(), hits);
+                        assert_eq!(session.resolve_random(&p.id, None), Ok(None));
+                    } else {
+                        session.resolve_random(&p.id, None).unwrap();
+                    }
+                    points.push(p);
+                }
+                Boundary::Decision(d) => {
+                    let n = session.prefix().len();
+                    let key = ["Skill02", "Skill21", "Skill21", "Skill11"][n];
+                    assert_eq!(
+                        (d.anchor.wave, d.anchor.turn, d.anchor.action),
+                        (2, 2, 9 + n as u64)
+                    );
+                    session
+                        .submit(&Step {
+                            anchor: d.anchor,
+                            command: Command::Cast {
+                                actor: "UID_1501".into(),
+                                kind: if n == 3 {
+                                    ActionKind::Basic
+                                } else {
+                                    ActionKind::Skill
+                                },
+                                skill_key: key.into(),
+                                targets: vec!["Monster_5013010".into()],
+                            },
+                        })
+                        .unwrap();
+                }
+                Boundary::Terminal(score) => break score,
+                other => panic!("unexpected boundary: {other:?}"),
+            }
+        };
+        assert_eq!(points.len(), total);
+        let (review, direct) = replay_axis(&config, &mut loader, session.prefix(), 117);
+        assert_eq!(review.consumed, 4);
+        assert_eq!(review.outcome, Outcome::Victory(score));
+        assert_same_battle(&session, &direct.unwrap(), &points);
+    }
+}
+
+#[test]
+#[ignore = "requires fixed 4.8.0 battle data and a large test stack"]
+fn moc_30128021_expected_hits_keep_the_final_wave_crit_and_immediate_verdict() {
+    let (mut loader, config) = fixture();
+    let mut config = axis_sources::moc_30128041(config);
+    config.stage_id = 30128021;
+    let prepared = config.prepare(&mut loader).unwrap();
+    let mut direct = Session::from_prepared_expected(&prepared, 117).unwrap();
+    let end = direct.advance();
+    assert!(
+        matches!(&end, Boundary::Terminal(score) if score.outcome() == hsr_kernel::stage::modes::NativeOutcome::Win)
+    );
+    let mut session = Session::from_prepared_before_entry(
+        &prepared,
+        117,
+        EntryControls {
+            expected_crit: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    pause_draws(&mut session);
+    let mut points = Vec::new();
+    for cursor in 0..18 {
+        let Boundary::Chance(p) = session.advance() else {
+            panic!("missing stop at {cursor}")
+        };
+        assert_eq!((p.cursor, p.id.kind), (cursor, RandomKind::Crit));
+        if cursor == 17 {
+            assert_eq!(p.id.ability, "Avatar_Pearl_00_Skill04_Phase02");
+            assert_eq!((p.id.wave, p.id.attack, p.id.target_spawn), (2, 60, 12));
+            assert_eq!(p.id.path, [2, 4, 0]);
+        }
+        assert_eq!(session.resolve_random(&p.id, None), Ok(None));
+        points.push(p);
+    }
+    assert_eq!(session.advance(), end);
+    assert_eq!(session.snapshot().av, 0.0);
+    assert!(session.prefix().is_empty());
+    assert_same_battle(&session, &direct, &points);
 }

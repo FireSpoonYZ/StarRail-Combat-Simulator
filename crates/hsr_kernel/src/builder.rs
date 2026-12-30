@@ -11,7 +11,7 @@ use crate::sp::SkillPointManager;
 use crate::stage::director::WaveSpec;
 use crate::status::StatType;
 use crate::vm::executor::{
-    AvatarChangeBlueprint, BattleEventBlueprint, BattleEventSkillMeta, CommonSkillDef,
+    AbilityContinuation, InitStep, AvatarChangeBlueprint, BattleEventBlueprint, BattleEventSkillMeta, CommonSkillDef,
     ElationSkillSpec, ServantBlueprint, SummonMonsterBlueprint,
 };
 use crate::vm::target_alias::ExecutionContext;
@@ -34,8 +34,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
+use std::collections::VecDeque;
 
-const MAZE_BUFF_PARAM_HASHES: [i32; 5] = [462955996, 59671469, 1625755410, 866240523, -1862642832];
 const BUILTIN_STANCE_HASHES: [i32; 3] = [1659254037, 1182064154, -1315627076];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1629,108 +1629,11 @@ fn bind_equipment_modifiers(
     Ok(())
 }
 
-fn register_member_equipment_and_passives(
-    sim: &mut TurnSimulator,
-    member: &CompiledMemberArtifacts,
-) -> Result<(), String> {
-    let name = &member.entity_name;
-
-    // Register Light Cone OnAdd
-    if let Some((ref lc_ab, ref lc_dyn)) = member.lc_ability {
-        if sim.world.bundle.abilities.contains_key(lc_ab) {
-            for (&h, &v) in lc_dyn {
-                sim.world.set_equip_dynamic(name.clone(), lc_ab.clone(), h, v);
-            }
-            let mut ctx = ExecutionContext::new(name.clone(), lc_ab.clone());
-            ctx.ability_target_ids = vec![name.clone()];
-            ctx.modifier_owner_id = Some(name.clone());
-            ctx.local_dynamics = lc_dyn.clone();
-            sim.world.execute_ability(lc_ab, ctx, "OnStart")?;
-        }
-    }
-
-    // Register Relic Set OnAdd
-    for (rel_ab, rel_dyn) in &member.relic_abilities {
-        if sim.world.bundle.abilities.contains_key(rel_ab) {
-            for (&h, &v) in rel_dyn {
-                sim.world.set_equip_dynamic(name.clone(), rel_ab.clone(), h, v);
-            }
-            let mut ctx = ExecutionContext::new(name.clone(), rel_ab.clone());
-            ctx.ability_target_ids = vec![name.clone()];
-            ctx.modifier_owner_id = Some(name.clone());
-            ctx.local_dynamics = rel_dyn.clone();
-            sim.world.execute_ability(rel_ab, ctx, "OnStart")?;
-        }
-    }
-
-    // Register Character Passive abilities (OnStart -> OnAdd already executed inside OnStart if OnAdd exists)
-    for ab_name in &member.passive_abilities {
-        if sim.world.bundle.abilities.contains_key(ab_name) {
-            let mut ctx = ExecutionContext::new(name.clone(), ab_name.clone());
-            ctx.ability_target_ids = vec![name.clone()];
-            ctx.modifier_owner_id = Some(name.clone());
-            sim.world.execute_ability(ab_name, ctx, "OnStart")?;
-        } else if sim.world.native_challenge {
-            return Err(format!("{name}: missing passive ability {ab_name}"));
-        }
-    }
-    Ok(())
-}
-
-fn execute_maze_buff_ability(
-    sim: &mut TurnSimulator,
-    ab_name: &str,
-    params: &[f64],
-) -> Result<(), String> {
-    if ab_name.is_empty() || !sim.world.bundle.abilities.contains_key(ab_name) {
-        return Ok(());
-    }
-    let mut init_dyn = FxHashMap::default();
-    for (idx, &val) in params.iter().enumerate() {
-        if idx < MAZE_BUFF_PARAM_HASHES.len() {
-            let h = MAZE_BUFF_PARAM_HASHES[idx];
-            init_dyn.insert(h, val);
-            sim.world
-                .set_equip_dynamic("__LEVEL__".to_string(), ab_name.to_string(), h, val);
-        }
-    }
-    let before_uids: FxHashSet<u64> = sim
-        .world
-        .modifier_engine
-        .get_owner_modifier_uids("__LEVEL__", None)
-        .into_iter()
-        .collect();
-    let mut ctx = ExecutionContext::new("__LEVEL__", ab_name);
-    ctx.ability_target_ids = vec!["__LEVEL__".to_string()];
-    ctx.modifier_owner_id = Some("__LEVEL__".to_string());
-    ctx.local_dynamics = init_dyn;
-    sim.world.execute_ability(ab_name, ctx, "OnAdd")?;
-
-    let after_uids = sim
-        .world
-        .modifier_engine
-        .get_owner_modifier_uids("__LEVEL__", None);
-    for &uid in &after_uids {
-        if !before_uids.contains(&uid) {
-            if let Some(m) = sim.world.modifier_engine.get_modifier_mut(uid) {
-                if m.ability_name == ab_name {
-                    for (idx, &val) in params.iter().enumerate() {
-                        if idx < MAZE_BUFF_PARAM_HASHES.len() {
-                            m.dynamic_values.insert(MAZE_BUFF_PARAM_HASHES[idx], val);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn ensure_stage_ability_elation(sim: &mut TurnSimulator, after_enter: bool) -> Result<(), String> {
+fn needs_stage_elation(sim: &mut TurnSimulator) -> bool {
     if sim.world.stage_type == "FateRin"
         || !sim.world.bundle.abilities.contains_key("StageAbility_Elation")
     {
-        return Ok(());
+        return false;
     }
     if !sim
         .world
@@ -1738,7 +1641,7 @@ fn ensure_stage_ability_elation(sim: &mut TurnSimulator, after_enter: bool) -> R
         .get_owner_modifier_uids("__LEVEL__", Some("MLevel_Elation_Common"))
         .is_empty()
     {
-        return Ok(());
+        return false;
     }
     let has_elation_ally = sim.world.entities.iter().any(|e| {
         !e.is_enemy
@@ -1760,42 +1663,7 @@ fn ensure_stage_ability_elation(sim: &mut TurnSimulator, after_enter: bool) -> R
             }
         }
     }
-    if !should_mount {
-        return Ok(());
-    }
-    execute_maze_buff_ability(sim, "StageAbility_Elation", &[])?;
-    if after_enter {
-        let new_uids = sim
-            .world
-            .modifier_engine
-            .get_owner_modifier_uids("__LEVEL__", Some("MLevel_Elation_Common"));
-        if !new_uids.is_empty() {
-            let mut ctx = ExecutionContext::new("__LEVEL__", "StageAbility_Elation");
-            sim.world
-                .dispatch_event_to_modifiers(&new_uids, "OnEnterBattle", &mut ctx)?;
-        }
-    }
-    Ok(())
-}
-
-fn dispatch_create_for_all(sim: &mut TurnSimulator) -> Result<(), String> {
-    let names: Vec<String> = sim
-        .world
-        .entities
-        .iter()
-        .filter(|e| !e.is_countdown)
-        .map(|e| e.name.clone())
-        .collect();
-    for ename in &names {
-        let mut ctx = ExecutionContext::new(ename, "");
-        ctx.param_entity_id = Some(ename.clone());
-        sim.world
-            .dispatch_param_flag_callback("CallBackBefore_OnListenCharacterCreate", &ctx)?;
-        sim.world
-            .dispatch_event("OnListenCharacterCreate", None, &mut ctx)?;
-        sim.world.attach_halos_to_new_entity(ename)?;
-    }
-    Ok(())
+    should_mount
 }
 
 fn sync_full_hps(sim: &mut TurnSimulator, was_full: &FxHashSet<String>) {
@@ -1817,7 +1685,8 @@ fn apply_team_leader_stage_abilities(
     leader_elem: &str,
     stage: &CompiledStageSpec,
     entry_toughness_override: Option<f64>,
-) -> Result<(), String> {
+    steps: &mut VecDeque<EntryStep>,
+) {
     if sim
         .world
         .bundle
@@ -1851,7 +1720,7 @@ fn apply_team_leader_stage_abilities(
     });
 
     if !(entry_toughness > 0.0 || leader_elem == "NoWeakness") {
-        return Ok(());
+        return;
     }
 
     let elem_key = match leader_elem {
@@ -1876,29 +1745,11 @@ fn apply_team_leader_stage_abilities(
                 eb_caster = cand.name.clone();
             }
         }
-        let mut ctx = ExecutionContext::new(&eb_caster, &elem_ab);
-        ctx.ability_target_ids = vec![eb_caster.clone()];
-        ctx.modifier_owner_id = Some(eb_caster.clone());
-        sim.world.execute_ability(&elem_ab, ctx, "OnStart")?;
-
         if leader_elem != "NoWeakness" {
-            let mod_prefix = format!("{elem_ab}_Modifier");
-            let uids = sim
-                .world
-                .modifier_engine
-                .get_owner_modifier_uids(&eb_caster, None);
-            for uid in uids {
-                if let Some(m) = sim.world.modifier_engine.get_modifier_mut(uid) {
-                    if m.name == mod_prefix || m.name.starts_with(&elem_ab) {
-                        m.dynamic_values.insert(-1699110901, 0.0);
-                        m.dynamic_values.insert(1486738352, entry_toughness);
-                        m.dynamic_values.insert(-1763421411, entry_toughness);
-                    }
-                }
-            }
+            steps.push_front(EntryStep::LeaderToughness(eb_caster.clone(), elem_ab.clone(), entry_toughness));
         }
+        steps.push_front(EntryStep::Vm(InitStep::ability(&eb_caster, &elem_ab, false)));
     }
-    Ok(())
 }
 
 /// Build a completely initialized `t=0` `TurnSimulator` directly from `TurnBasedGameData`
@@ -1927,7 +1778,6 @@ where
         &opening,
         spec,
         loader.ability_index.as_deref().unwrap(),
-        None,
         None,
         pre_enter_hook,
     )
@@ -2082,6 +1932,7 @@ pub(crate) fn prepare_battle(
         let stage = load_stage(&mut loader.tables, ab_idx, spec.stage_id).map_err(|e| e.to_string())?;
         (stage, None, None)
     };
+    sim.world.bundle_mut().monster_random_pools.clone_from(&stage.monster_random_pools);
     sim.world.stage_type = stage.stage_type.clone();
     sim.world.stage_id = stage.stage_id as i32;
     sim.world.stage_level = stage.hard_level_curve.level.max(1) as i32;
@@ -3267,537 +3118,644 @@ pub(crate) fn enter_battle<F: FnOnce(&mut TurnSimulator)>(
     spec: &BattleSetupSpec,
     index: &AbilityIndex,
     setup_only: Option<&AbilityIndex>,
-    seed: Option<u64>,
     pre_enter_hook: Option<F>,
 ) -> Result<TurnSimulator, String> {
-    // Entry can read raw event parameters outside the registered VM names.
-    let ability = |name: &str| {
-        index
-            .get_ability(name)
-            .or_else(|| setup_only?.get_ability(name))
-    };
-    let stage = &opening.stage;
-    let compiled_members = &opening.compiled_members;
-    let strict = sim.world.native_challenge;
-    if let Some(seed) = seed {
-        debug_assert_eq!(sim.world.random_cursor(), 0);
-        sim.world.set_free_run_rng_seed(Some(seed));
-    }
-
-    // =========================================================================
-    // 7-PHASE BOOTSTRAP (1-to-1 parity with simulator/vm/stage_director.py)
-    // =========================================================================
-
-    // Phase 1: bind_context_and_team_leader
-    for m in compiled_members {
-        register_member_equipment_and_passives(&mut sim, m)?;
-    }
-    let leader_opt = spec
-        .team_leader
-        .as_ref()
-        .and_then(|tl| {
-            compiled_members
-                .iter()
-                .find(|m| m.entity_name == *tl || m.setup.avatar_id.to_string() == *tl)
-        })
-        .or_else(|| if !strict { compiled_members.first() } else { None });
-    if let Some(leader) = leader_opt {
-        let leader_elem = spec
-            .entry_element
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                sim.world
-                    .get_entity(&leader.entity_name)
-                    .map(|e| e.element.clone())
-                    .unwrap_or_else(|| "Physical".to_string())
-            });
-        apply_team_leader_stage_abilities(
-            &mut sim,
-            &leader.entity_name,
-            &leader_elem,
-            stage,
-            spec.entry_toughness,
-        )?;
-    }
-
-    // Phase 2: mount_common_rules_and_affixes
-    execute_maze_buff_ability(&mut sim, "StageAbility_BattleCommonRule", &[])?;
-    let mut seen_affix_abs: FxHashSet<String> = FxHashSet::default();
-    for (ab_n, params) in &stage.stage_affix_abilities {
-        seen_affix_abs.insert(ab_n.clone());
-        execute_maze_buff_ability(&mut sim, ab_n, params)?;
-    }
-    for (ab_n, params) in &opening.invasion_buff_abilities {
-        if seen_affix_abs.insert(ab_n.clone()) {
-            execute_maze_buff_ability(&mut sim, ab_n, params)?;
-        }
-    }
-    let globals = opening.global_buffs.as_ref().map_err(Clone::clone)?;
-    sim.world.appended_global_avatar_ids.extend(&globals.avatar_ids);
-    sim.world.appended_global_avatar_props.extend(globals.avatar_props.clone());
-    for (name, params) in &globals.before_born {
-        execute_maze_buff_ability(&mut sim, name, params)?;
-    }
-    for (ab_n, params) in &opening.extra_maze_buffs {
-        if let Some(caster_name) = opening.char_ability_casters.get(ab_n) {
-            if sim.world.bundle.abilities.contains_key(ab_n) {
-                let mut cctx = ExecutionContext::new(caster_name.clone(), ab_n.clone());
-                cctx.ability_target_ids = vec![caster_name.clone()];
-                cctx.modifier_owner_id = Some(caster_name.clone());
-                sim.world.execute_ability(ab_n, cctx, "OnAdd")?;
-            }
-        } else {
-            execute_maze_buff_ability(&mut sim, ab_n, params)?;
-        }
-    }
-
-    // Phase 3: mount_wave0_and_infinite_spawners
-    if let Some(w0) = stage.waves.first() {
-        if let Some(ref wab) = w0.wave_ability {
-            execute_maze_buff_ability(&mut sim, wab, &w0.wave_ability_params)?;
-            sim.set_active_wave_ability(Some(wab.clone()));
-        }
-    }
-    let is_countdown = |be: &CompiledBattleEventSpec| {
-        be.battle_event_id > 0 && be.effective_speed > 0.0 && (
-            matches!(be.event_sub_type.as_str(), "BattleVersusBarWarningEvent" | "AbyssTurnCountDownEvent")
-            || opening.moc_countdown.is_some_and(|(id, _)| id == be.battle_event_id)
-        )
-    };
-    for be in &stage.battle_events {
-        let sub_type = be.event_sub_type.as_str();
-        if !matches!(be.team.as_str(), "" | "TeamNeutral")
-            || matches!(sub_type, "AssistEvent" | "DummyCharacter")
-        {
-            continue;
-        }
-        if strict {
-            for name in &be.ability_list {
-                if !name.is_empty() && !sim.world.bundle.abilities.contains_key(name) {
-                    return Err(format!("BattleEvent {}: missing ability {name}", be.battle_event_id));
-                }
-            }
-        }
-        if is_countdown(be) {
-            continue;
-        }
-        for ab_n in &be.ability_list {
-            if ab_n.contains("SummonMonsterInfinite") {
-                let insert_ab = format!("{ab_n}_Insert");
-                for check_ab in [ab_n.as_str(), insert_ab.as_str()] {
-                    if let Some(ab_doc) = ability(check_ab) {
-                        if let Some(floats) = ab_doc
-                            .get("DynamicValues")
-                            .and_then(|d| d.get("Floats"))
-                            .and_then(Value::as_object)
-                        {
-                            for (h_str, entry) in floats {
-                                let Ok(h) = h_str.parse::<i32>() else {
-                                    continue;
-                                };
-                                let Some(ri) = entry.get("ReadInfo") else {
-                                    continue;
-                                };
-                                if ri.get("Type").and_then(Value::as_str) == Some("BattleEvent") {
-                                    let idx = ri
-                                        .get("Index")
-                                        .and_then(Value::as_i64)
-                                        .unwrap_or(0)
-                                        as usize;
-                                    if let Some(&pv) = be.param_list.get(idx) {
-                                        sim.world.set_equip_dynamic(
-                                            "__LEVEL__".to_string(),
-                                            check_ab.to_string(),
-                                            h,
-                                            pv,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if sim.world.bundle.abilities.contains_key(ab_n) {
-                    let mut bctx = ExecutionContext::new("__LEVEL__", ab_n);
-                    bctx.ability_target_ids = vec!["__LEVEL__".to_string()];
-                    bctx.modifier_owner_id = Some("__LEVEL__".to_string());
-                    sim.world.execute_ability(ab_n, bctx, "OnAdd")?;
-                }
-            }
-        }
-    }
-    ensure_stage_ability_elation(&mut sim, false)?;
-    let full_all_before_p3: FxHashSet<String> = sim
-        .world
-        .entities
-        .iter()
-        .filter(|e| !e.is_countdown && !e.hp_explicitly_set)
-        .map(|e| e.name.clone())
-        .collect();
-    dispatch_create_for_all(&mut sim)?;
-    for (name, params) in &globals.after_born {
-        execute_maze_buff_ability(&mut sim, name, params)?;
-    }
-    sync_full_hps(&mut sim, &full_all_before_p3);
-
-    // Phase 4: init_wave0_enemies_and_monster_be
-    // Wave 0 entities already received OnListenCharacterCreate + halos via dispatch_create_for_all above.
-    for (ename, bp) in &opening.wave0_spawned {
-        sim.world.init_spawned_monster_with_create(ename, bp, false)?;
-    }
-    sim.sync_newly_summoned_enemies();
-    let reinforcements = opening.reinforcements.as_ref().map_err(Clone::clone)?;
-    for (id, bp) in &reinforcements.summons {
-        if !sim.world.summon_blueprints.contains_key(id) {
-            sim.world.summon_blueprints.insert(*id, bp.clone());
-        }
-    }
-    for wave in &reinforcements.waves {
-        sim.add_wave(wave.clone());
-    }
-
+    let entry = BattleEntry { opening, spec, index, setup_only };
+    entry.run(&mut sim, &mut VecDeque::from([EntryStep::Prepare]), false)?;
     if let Some(hook) = pre_enter_hook {
         hook(&mut sim);
     }
+    entry.run(&mut sim, &mut VecDeque::from([EntryStep::Techniques]), false)?;
+    Ok(sim)
+}
 
-    // Phase 5: techniques + enter_battle + post_enter_stage_abilities_and_battle_events
-    for user_key in &spec.technique_users {
-        let matched_name = compiled_members
-            .iter()
-            .find(|m| {
-                m.entity_name == *user_key || m.setup.avatar_id.to_string() == *user_key
+pub(crate) struct BattleEntry<'a> {
+    pub opening: &'a BattleOpening,
+    pub spec: &'a BattleSetupSpec,
+    pub index: &'a AbilityIndex,
+    pub setup_only: Option<&'a AbilityIndex>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct EntryContinuation {
+    pub ability: Option<AbilityContinuation>,
+    phase: VecDeque<EntryStep>,
+}
+
+impl Default for EntryContinuation {
+    fn default() -> Self {
+        Self {
+            ability: None,
+            phase: VecDeque::from([EntryStep::Prepare, EntryStep::Techniques]),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+enum EntryStep {
+    Prepare,
+    Leader,
+    LeaderToughness(String, String, f64),
+    Globals,
+    ActiveWave(String),
+    BattleEvent {
+        index: usize,
+        before_enter: bool,
+    },
+    EventAbility {
+        index: usize,
+        host: String,
+        name: String,
+    },
+    Elation(bool),
+    EnterElation,
+    Create,
+    WaveZero(FxHashSet<String>),
+    Reinforce,
+    Techniques,
+    Technique(String),
+    AfterTechnique(String),
+    CheckProperties,
+    AfterEnter,
+    NewListeners(FxHashSet<u64>),
+    NotifyCreate(Arc<[u64]>, String),
+    SyncHp(String),
+    Finish,
+    Vm(InitStep),
+    Missing(String),
+}
+
+pub(crate) fn run_entry(
+    entry: &BattleEntry<'_>,
+    sim: &mut TurnSimulator,
+    tail: &mut EntryContinuation,
+) -> Result<(), String> {
+    tail.ability = entry.run(sim, &mut tail.phase, true)?;
+    Ok(())
+}
+
+impl BattleEntry<'_> {
+    // Entry can read raw event parameters outside the registered VM names.
+    fn ability(&self, name: &str) -> Option<&Value> {
+        self.index
+            .get_ability(name)
+            .or_else(|| self.setup_only?.get_ability(name))
+    }
+
+    fn is_countdown(&self, be: &CompiledBattleEventSpec) -> bool {
+        be.battle_event_id > 0
+            && be.effective_speed > 0.0
+            && (matches!(be.event_sub_type.as_str(), "BattleVersusBarWarningEvent" | "AbyssTurnCountDownEvent")
+                || self
+                    .opening
+                    .moc_countdown
+                    .is_some_and(|(id, _)| id == be.battle_event_id))
+    }
+
+    fn finish_technique(&self, sim: &mut TurnSimulator, name: &str) -> Result<(), String> {
+        if !self.spec.defer_opening_drain {
+            sim.drain_scheduler()?;
+        } else if sim.world.native_challenge && sim.world.scheduler.has_pending() {
+            return Err(format!("{name}: pending action before OnEnterBattle"));
+        }
+        Ok(())
+    }
+
+    fn mount_leader(&self, sim: &mut TurnSimulator, steps: &mut VecDeque<EntryStep>) {
+        let spec = self.spec;
+        let compiled_members = &self.opening.compiled_members;
+        let stage = &self.opening.stage;
+        let strict = sim.world.native_challenge;
+        let leader_opt = spec
+            .team_leader
+            .as_ref()
+            .and_then(|tl| {
+                compiled_members
+                    .iter()
+                    .find(|m| m.entity_name == *tl || m.setup.avatar_id.to_string() == *tl)
             })
-            .map(|m| m.entity_name.clone());
-        let Some(ename) = matched_name else {
-            if strict {
-                return Err(format!("unknown technique user: {user_key}"));
-            }
-            continue;
-        };
-        let tech_ab = sim
-            .skill_sets
-            .get(&ename)
-            .map(|s| s.technique_ability.clone())
-            .unwrap_or_default();
-        if !tech_ab.is_empty() && sim.world.bundle.abilities.contains_key(&tech_ab) {
-            let mut ctx = ExecutionContext::new(ename.clone(), tech_ab.clone());
-            ctx.skill_target_ids = vec![ename.clone()];
-            ctx.ability_target_ids = vec![ename.clone()];
-            ctx.current_skill_type = "Maze".to_string();
-            sim.world.execute_ability(&tech_ab, ctx, "OnStart")?;
-            if !spec.defer_opening_drain {
-                sim.drain_scheduler()?;
-            } else if strict && sim.world.scheduler.has_pending() {
-                return Err(format!("{tech_ab}: pending action before OnEnterBattle"));
-            }
-        } else if strict {
-            return Err(format!("{ename}: missing SkillMaze ability {tech_ab}"));
+            .or_else(|| if !strict { compiled_members.first() } else { None });
+        if let Some(leader) = leader_opt {
+            let leader_elem = spec
+                .entry_element
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    sim.world
+                        .get_entity(&leader.entity_name)
+                        .map(|e| e.element.clone())
+                        .unwrap_or_else(|| "Physical".to_string())
+                });
+            apply_team_leader_stage_abilities(
+                sim,
+                &leader.entity_name,
+                &leader_elem,
+                stage,
+                spec.entry_toughness,
+                steps,
+            );
         }
     }
 
-    for m in compiled_members {
-        if let Some(lp_list) = m
-            .char_spec
-            .config
-            .get("LineupPrepareAbilityList")
-            .and_then(Value::as_array)
+    fn countdown(&self, sim: &mut TurnSimulator, be: &CompiledBattleEventSpec) -> String {
+        let be_name = format!("BattleEvent_{}", be.battle_event_id);
+        if sim.world.get_entity(&be_name).is_none() {
+            let eid = EntityId(sim.world.next_summon_eid);
+            sim.world.next_summon_eid += 1;
+            let mut ent = Entity::new(eid, be_name.clone(), be.effective_speed, 1000.0, false);
+            if be.event_sub_type == "AbyssTurnCountDownEvent" {
+                ent.distance_remaining = 15000.0;
+            }
+            ent.avatar_id = be.battle_event_id as u32;
+            ent.level = 0;
+            ent.base_atk = 100.0;
+            ent.current_hp = 1000.0;
+            ent.master_name = Some("__LEVEL__".to_string());
+            ent.is_unselectable = true;
+            ent.is_countdown = true;
+            ent.is_battle_event = true;
+            ent.battle_event_sub_type = be.event_sub_type.clone();
+            let mut be_ss = ActorSkillSet::default();
+            be_ss.basic_sp_delta = 1;
+            be_ss.skill_sp_delta = -1;
+            sim.add_entity(ent, be_ss);
+        }
+        if let Some(bp) = sim
+            .world
+            .battle_event_blueprints
+            .get(&(be.battle_event_id as i32))
+            .cloned()
         {
-            for ab_v in lp_list {
-                let Some(prep_ab) = ab_v.as_str().filter(|s| !s.is_empty()) else {
+            for (&h, &v) in &bp.initial_dynamics {
+                sim.world.entity_dynamics.insert((be_name.clone(), h), v);
+            }
+        }
+        let be_list = sim
+            .world
+            .named_targets_map
+            .entry("BattleEventEntityList".to_string())
+            .or_default();
+        if !be_list.contains(&be_name) {
+            be_list.push(be_name.clone());
+        }
+        be_name
+    }
+
+    fn event_params(&self, sim: &mut TurnSimulator, host: &str, name: &str, be: &CompiledBattleEventSpec) {
+        let insert = format!("{name}_Insert");
+        for ability in [name, &insert] {
+            let Some(floats) = self
+                .ability(ability)
+                .and_then(|doc| doc.get("DynamicValues"))
+                .and_then(|d| d.get("Floats"))
+                .and_then(Value::as_object)
+            else {
+                continue;
+            };
+            for (key, dynamic) in floats {
+                let Ok(hash) = key.parse::<i32>() else { continue };
+                let Some(info) = dynamic.get("ReadInfo") else {
                     continue;
                 };
-                if !sim.world.bundle.abilities.contains_key(prep_ab) {
-                    if strict {
-                        return Err(format!("missing LineupPrepareAbilityList: {prep_ab}"));
-                    }
+                if info.get("Type").and_then(Value::as_str) != Some("BattleEvent") {
                     continue;
                 }
-                let mut pctx = ExecutionContext::new(&m.entity_name, prep_ab);
-                pctx.ability_target_ids = vec![m.entity_name.clone()];
-                pctx.modifier_owner_id = Some(m.entity_name.clone());
-                sim.world.execute_ability(prep_ab, pctx, "OnStart")?;
+                let idx = info.get("Index").and_then(Value::as_i64).unwrap_or(0) as usize;
+                if let Some(&value) = be.param_list.get(idx) {
+                    if host != "__LEVEL__" {
+                        sim.world.entity_dynamics.insert((host.into(), hash), value);
+                    }
+                    sim.world
+                        .set_equip_dynamic(host.into(), ability.into(), hash, value);
+                }
             }
         }
     }
-    sim.world.check_property_changes(None)?;
 
-    for m in compiled_members {
-        let mut btype_ctx = ExecutionContext::new(&m.entity_name, "");
-        btype_ctx.param_entity_id = Some(m.entity_name.clone());
-        sim.world
-            .dispatch_event("OnListenAvatarBaseTypeChange", None, &mut btype_ctx)?;
-    }
-
-    let mut enter_ctx = ExecutionContext::new("__LEVEL__", "");
-    sim.world
-        .dispatch_event("OnEnterBattle", None, &mut enter_ctx)?;
-    sim.world.check_property_changes(None)?;
-
-    // Post-enter stage battle events (countdown BattleVersusBarWarningEvent)
-    let before_be_uids: FxHashSet<u64> = sim
-        .world
-        .modifier_engine
-        .all_active_uids()
-        .into_iter()
-        .collect();
-    for be in &stage.battle_events {
-        let sub_type = be.event_sub_type.as_str();
-        if sub_type == "AssistEvent" && be.team == "TeamLight" && be.battle_event_id > 0 {
-            if let Some(bp) = sim
-                .world
-                .battle_event_blueprints
-                .get(&(be.battle_event_id as i32))
-                .cloned()
-                .filter(|bp| {
-                    !bp.have_action_delay
-                        && bp.max_sp > 0.0
-                        && bp.skills.values().any(|s| s.skill_type == "Ultra")
-                })
-            {
-                let be_name = format!("BattleEvent_{}", be.battle_event_id);
-                if sim.world.get_entity(&be_name).is_none() {
-                    let eid = EntityId(sim.world.next_summon_eid);
-                    sim.world.next_summon_eid += 1;
-                    let mut ent = Entity::new(
-                        eid,
-                        be_name.clone(),
-                        bp.base_speed.max(1.0),
-                        bp.max_hp,
-                        false,
-                    );
-                    ent.avatar_id = be.battle_event_id as u32;
-                    ent.level = bp.level;
-                    ent.base_atk = bp.base_atk;
-                    ent.max_energy = bp.max_sp;
-                    ent.energy = 0.0;
-                    ent.element = bp.element.clone();
-                    ent.have_action_delay = bp.have_action_delay;
-                    ent.distance_remaining = if bp.have_action_delay { 10000.0 } else { 1e12 };
-                    ent.is_battle_event = true;
-                    ent.is_countdown = false;
-                    ent.is_unselectable = true;
-                    ent.battle_event_sub_type = bp.event_sub_type.clone();
-                    ent.master_name = Some("__LEVEL__".to_string());
-                    let mut be_ss = ActorSkillSet::default();
-                    for (k, meta) in &bp.skills {
-                        be_ss
-                            .skill_abilities_by_key
-                            .insert(k.clone(), meta.entry_ability.clone());
-                        if meta.sp_need > 0.0 {
-                            be_ss.skill_sp_needs.insert(k.clone(), meta.sp_need);
+    // Pop before invoking the VM. Its own continuation owns the active action; this queue
+    // contains only host work that has not started yet, including the rest of each loop.
+    fn run(
+        &self,
+        sim: &mut TurnSimulator,
+        steps: &mut VecDeque<EntryStep>,
+        resumable: bool,
+    ) -> Result<Option<AbilityContinuation>, String> {
+        use EntryStep::*;
+        let opening = self.opening;
+        let stage = &opening.stage;
+        let strict = sim.world.native_challenge;
+        while let Some(step) = steps.pop_front() {
+            let mut next = VecDeque::new();
+            match step {
+                Vm(action) => {
+                    if let Some(paused) = sim.world.initialize(VecDeque::from([action]), resumable)? {
+                        return Ok(Some(paused));
+                    }
+                }
+                Missing(message) => return Err(message),
+                Prepare => {
+                    for member in &opening.compiled_members {
+                        let actor = &member.entity_name;
+                        for (name, dynamics) in member.lc_ability.iter().chain(&member.relic_abilities) {
+                            next.push_back(Vm(InitStep::Ability {
+                                actor: actor.clone(),
+                                name: name.clone(),
+                                on_add: false,
+                                dynamics: dynamics.clone(),
+                            }));
                         }
-                        if k == "Skill03" || meta.skill_type == "Ultra" {
-                            be_ss.ult_ability = meta.entry_ability.clone();
+                        for name in &member.passive_abilities {
+                            if strict && !sim.world.bundle.abilities.contains_key(name) {
+                                next.push_back(Missing(format!("{actor}: missing passive ability {name}")));
+                            } else {
+                                next.push_back(Vm(InitStep::ability(actor, name, false)));
+                            }
                         }
                     }
-                    sim.add_entity(ent, be_ss);
-                }
-                for (&h, &v) in &bp.initial_dynamics {
-                    sim.world.entity_dynamics.insert((be_name.clone(), h), v);
-                }
-                if !bp.skills.is_empty() {
-                    sim.world
-                        .battle_event_skills
-                        .insert(be_name.clone(), bp.skills.clone());
-                    sim.world
-                        .battle_event_default_skill
-                        .insert(be_name.clone(), bp.default_skill_key.clone());
-                }
-                let be_list = sim
-                    .world
-                    .named_targets_map
-                    .entry("BattleEventEntityList".to_string())
-                    .or_default();
-                if !be_list.contains(&be_name) {
-                    be_list.push(be_name.clone());
-                }
-                sim.world.sync_views();
-                let mut triggered: FxHashSet<String> = FxHashSet::default();
-                for ab_name in &bp.passive_start_abilities {
-                    if ab_name.is_empty()
-                        || !triggered.insert(ab_name.clone())
-                        || !sim.world.bundle.abilities.contains_key(ab_name)
-                    {
-                        continue;
+                    next.push_back(Leader);
+                    next.push_back(Vm(InitStep::maze("StageAbility_BattleCommonRule", &[])));
+                    let mut seen = FxHashSet::default();
+                    for (name, params) in &stage.stage_affix_abilities {
+                        seen.insert(name);
+                        next.push_back(Vm(InitStep::maze(name, params)));
                     }
-                    let mut sub = ExecutionContext::new(&be_name, ab_name);
-                    sub.ability_target_ids = vec![be_name.clone()];
-                    sub.modifier_owner_id = Some(be_name.clone());
-                    sim.world.execute_ability(ab_name, sub, "OnStart")?;
-                }
-                for ab_name in &bp.ability_list {
-                    if ab_name.is_empty()
-                        || !triggered.insert(ab_name.clone())
-                        || !sim.world.bundle.abilities.contains_key(ab_name)
-                    {
-                        continue;
+                    for (name, params) in &opening.invasion_buff_abilities {
+                        if seen.insert(name) {
+                            next.push_back(Vm(InitStep::maze(name, params)));
+                        }
                     }
-                    let phase = if ab_name.contains("PassiveSkillInitiate") {
-                        "OnStart"
-                    } else {
-                        "OnAdd"
-                    };
-                    let mut sub = ExecutionContext::new(&be_name, ab_name);
-                    sub.ability_target_ids = vec![be_name.clone()];
-                    sub.modifier_owner_id = Some(be_name.clone());
-                    sim.world.execute_ability(ab_name, sub, phase)?;
+                    next.push_back(Globals);
                 }
-                sim.world.sync_views();
-            }
-            continue;
-        }
-        if !matches!(be.team.as_str(), "" | "TeamNeutral")
-            || matches!(sub_type, "AssistEvent" | "DummyCharacter")
-        {
-            continue;
-        }
-        let is_abyss_countdown = sub_type == "AbyssTurnCountDownEvent";
-        let use_countdown_entity = is_countdown(be);
-        let host_id = if use_countdown_entity {
-            let be_name = format!("BattleEvent_{}", be.battle_event_id);
-            if sim.world.get_entity(&be_name).is_none() {
-                let eid = EntityId(sim.world.next_summon_eid);
-                sim.world.next_summon_eid += 1;
-                let mut ent = Entity::new(eid, be_name.clone(), be.effective_speed, 1000.0, false);
-                if is_abyss_countdown {
-                    ent.distance_remaining = 15000.0;
+                Leader => self.mount_leader(sim, steps),
+                LeaderToughness(actor, name, toughness) => {
+                    for uid in sim.world.modifier_engine.get_owner_modifier_uids(&actor, None) {
+                        if let Some(m) = sim
+                            .world
+                            .modifier_engine
+                            .get_modifier_mut(uid)
+                            .filter(|m| m.name.starts_with(&name))
+                        {
+                            m.dynamic_values.insert(-1699110901, 0.0);
+                            m.dynamic_values.insert(1486738352, toughness);
+                            m.dynamic_values.insert(-1763421411, toughness);
+                        }
+                    }
                 }
-                ent.avatar_id = be.battle_event_id as u32;
-                ent.level = 0;
-                ent.base_atk = 100.0;
-                ent.current_hp = 1000.0;
-                ent.master_name = Some("__LEVEL__".to_string());
-                ent.is_unselectable = true;
-                ent.is_countdown = true;
-                ent.is_battle_event = true;
-                ent.battle_event_sub_type = be.event_sub_type.clone();
-                let mut be_ss = ActorSkillSet::default();
-                be_ss.basic_sp_delta = 1;
-                be_ss.skill_sp_delta = -1;
-                sim.add_entity(ent, be_ss);
-            }
-            if let Some(bp) = sim
-                .world
-                .battle_event_blueprints
-                .get(&(be.battle_event_id as i32))
-                .cloned()
-            {
-                for (&h, &v) in &bp.initial_dynamics {
-                    sim.world.entity_dynamics.insert((be_name.clone(), h), v);
+                Globals => {
+                    let globals = opening.global_buffs.as_ref().map_err(Clone::clone)?;
+                    sim.world.appended_global_avatar_ids.extend(&globals.avatar_ids);
+                    sim.world
+                        .appended_global_avatar_props
+                        .extend(globals.avatar_props.clone());
+                    for (name, params) in &globals.before_born {
+                        next.push_back(Vm(InitStep::maze(name, params)));
+                    }
+                    for (name, params) in &opening.extra_maze_buffs {
+                        if let Some(caster) = opening.char_ability_casters.get(name) {
+                            next.push_back(Vm(InitStep::ability(caster, name, true)));
+                            continue;
+                        }
+                        next.push_back(Vm(InitStep::maze(name, params)));
+                    }
+                    if let Some(wave) = stage.waves.first() {
+                        if let Some(name) = &wave.wave_ability {
+                            next.push_back(Vm(InitStep::maze(name, &wave.wave_ability_params)));
+                            next.push_back(ActiveWave(name.clone()));
+                        }
+                    }
+                    next.extend((0..stage.battle_events.len()).map(|index| BattleEvent {
+                        index,
+                        before_enter: true,
+                    }));
+                    next.extend([Elation(false), Create]);
                 }
-            }
-            let be_list = sim
-                .world
-                .named_targets_map
-                .entry("BattleEventEntityList".to_string())
-                .or_default();
-            if !be_list.contains(&be_name) {
-                be_list.push(be_name.clone());
-            }
-            be_name
-        } else {
-            "__LEVEL__".to_string()
-        };
-        for ab_n in &be.ability_list {
-            // Phase 3 already mounted SummonMonsterInfinite abilities on __LEVEL__
-            if !use_countdown_entity && ab_n.contains("SummonMonsterInfinite") {
-                continue;
-            }
-            let insert_ab = format!("{ab_n}_Insert");
-            for check_ab in [ab_n.as_str(), insert_ab.as_str()] {
-                if let Some(ab_doc) = ability(check_ab) {
-                    if let Some(floats) = ab_doc
-                        .get("DynamicValues")
-                        .and_then(|d| d.get("Floats"))
-                        .and_then(Value::as_object)
+                ActiveWave(name) => sim.set_active_wave_ability(Some(name)),
+                BattleEvent { index, before_enter } => {
+                    let be = stage
+                        .battle_events
+                        .get(index)
+                        .ok_or("invalid opening battle event")?;
+                    if !before_enter && be.event_sub_type == "AssistEvent"
+                        && be.team == "TeamLight" && be.battle_event_id > 0
                     {
-                        for (h_str, entry) in floats {
-                            let Ok(h) = h_str.parse::<i32>() else {
-                                continue;
-                            };
-                            let Some(ri) = entry.get("ReadInfo") else {
-                                continue;
-                            };
-                            if ri.get("Type").and_then(Value::as_str) == Some("BattleEvent") {
-                                let idx =
-                                    ri.get("Index").and_then(Value::as_i64).unwrap_or(0) as usize;
-                                if let Some(&pv) = be.param_list.get(idx) {
-                                    if host_id != "__LEVEL__" {
-                                        sim.world.entity_dynamics.insert((host_id.clone(), h), pv);
+                        if let Some(bp) = sim
+                            .world
+                            .battle_event_blueprints
+                            .get(&(be.battle_event_id as i32))
+                            .cloned()
+                            .filter(|bp| {
+                                !bp.have_action_delay
+                                    && bp.max_sp > 0.0
+                                    && bp.skills.values().any(|s| s.skill_type == "Ultra")
+                            })
+                        {
+                            let be_name = format!("BattleEvent_{}", be.battle_event_id);
+                            if sim.world.get_entity(&be_name).is_none() {
+                                let eid = EntityId(sim.world.next_summon_eid);
+                                sim.world.next_summon_eid += 1;
+                                let mut ent = Entity::new(
+                                    eid,
+                                    be_name.clone(),
+                                    bp.base_speed.max(1.0),
+                                    bp.max_hp,
+                                    false,
+                                );
+                                ent.avatar_id = be.battle_event_id as u32;
+                                ent.level = bp.level;
+                                ent.base_atk = bp.base_atk;
+                                ent.max_energy = bp.max_sp;
+                                ent.energy = 0.0;
+                                ent.element = bp.element.clone();
+                                ent.have_action_delay = bp.have_action_delay;
+                                ent.distance_remaining = if bp.have_action_delay { 10000.0 } else { 1e12 };
+                                ent.is_battle_event = true;
+                                ent.is_countdown = false;
+                                ent.is_unselectable = true;
+                                ent.battle_event_sub_type = bp.event_sub_type.clone();
+                                ent.master_name = Some("__LEVEL__".to_string());
+                                let mut be_ss = ActorSkillSet::default();
+                                for (k, meta) in &bp.skills {
+                                    be_ss
+                                        .skill_abilities_by_key
+                                        .insert(k.clone(), meta.entry_ability.clone());
+                                    if meta.sp_need > 0.0 {
+                                        be_ss.skill_sp_needs.insert(k.clone(), meta.sp_need);
                                     }
-                                    sim.world.set_equip_dynamic(
-                                        host_id.clone(),
-                                        check_ab.to_string(),
-                                        h,
-                                        pv,
-                                    );
+                                    if k == "Skill03" || meta.skill_type == "Ultra" {
+                                        be_ss.ult_ability = meta.entry_ability.clone();
+                                    }
+                                }
+                                sim.add_entity(ent, be_ss);
+                            }
+                            for (&h, &v) in &bp.initial_dynamics {
+                                sim.world.entity_dynamics.insert((be_name.clone(), h), v);
+                            }
+                            if !bp.skills.is_empty() {
+                                sim.world
+                                    .battle_event_skills
+                                    .insert(be_name.clone(), bp.skills.clone());
+                                sim.world
+                                    .battle_event_default_skill
+                                    .insert(be_name.clone(), bp.default_skill_key.clone());
+                            }
+                            let be_list = sim
+                                .world
+                                .named_targets_map
+                                .entry("BattleEventEntityList".to_string())
+                                .or_default();
+                            if !be_list.contains(&be_name) {
+                                be_list.push(be_name.clone());
+                            }
+                            sim.world.sync_views();
+                            let mut triggered = FxHashSet::default();
+                            for (name, on_add) in bp.passive_start_abilities.iter().map(|n| (n, false))
+                                .chain(bp.ability_list.iter().map(|n| (n, !n.contains("PassiveSkillInitiate"))))
+                            {
+                                if !name.is_empty() && triggered.insert(name) {
+                                    next.push_back(Vm(InitStep::ability(&be_name, name, on_add)));
+                                }
+                            }
+                            next.push_back(Vm(InitStep::Sync));
+                        }
+                        for action in next.into_iter().rev() {
+                            steps.push_front(action);
+                        }
+                        continue;
+                    }
+                    if !matches!(be.team.as_str(), "" | "TeamNeutral")
+                        || matches!(be.event_sub_type.as_str(), "AssistEvent" | "DummyCharacter")
+                    {
+                        continue;
+                    }
+                    if strict && before_enter {
+                        for name in &be.ability_list {
+                            if !name.is_empty() && !sim.world.bundle.abilities.contains_key(name) {
+                                return Err(format!(
+                                    "BattleEvent {}: missing ability {name}",
+                                    be.battle_event_id
+                                ));
+                            }
+                        }
+                    }
+                    let countdown = self.is_countdown(be);
+                    if before_enter && countdown {
+                        continue;
+                    }
+                    let host = if countdown {
+                        self.countdown(sim, be)
+                    } else {
+                        "__LEVEL__".into()
+                    };
+                    for name in &be.ability_list {
+                        if before_enter == (!countdown && name.contains("SummonMonsterInfinite")) {
+                            next.push_back(EventAbility {
+                                index,
+                                host: host.clone(),
+                                name: name.clone(),
+                            });
+                        }
+                    }
+                }
+                EventAbility { index, host, name } => {
+                    let be = stage
+                        .battle_events
+                        .get(index)
+                        .ok_or("invalid opening ability owner")?;
+                    self.event_params(sim, &host, &name, be);
+                    next.push_back(Vm(InitStep::ability(&host, &name, true)));
+                }
+                Elation(after_enter) => {
+                    if needs_stage_elation(sim) {
+                        next.push_back(Vm(InitStep::maze("StageAbility_Elation", &[])));
+                        if after_enter {
+                            next.push_back(EnterElation);
+                        }
+                    }
+                }
+                EnterElation => {
+                    let uids = sim
+                        .world
+                        .modifier_engine
+                        .get_owner_modifier_uids("__LEVEL__", Some("MLevel_Elation_Common"));
+                    if !uids.is_empty() {
+                        next.push_back(Vm(InitStep::Notify {
+                            uids: uids.into(),
+                            event: "OnEnterBattle".into(),
+                            ability: "StageAbility_Elation".into(),
+                            param: None,
+                        }));
+                    }
+                }
+                Create => {
+                    let mut full = FxHashSet::default();
+                    for e in sim.world.entities.iter().filter(|e| !e.is_countdown) {
+                        if !e.hp_explicitly_set {
+                            full.insert(e.name.clone());
+                        }
+                        next.push_back(Vm(InitStep::Create(e.name.clone(), false)));
+                    }
+                    for (name, params) in &opening.global_buffs.as_ref().map_err(Clone::clone)?.after_born {
+                        next.push_back(Vm(InitStep::maze(name, params)));
+                    }
+                    next.push_back(WaveZero(full));
+                }
+                WaveZero(full) => {
+                    sync_full_hps(sim, &full);
+                    let mut monsters = VecDeque::new();
+                    for (name, bp) in &opening.wave0_spawned {
+                        InitStep::monster_abilities(&mut monsters, name, bp);
+                    }
+                    steps.push_front(Reinforce);
+                    if let Some(paused) = sim.world.initialize(monsters, resumable)? {
+                        return Ok(Some(paused));
+                    }
+                }
+                Reinforce => {
+                    sim.sync_newly_summoned_enemies();
+                    let reinforcements = opening.reinforcements.as_ref().map_err(Clone::clone)?;
+                    for (id, bp) in &reinforcements.summons {
+                        if !sim.world.summon_blueprints.contains_key(id) {
+                            sim.world.summon_blueprints.insert(*id, bp.clone());
+                        }
+                    }
+                    for wave in &reinforcements.waves {
+                        sim.add_wave(wave.clone());
+                    }
+                }
+                Techniques => {
+                    next.extend(self.spec.technique_users.iter().cloned().map(Technique));
+                    for m in &opening.compiled_members {
+                        if let Some(list) = m
+                            .char_spec
+                            .config
+                            .get("LineupPrepareAbilityList")
+                            .and_then(Value::as_array)
+                        {
+                            for name in list
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .filter(|name| !name.is_empty())
+                            {
+                                if strict && !sim.world.bundle.abilities.contains_key(name) {
+                                    next.push_back(Missing(format!(
+                                        "missing LineupPrepareAbilityList: {name}"
+                                    )));
+                                } else {
+                                    next.push_back(Vm(InitStep::ability(&m.entity_name, name, false)));
                                 }
                             }
                         }
                     }
+                    next.push_back(CheckProperties);
+                    for m in &opening.compiled_members {
+                        next.push_back(Vm(InitStep::event(
+                            "OnListenAvatarBaseTypeChange",
+                            &m.entity_name,
+                            Some(&m.entity_name),
+                        )));
+                    }
+                    next.push_back(Vm(InitStep::event("OnEnterBattle", "__LEVEL__", None)));
+                    next.push_back(AfterEnter);
                 }
-            }
-            if sim.world.bundle.abilities.contains_key(ab_n) {
-                let mut bctx = ExecutionContext::new(&host_id, ab_n);
-                bctx.ability_target_ids = vec![host_id.clone()];
-                bctx.modifier_owner_id = Some(host_id.clone());
-                sim.world.execute_ability(ab_n, bctx, "OnAdd")?;
-            }
-        }
-    }
-    let new_be_uids: Vec<u64> = sim
-        .world
-        .modifier_engine
-        .all_active_uids()
-        .into_iter()
-        .filter(|uid| !before_be_uids.contains(uid))
-        .collect();
-    if !new_be_uids.is_empty() {
-        let non_countdown_names: Vec<String> = sim
-            .world
-            .entities
-            .iter()
-            .filter(|e| !e.is_countdown)
-            .map(|e| e.name.clone())
-            .collect();
-        for ename in &non_countdown_names {
-            let prev_max = sim
-                .world
-                .calculate_entity_stat(ename, StatType::MaxHpPercent, false, None);
-            let was_full = sim
-                .world
-                .get_entity(ename)
-                .is_some_and(|e| (e.current_hp - prev_max).abs() <= 1.0);
-            let mut cctx = ExecutionContext::new("__LEVEL__", "");
-            cctx.param_entity_id = Some(ename.clone());
-            sim.world.dispatch_event_to_modifiers(
-                &new_be_uids,
-                "OnListenCharacterCreate",
-                &mut cctx,
-            )?;
-            if was_full {
-                let new_max = sim
-                    .world
-                    .calculate_entity_stat(ename, StatType::MaxHpPercent, false, None);
-                if let Some(e) = sim.world.get_entity_mut(ename) {
-                    if new_max > e.current_hp && new_max.is_finite() {
-                        e.current_hp = new_max;
+                Technique(user) => {
+                    let actor = opening
+                        .compiled_members
+                        .iter()
+                        .find(|m| m.entity_name == user || m.setup.avatar_id.to_string() == user);
+                    let Some(actor) = actor.map(|member| &member.entity_name) else {
+                        if strict {
+                            return Err(format!("unknown technique user: {user}"));
+                        }
+                        continue;
+                    };
+                    let name = sim
+                        .skill_sets
+                        .get(actor)
+                        .map(|s| s.technique_ability.clone())
+                        .unwrap_or_default();
+                    if name.is_empty() || !sim.world.bundle.abilities.contains_key(&name) {
+                        if strict {
+                            return Err(format!("{actor}: missing SkillMaze ability {name}"));
+                        }
+                        continue;
+                    }
+                    let mut ctx = ExecutionContext::new(actor, &name);
+                    ctx.skill_target_ids = vec![actor.clone()];
+                    ctx.ability_target_ids = vec![actor.clone()];
+                    ctx.current_skill_type = "Maze".into();
+                    steps.push_front(AfterTechnique(name.clone()));
+                    if resumable {
+                        if let Some(paused) = sim.world.execute_resumable_ability(&name, ctx, "OnStart")? {
+                            return Ok(Some(paused));
+                        }
+                    } else {
+                        sim.world.execute_ability(&name, ctx, "OnStart")?;
                     }
                 }
+                AfterTechnique(name) => self.finish_technique(sim, &name)?,
+                CheckProperties => sim.world.check_property_changes(None)?,
+                AfterEnter => {
+                    sim.world.check_property_changes(None)?;
+                    let before = sim.world.modifier_engine.all_active_uids().into_iter().collect();
+                    next.extend((0..stage.battle_events.len()).map(|index| BattleEvent {
+                        index,
+                        before_enter: false,
+                    }));
+                    next.extend([NewListeners(before), Elation(true), Finish]);
+                }
+                NewListeners(before) => {
+                    let uids: Arc<[u64]> = sim
+                        .world
+                        .modifier_engine
+                        .all_active_uids()
+                        .into_iter()
+                        .filter(|uid| !before.contains(uid))
+                        .collect();
+                    if !uids.is_empty() {
+                        for e in sim.world.entities.iter().filter(|e| !e.is_countdown) {
+                            next.push_back(NotifyCreate(uids.clone(), e.name.clone()));
+                        }
+                        next.push_back(Vm(InitStep::Notify {
+                            uids,
+                            event: "OnEnterBattle".into(),
+                            ability: String::new(),
+                            param: None,
+                        }));
+                    }
+                }
+                NotifyCreate(uids, actor) => {
+                    let max = sim
+                        .world
+                        .calculate_entity_stat(&actor, StatType::MaxHpPercent, false, None);
+                    let was_full = sim
+                        .world
+                        .get_entity(&actor)
+                        .is_some_and(|e| (e.current_hp - max).abs() <= 1.0);
+                    next.push_back(Vm(InitStep::Notify {
+                        uids,
+                        event: "OnListenCharacterCreate".into(),
+                        ability: String::new(),
+                        param: Some(actor.clone()),
+                    }));
+                    if was_full {
+                        next.push_back(SyncHp(actor));
+                    }
+                }
+                SyncHp(actor) => sync_full_hps(sim, &FxHashSet::from_iter([actor])),
+                Finish => finish_entry(self, sim)?,
+            }
+            for action in next.into_iter().rev() {
+                steps.push_front(action);
             }
         }
-        let mut eb_ctx = ExecutionContext::new("__LEVEL__", "");
-        sim.world
-            .dispatch_event_to_modifiers(&new_be_uids, "OnEnterBattle", &mut eb_ctx)?;
+        Ok(None)
     }
+}
 
-    // Phase 6: sync_wave0_and_conditional_elation
-    ensure_stage_ability_elation(&mut sim, true)?;
-
+fn finish_entry(entry: &BattleEntry<'_>, sim: &mut TurnSimulator) -> Result<(), String> {
     // Phase 7: drain_opening_actions + ready BattleEvents (skipped when defer_opening_drain=true, matching Python)
-    if !spec.defer_opening_drain {
+    if !entry.spec.defer_opening_drain {
         sim.drain_scheduler()?;
         let ready_bes: Vec<String> = sim
             .world
@@ -3820,7 +3778,7 @@ pub(crate) fn enter_battle<F: FnOnce(&mut TurnSimulator)>(
 
     sim.battle_started = true;
     sim.world.sync_views();
-    Ok(sim)
+    Ok(())
 }
 
 #[cfg(test)]
