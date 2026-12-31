@@ -132,6 +132,8 @@ pub struct TargetEntityView {
     pub is_boss: bool,
     pub is_body_part: bool,
     pub body_part_owner: Option<String>,
+    #[serde(default)]
+    pub body_part_identify_type: Option<i32>,
     pub current_hp: f64,
     pub max_hp: f64,
     pub current_toughness: f64,
@@ -725,6 +727,117 @@ fn alive_allies(
         .collect()
 }
 
+fn alive_allies_unselectable(world: &dyn TargetWorld, ctx: &ExecutionContext) -> Vec<String> {
+    let vie = viewer_is_enemy(world, ctx);
+    world
+        .entities()
+        .iter()
+        .filter(|e| {
+            !e.is_enemy
+                && !e.is_battle_event_entity()
+                && (e.is_alive() || (world.include_limbo() && e.is_alive_or_limbo()))
+                && (e.is_unselectable_for(vie) || e.is_proxy)
+        })
+        .map(|e| e.name.clone())
+        .collect()
+}
+
+fn alive_enemies_unselectable(
+    world: &dyn TargetWorld,
+    ctx: &ExecutionContext,
+    has_limbo_suffix: bool,
+) -> Vec<String> {
+    let vie = viewer_is_enemy(world, ctx);
+    alive_enemies_ext(world, ctx, true, false, false, has_limbo_suffix)
+        .into_iter()
+        .filter(|id| {
+            world
+                .get_entity(id)
+                .is_some_and(|e| e.is_unselectable_for(vie))
+        })
+        .collect()
+}
+
+fn is_castorice_servant(world: &dyn TargetWorld, id: &str) -> bool {
+    const CASTORICE_AVATAR_ID: i32 = 1407;
+    const CASTORICE_SERVANT_ID: i32 = 11407;
+    world.get_entity(id).is_some_and(|e| {
+        e.is_memosprite
+            && (e.avatar_id == CASTORICE_SERVANT_ID
+                || e.master_name
+                    .as_deref()
+                    .and_then(|m| world.get_entity(m))
+                    .is_some_and(|m| m.avatar_id == CASTORICE_AVATAR_ID))
+    })
+}
+
+fn body_part_root_for_entity(world: &dyn TargetWorld, entity_id: &str) -> Option<String> {
+    let ent = world.get_entity(entity_id)?;
+    if let Some(owner) = ent.body_part_owner.as_deref() {
+        Some(owner.to_string())
+    } else {
+        Some(ent.name.clone())
+    }
+}
+
+fn is_in_body_part_group(world: &dyn TargetWorld, entity_id: &str) -> bool {
+    world.get_entity(entity_id).is_some_and(|ent| {
+        ent.is_body_part
+            || ent.body_part_owner.is_some()
+            || world
+                .entities()
+                .iter()
+                .any(|other| other.body_part_owner.as_deref() == Some(entity_id))
+    })
+}
+
+fn body_part_root_for_ctx(world: &dyn TargetWorld, ctx: &ExecutionContext) -> Option<String> {
+    let mod_owner = ctx.modifier_owner_id.as_deref().filter(|s| !s.is_empty());
+    let caster = (!ctx.caster_id.is_empty()).then_some(ctx.caster_id.as_str());
+    for cand in [mod_owner, caster].into_iter().flatten() {
+        if is_in_body_part_group(world, cand) {
+            return body_part_root_for_entity(world, cand);
+        }
+    }
+    for cand in [mod_owner, caster].into_iter().flatten() {
+        if let Some(root) = body_part_root_for_entity(world, cand) {
+            return Some(root);
+        }
+    }
+    None
+}
+
+fn resolve_part_entity_from_root(
+    world: &dyn TargetWorld,
+    root: &str,
+    part_id: i32,
+    has_limbo_suffix: bool,
+) -> Vec<String> {
+    let include_limbo = world.include_limbo() || has_limbo_suffix;
+    if part_id == 0 {
+        // Core/owner entity (e.g. AML_Boss_00_IF core) is intentionally unselectable
+        // throughout Phase 1/2 and may be queried during phase transitions.
+        return world
+            .get_entity(root)
+            .filter(|e| e.is_alive_or_limbo())
+            .map(|e| vec![e.name.clone()])
+            .unwrap_or_default();
+    }
+    world
+        .entities()
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            e.is_body_part
+                && e.body_part_owner.as_deref() == Some(root)
+                && e.body_part_identify_type == Some(part_id)
+                && (e.is_alive() || (include_limbo && e.is_alive_or_limbo()))
+        })
+        .max_by_key(|(idx, e)| (e.spawn_seq, *idx))
+        .map(|(_, e)| vec![e.name.clone()])
+        .unwrap_or_default()
+}
+
 fn alive_enemies(
     world: &dyn TargetWorld,
     ctx: &ExecutionContext,
@@ -982,7 +1095,7 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
             let eid = ctx.modifier_owner_id.as_deref().unwrap_or(&ctx.caster_id);
             if eid.is_empty() { Vec::new() } else { vec![eid.to_string()] }
         }
-        "ModifierOwnerSummoner" => {
+        "ModifierOwnerSummoner" | "ModifierOwnerAllSummoner" => {
             let eid = ctx.modifier_owner_id.as_deref().unwrap_or(&ctx.caster_id);
             if eid.is_empty() { Vec::new() } else { summoner_of(world, eid) }
         }
@@ -1351,14 +1464,132 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
         }
         "AllLightTeamWithAllLightTeamUnselectable"
         | "AllLightTeamWithAllUnselectableLightTeam"
-        | "AllTeamMemberWithUnselectable"
         | "TeamFormation" => alive_allies(light, ctx, true, false),
+        "AllTeamMemberWithUnselectable" | "AllUnselectableWithAllTeamMember" => {
+            if caster_is_enemy(world, ctx) {
+                alive_enemies_ext(world, ctx, true, false, false, has_limbo_suffix)
+            } else {
+                alive_allies(light, ctx, true, false)
+            }
+        }
+        "AllLightTeamUnselectable" => alive_allies_unselectable(light, ctx),
+        "AllDarkTeamUnselectable" => alive_enemies_unselectable(world, ctx, has_limbo_suffix),
+        "AllUnselectable" => {
+            let mut all = alive_allies_unselectable(light, ctx);
+            all.extend(alive_enemies_unselectable(world, ctx, has_limbo_suffix));
+            dedup_preserve(all)
+        }
+        "AllLightTeamWithAllDarkTeam" => {
+            let mut all = alive_allies(light, ctx, false, false);
+            all.extend(alive_enemies_ext(
+                world,
+                ctx,
+                false,
+                false,
+                false,
+                has_limbo_suffix,
+            ));
+            dedup_preserve(all)
+        }
+        "AllLightTeamWithAllDarkTeamWithAllUnSelectable"
+        | "AllLightTeamWithAllDarkTeamWithAllUnselectable" => {
+            let mut all = alive_allies(light, ctx, true, false);
+            all.extend(alive_enemies_ext(
+                world,
+                ctx,
+                true,
+                false,
+                false,
+                has_limbo_suffix,
+            ));
+            dedup_preserve(all)
+        }
+        "AllLightTeamWithoutCastoriceServant" => alive_allies(light, ctx, false, false)
+            .into_iter()
+            .filter(|id| !is_castorice_servant(light, id))
+            .collect(),
+        "AllLightTeamWithUnselectableWithoutCastoriceServant" => {
+            alive_allies(light, ctx, true, false)
+                .into_iter()
+                .filter(|id| !is_castorice_servant(light, id))
+                .collect()
+        }
+        "CasterWithAllEnemy" => {
+            let mut out = if ctx.caster_id.is_empty() {
+                Vec::new()
+            } else {
+                vec![ctx.caster_id.clone()]
+            };
+            if caster_is_enemy(world, ctx) {
+                out.extend(alive_allies(world, ctx, false, false));
+            } else {
+                out.extend(alive_enemies_ext(
+                    world,
+                    ctx,
+                    false,
+                    false,
+                    false,
+                    has_limbo_suffix,
+                ));
+            }
+            dedup_preserve(out)
+        }
+        "CasterWithAllEnemyWithAllUnselectable" => {
+            let mut out = if ctx.caster_id.is_empty() {
+                Vec::new()
+            } else {
+                vec![ctx.caster_id.clone()]
+            };
+            if caster_is_enemy(world, ctx) {
+                out.extend(alive_allies(world, ctx, true, false));
+            } else {
+                out.extend(alive_enemies_ext(
+                    world,
+                    ctx,
+                    true,
+                    false,
+                    false,
+                    has_limbo_suffix,
+                ));
+            }
+            dedup_preserve(out)
+        }
+        "CasterWithAllLightTeamWithAllLightTeamUnselectable" => {
+            let mut out = if ctx.caster_id.is_empty() {
+                Vec::new()
+            } else {
+                vec![ctx.caster_id.clone()]
+            };
+            out.extend(alive_allies(light, ctx, true, false));
+            dedup_preserve(out)
+        }
         "AllDarkTeam" => alive_enemies_ext(world, ctx, false, false, false, has_limbo_suffix),
         "AllEnemy" | "TauntOrRandomEnemy" => {
             if caster_is_enemy(world, ctx) {
                 alive_allies(world, ctx, false, false)
             } else {
                 alive_enemies_ext(world, ctx, false, false, false, has_limbo_suffix)
+            }
+        }
+        "ModifierOwnerEntityAllTeammate" => {
+            let owner_id = ctx
+                .modifier_owner_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&ctx.caster_id);
+            let owner_ctx = ExecutionContext::new(owner_id, &ctx.ability_name);
+            match world.get_entity(owner_id) {
+                Some(owner) if owner.is_enemy => {
+                    alive_enemies_ext(world, &owner_ctx, false, false, false, has_limbo_suffix)
+                        .into_iter()
+                        .filter(|id| id != owner_id)
+                        .collect()
+                }
+                Some(_) => alive_allies(light, &owner_ctx, false, false)
+                    .into_iter()
+                    .filter(|id| id != owner_id)
+                    .collect(),
+                None => Vec::new(),
             }
         }
         "ModifierOwnerAllEnemy" => {
@@ -1485,6 +1716,20 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
                     .filter(|n| world.get_entity(n).is_some())
                     .cloned()
                     .collect()
+            } else {
+                Vec::new()
+            }
+        }
+        other
+            if other
+                .strip_prefix("PartEntity")
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) =>
+        {
+            let part_id = other["PartEntity".len()..].parse::<i32>().unwrap_or(-1);
+            if part_id < 0 {
+                Vec::new()
+            } else if let Some(root) = body_part_root_for_ctx(world, ctx) {
+                resolve_part_entity_from_root(world, &root, part_id, has_limbo_suffix)
             } else {
                 Vec::new()
             }
@@ -2381,6 +2626,36 @@ fn resolve_inner(
                                     cur.iter().map(|tid| actual_owner_of(world, tid)).collect(),
                                 );
                             }
+                            "RPG.GameCore.TargetMapPartEntity" => {
+                                let part_id =
+                                    sm.get("PartID").and_then(Value::as_i64).unwrap_or(0) as i32;
+                                let mut mapped = Vec::new();
+                                for tid in &cur {
+                                    if let Some(root) = body_part_root_for_entity(world, tid) {
+                                        mapped.extend(resolve_part_entity_from_root(
+                                            world, &root, part_id, false,
+                                        ));
+                                    }
+                                }
+                                cur = dedup_preserve(mapped);
+                            }
+                            "RPG.GameCore.TargetMapPartOwnerEntity" => {
+                                let mut mapped = Vec::new();
+                                for tid in &cur {
+                                    if let Some(owner) = world
+                                        .get_entity(tid)
+                                        .and_then(|e| e.body_part_owner.as_deref())
+                                    {
+                                        if world
+                                            .get_entity(owner)
+                                            .is_some_and(TargetEntityView::is_alive_or_limbo)
+                                        {
+                                            mapped.push(owner.to_string());
+                                        }
+                                    }
+                                }
+                                cur = dedup_preserve(mapped);
+                            }
                             "RPG.GameCore.TargetShuffle" => {
                                 if let Some(battle) = native {
                                     cur = after(resolution::shuffle(battle, ctx, cur, true, None), || tail(i + 1))?;
@@ -3105,6 +3380,465 @@ mod tests {
         assert_eq!(
             resolve_target_alias(&w, "AllUnselectableWithAllTeammate", &ctx),
             vec!["PartSel".to_string(), "PartUnsel".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_all_unselectable_and_team_unselectable_aliases() {
+        let hero_sel = mk_ent("HeroSel", false, 1000.0, false, None);
+        let mut hero_departed = mk_ent("HeroDep", false, 1000.0, false, None);
+        hero_departed.is_departed = true;
+        let mut hero_dead_unsel = mk_ent("HeroDeadUnsel", false, 0.0, false, None);
+        hero_dead_unsel.is_unselectable = true;
+        let mut battle_event = mk_ent("BattleEvent_1", false, 1000.0, false, None);
+        battle_event.is_battle_event = true;
+        battle_event.is_countdown = true;
+        battle_event.is_unselectable = true;
+
+        let mut castorice = mk_ent("UID_1407", false, 1000.0, false, None);
+        castorice.avatar_id = 1407;
+        let mut dragon = mk_ent("UID_11407", false, 1000.0, true, Some("UID_1407"));
+        dragon.avatar_id = 11407;
+        dragon.is_unselectable = true;
+
+        let mut boss_off = mk_ent("Feixiao", true, 5000.0, false, None);
+        boss_off.is_unselectable = true;
+        boss_off.not_in_formation = true;
+        boss_off.spawn_seq = 1;
+        let mut part_unsel = mk_ent("FeixiaoPart", true, 3000.0, false, None);
+        part_unsel.is_unselectable = true;
+        part_unsel.spawn_seq = 2;
+        let mut limb_sel = mk_ent("FeixiaoLimb", true, 2000.0, false, None);
+        limb_sel.spawn_seq = 3;
+        let mut enemy_team_unsel = mk_ent("EnemyLightHidden", true, 2000.0, false, None);
+        enemy_team_unsel.unselectable_by_teams = vec!["TeamLight".to_string()];
+        enemy_team_unsel.spawn_seq = 4;
+        let mut enemy_dead_unsel = mk_ent("EnemyDeadUnsel", true, 0.0, false, None);
+        enemy_dead_unsel.is_unselectable = true;
+        enemy_dead_unsel.spawn_seq = 5;
+        let mut enemy_removed = mk_ent("EnemyRemoved", true, 1000.0, false, None);
+        enemy_removed.is_unselectable = true;
+        enemy_removed.removed_from_battle = true;
+        enemy_removed.spawn_seq = 6;
+
+        struct ModFilterWorld {
+            entities: Vec<TargetEntityView>,
+            has_mods: Vec<String>,
+        }
+        impl TargetWorld for ModFilterWorld {
+            fn entities(&self) -> &[TargetEntityView] {
+                &self.entities
+            }
+            fn has_any_modifier(&self, entity_id: &str) -> bool {
+                self.has_mods.iter().any(|id| id == entity_id)
+            }
+            fn eval_filter_predicate(&self, _pred: &Value, ctx: &ExecutionContext) -> bool {
+                ctx.param_entity_id
+                    .as_deref()
+                    .is_some_and(|pid| self.has_mods.iter().any(|id| id == pid))
+            }
+        }
+
+        let w = ModFilterWorld {
+            entities: vec![
+                hero_sel,
+                hero_departed,
+                hero_dead_unsel,
+                battle_event,
+                castorice,
+                dragon,
+                boss_off,
+                part_unsel,
+                limb_sel,
+                enemy_team_unsel,
+                enemy_dead_unsel,
+                enemy_removed,
+            ],
+            has_mods: vec!["FeixiaoPart".to_string()],
+        };
+
+        let enemy_ctx = ExecutionContext::new("Feixiao", "Monster_W2_Feixiao_00_IF");
+        let light_ctx = ExecutionContext::new("HeroSel", "Avatar_Ability");
+
+        // Dark unselectable: includes living unselectable & off-formation living enemies,
+        // excludes selectable, dead, removed, and battle events; respects viewer team.
+        assert_eq!(
+            resolve_target_alias(&w, "AllDarkTeamUnselectable", &enemy_ctx),
+            vec!["Feixiao".to_string(), "FeixiaoPart".to_string()]
+        );
+        assert_eq!(
+            resolve_target_alias(&w, "AllDarkTeamUnselectable", &light_ctx),
+            vec![
+                "Feixiao".to_string(),
+                "FeixiaoPart".to_string(),
+                "EnemyLightHidden".to_string(),
+            ]
+        );
+        // Disjoint partition: AllDarkTeam + AllDarkTeamUnselectable == AllDarkTeamWithAllDarkTeamUnselectable
+        assert_eq!(
+            resolve_target_alias(&w, "AllDarkTeam + AllDarkTeamUnselectable", &light_ctx),
+            vec![
+                "FeixiaoLimb".to_string(),
+                "Feixiao".to_string(),
+                "FeixiaoPart".to_string(),
+                "EnemyLightHidden".to_string(),
+            ]
+        );
+
+        // Light unselectable: includes departed & unselectable living allies, excludes dead & battle events.
+        assert_eq!(
+            resolve_target_alias(&w, "AllLightTeamUnselectable", &light_ctx),
+            vec!["HeroDep".to_string(), "UID_11407".to_string()]
+        );
+
+        // AllUnselectable spans both teams (used by FeixiaoPart_00_Self & Equipment aura cleanup).
+        assert_eq!(
+            resolve_target_alias(&w, "AllUnselectable", &enemy_ctx),
+            vec![
+                "HeroDep".to_string(),
+                "UID_11407".to_string(),
+                "Feixiao".to_string(),
+                "FeixiaoPart".to_string(),
+            ]
+        );
+        assert_eq!(
+            resolve_target_alias(&w, "AllUnselectable", &light_ctx),
+            vec![
+                "HeroDep".to_string(),
+                "UID_11407".to_string(),
+                "Feixiao".to_string(),
+                "FeixiaoPart".to_string(),
+                "EnemyLightHidden".to_string(),
+            ]
+        );
+
+        // Exact FeixiaoPart_00_IF / FeixiaoPart_00_Self filter patterns:
+        let feixiao_part_if = serde_json::json!({
+            "$type": "RPG.GameCore.TargetSequence",
+            "Sequence": [
+                {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllDarkTeamUnselectable"},
+                {"$type": "RPG.GameCore.TargetFilter", "Predicate": {
+                    "$type": "RPG.GameCore.ByIsContainModifier",
+                    "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "ParamEntity"},
+                    "ModifierName": {"Value": "Monster_W2_FeixiaoPart_00_Unselectable"}
+                }}
+            ]
+        });
+        assert_eq!(
+            resolve_target_type(&w, Some(&feixiao_part_if), &enemy_ctx),
+            vec!["FeixiaoPart".to_string()]
+        );
+        let feixiao_part_self = serde_json::json!({
+            "$type": "RPG.GameCore.TargetSequence",
+            "Sequence": [
+                {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllUnselectable"},
+                {"$type": "RPG.GameCore.TargetFilter", "Predicate": {
+                    "$type": "RPG.GameCore.ByIsContainModifier",
+                    "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "ParamEntity"},
+                    "ModifierName": {"Value": "Monster_W2_FeixiaoPart_00_Unselectable"}
+                }}
+            ]
+        });
+        assert_eq!(
+            resolve_target_type(&w, Some(&feixiao_part_self), &enemy_ctx),
+            vec!["FeixiaoPart".to_string()]
+        );
+
+        // Team-member with unselectable respects caster team (both light & dark).
+        assert_eq!(
+            resolve_target_alias(&w, "AllUnselectableWithAllTeamMember", &enemy_ctx),
+            vec![
+                "Feixiao".to_string(),
+                "FeixiaoPart".to_string(),
+                "FeixiaoLimb".to_string(),
+                "EnemyLightHidden".to_string(),
+            ]
+        );
+        assert_eq!(
+            resolve_target_alias(&w, "AllTeamMemberWithUnselectable", &enemy_ctx),
+            vec![
+                "Feixiao".to_string(),
+                "FeixiaoPart".to_string(),
+                "FeixiaoLimb".to_string(),
+                "EnemyLightHidden".to_string(),
+            ]
+        );
+        assert_eq!(
+            resolve_target_alias(&w, "AllUnselectableWithAllTeamMember", &light_ctx),
+            vec![
+                "HeroSel".to_string(),
+                "HeroDep".to_string(),
+                "UID_1407".to_string(),
+                "UID_11407".to_string(),
+            ]
+        );
+
+        // Both-teams union with unselectable & CasterWith* variants & Castorice servant filter.
+        assert_eq!(
+            resolve_target_alias(&w, "AllLightTeamWithAllDarkTeam", &light_ctx),
+            vec![
+                "HeroSel".to_string(),
+                "UID_1407".to_string(),
+                "FeixiaoLimb".to_string(),
+            ]
+        );
+        assert_eq!(
+            resolve_target_alias(
+                &w,
+                "AllLightTeamWithAllDarkTeamWithAllUnSelectable",
+                &light_ctx
+            ),
+            vec![
+                "HeroSel".to_string(),
+                "HeroDep".to_string(),
+                "UID_1407".to_string(),
+                "UID_11407".to_string(),
+                "Feixiao".to_string(),
+                "FeixiaoPart".to_string(),
+                "FeixiaoLimb".to_string(),
+                "EnemyLightHidden".to_string(),
+            ]
+        );
+        assert_eq!(
+            resolve_target_alias(&w, "CasterWithAllEnemy", &light_ctx),
+            vec!["HeroSel".to_string(), "FeixiaoLimb".to_string()]
+        );
+        assert_eq!(
+            resolve_target_alias(&w, "CasterWithAllEnemyWithAllUnselectable", &light_ctx),
+            vec![
+                "HeroSel".to_string(),
+                "Feixiao".to_string(),
+                "FeixiaoPart".to_string(),
+                "FeixiaoLimb".to_string(),
+                "EnemyLightHidden".to_string(),
+            ]
+        );
+        assert_eq!(
+            resolve_target_alias(
+                &w,
+                "CasterWithAllLightTeamWithAllLightTeamUnselectable",
+                &enemy_ctx
+            ),
+            vec![
+                "Feixiao".to_string(),
+                "HeroSel".to_string(),
+                "HeroDep".to_string(),
+                "UID_1407".to_string(),
+                "UID_11407".to_string(),
+            ]
+        );
+        assert_eq!(
+            resolve_target_alias(&w, "AllLightTeamWithoutCastoriceServant", &light_ctx),
+            vec!["HeroSel".to_string(), "UID_1407".to_string()]
+        );
+        assert_eq!(
+            resolve_target_alias(
+                &w,
+                "AllLightTeamWithUnselectableWithoutCastoriceServant",
+                &light_ctx
+            ),
+            vec![
+                "HeroSel".to_string(),
+                "HeroDep".to_string(),
+                "UID_1407".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_part_entity_aliases_and_target_map_part_steps() {
+        let hero = mk_ent("Hero", false, 1000.0, false, None);
+        let mut core = mk_ent("AML_Core", true, 5000.0, false, None);
+        core.is_unselectable = true;
+        core.spawn_seq = 1;
+
+        let mut dead_p1 = mk_ent("R_Hand_1", true, 0.0, false, Some("AML_Core"));
+        dead_p1.is_body_part = true;
+        dead_p1.body_part_owner = Some("AML_Core".to_string());
+        dead_p1.body_part_identify_type = Some(1);
+        dead_p1.spawn_seq = 2;
+
+        let mut live_p1 = mk_ent("R_Hand_2", true, 1500.0, false, Some("AML_Core"));
+        live_p1.is_body_part = true;
+        live_p1.body_part_owner = Some("AML_Core".to_string());
+        live_p1.body_part_identify_type = Some(1);
+        live_p1.spawn_seq = 5;
+
+        let mut live_p2 = mk_ent("Middle_1", true, 2000.0, false, Some("AML_Core"));
+        live_p2.is_body_part = true;
+        live_p2.body_part_owner = Some("AML_Core".to_string());
+        live_p2.body_part_identify_type = Some(2);
+        live_p2.is_unselectable = true;
+        live_p2.spawn_seq = 3;
+
+        let mut limbo_p3 = mk_ent("L_Hand_1", true, 0.0, false, Some("AML_Core"));
+        limbo_p3.is_body_part = true;
+        limbo_p3.body_part_owner = Some("AML_Core".to_string());
+        limbo_p3.body_part_identify_type = Some(3);
+        limbo_p3.vm_limbo_pending = true;
+        limbo_p3.spawn_seq = 4;
+
+        let w = MockWorld {
+            entities: vec![hero, core, dead_p1, live_p1, live_p2, limbo_p3],
+            has_mods: Vec::new(),
+        };
+
+        // Part2 AI queries PartEntity0 (unselectable core), PartEntity1 (newest live),
+        // PartEntity2 (self even if unselectable), and PartEntity3 (limbo -> empty unless .GetAliveOrLimbo).
+        let part2_ctx = ExecutionContext::new("Middle_1", "Monster_AML_Boss_00_Part2_AI");
+        assert_eq!(
+            resolve_target_alias(&w, "PartEntity0", &part2_ctx),
+            vec!["AML_Core".to_string()]
+        );
+        assert_eq!(
+            resolve_target_alias(&w, "PartEntity1", &part2_ctx),
+            vec!["R_Hand_2".to_string()]
+        );
+        assert_eq!(
+            resolve_target_alias(&w, "PartEntity2", &part2_ctx),
+            vec!["Middle_1".to_string()]
+        );
+        assert!(resolve_target_alias(&w, "PartEntity3", &part2_ctx).is_empty());
+        assert_eq!(
+            resolve_target_alias(&w, "PartEntity3.GetAliveOrLimbo", &part2_ctx),
+            vec!["L_Hand_1".to_string()]
+        );
+
+        // Modifier placed by Hero onto Middle_1 still resolves to AML_Core's group via modifier_owner_id.
+        let mut hero_mod_on_part = ExecutionContext::new("Hero", "Avatar_Debuff");
+        hero_mod_on_part.modifier_owner_id = Some("Middle_1".to_string());
+        assert_eq!(
+            resolve_target_alias(&w, "PartEntity0", &hero_mod_on_part),
+            vec!["AML_Core".to_string()]
+        );
+        assert_eq!(
+            resolve_target_alias(&w, "PartEntity1", &hero_mod_on_part),
+            vec!["R_Hand_2".to_string()]
+        );
+
+        // Modifier placed by AML_Core onto Hero falls back to caster AML_Core (Hero is not in a body-part group).
+        let mut boss_mod_on_hero = ExecutionContext::new("AML_Core", "Boss_Debuff");
+        boss_mod_on_hero.modifier_owner_id = Some("Hero".to_string());
+        assert_eq!(
+            resolve_target_alias(&w, "PartEntity0", &boss_mod_on_hero),
+            vec!["AML_Core".to_string()]
+        );
+        assert_eq!(
+            resolve_target_alias(&w, "PartEntity1", &boss_mod_on_hero),
+            vec!["R_Hand_2".to_string()]
+        );
+
+        // TargetMapPartEntity maps root (or sibling part) -> PartID (FeixiaoPart_00_{Head,Limb,Tail}).
+        let map_part1 = serde_json::json!({
+            "$type": "RPG.GameCore.TargetSequence",
+            "Sequence": [
+                {"$type": "RPG.GameCore.TargetAlias", "Alias": "PartEntity0"},
+                {"$type": "RPG.GameCore.TargetMapPartEntity", "PartID": 1}
+            ]
+        });
+        assert_eq!(
+            resolve_target_type(&w, Some(&map_part1), &part2_ctx),
+            vec!["R_Hand_2".to_string()]
+        );
+        let map_part2_from_root = serde_json::json!({
+            "$type": "RPG.GameCore.TargetSequence",
+            "Sequence": [
+                {"$type": "RPG.GameCore.TargetAlias", "Alias": "PartEntity0"},
+                {"$type": "RPG.GameCore.TargetMapPartEntity", "PartID": 2}
+            ]
+        });
+        assert_eq!(
+            resolve_target_type(&w, Some(&map_part2_from_root), &part2_ctx),
+            vec!["Middle_1".to_string()]
+        );
+
+        // TargetMapPartOwnerEntity maps body part -> owner (Boothill pattern) and non-part -> [].
+        let mut boothill_ctx = ExecutionContext::new("Hero", "Avatar_Boothill_00_Skill03");
+        boothill_ctx.ability_target_ids = vec!["R_Hand_2".to_string()];
+        let map_owner = serde_json::json!({
+            "$type": "RPG.GameCore.TargetSequence",
+            "Sequence": [
+                {"$type": "RPG.GameCore.TargetAlias", "Alias": "AbilityTargetEntity"},
+                {"$type": "RPG.GameCore.TargetMapPartOwnerEntity"}
+            ]
+        });
+        assert_eq!(
+            resolve_target_type(&w, Some(&map_owner), &boothill_ctx),
+            vec!["AML_Core".to_string()]
+        );
+        boothill_ctx.ability_target_ids = vec!["Hero".to_string()];
+        assert!(resolve_target_type(&w, Some(&map_owner), &boothill_ctx).is_empty());
+    }
+
+    #[test]
+    fn test_modifier_owner_entity_all_teammate_and_summoner() {
+        let hero_a = mk_ent("Luocha", false, 1000.0, false, None);
+        let mut hero_b = mk_ent("AllyHiddenFromDark", false, 1000.0, false, None);
+        hero_b.unselectable_by_teams = vec!["TeamDark".to_string()];
+        let mut hero_dep = mk_ent("AllyDeparted", false, 1000.0, false, None);
+        hero_dep.is_departed = true;
+        let hero_dead = mk_ent("AllyDead", false, 0.0, false, None);
+        let mut memo = mk_ent("MemoA", false, 500.0, true, Some("Luocha"));
+        memo.summoner_name = Some("Luocha".to_string());
+
+        let mut cocolia = mk_ent("Cocolia", true, 0.0, false, None);
+        cocolia.vm_limbo_pending = true;
+        cocolia.spawn_seq = 1;
+        let mut gepard = mk_ent("Gepard", true, 2000.0, false, None);
+        gepard.spawn_seq = 2;
+        let mut ice_edge = mk_ent("IceEdge", true, 500.0, false, Some("Cocolia"));
+        ice_edge.spawn_seq = 3;
+        let mut hidden_enemy = mk_ent("HiddenEnemy", true, 500.0, false, None);
+        hidden_enemy.is_unselectable = true;
+        hidden_enemy.spawn_seq = 4;
+        let mut dead_enemy = mk_ent("DeadEnemy", true, 0.0, false, None);
+        dead_enemy.spawn_seq = 5;
+
+        let w = MockWorld {
+            entities: vec![
+                hero_a,
+                hero_b,
+                hero_dep,
+                hero_dead,
+                memo,
+                cocolia,
+                gepard,
+                ice_edge,
+                hidden_enemy,
+                dead_enemy,
+            ],
+            has_mods: Vec::new(),
+        };
+
+        // Cocolia P1 OnLimboWaitHeal -> ForceKill(ModifierOwnerEntityAllTeammate) kills Gepard & IceEdge, not Cocolia.
+        let mut cocolia_ctx =
+            ExecutionContext::new("Cocolia", "Monster_W1_CocoliaP1_00_IF_02_Revive");
+        cocolia_ctx.modifier_owner_id = Some("Cocolia".to_string());
+        assert_eq!(
+            resolve_target_alias(&w, "ModifierOwnerEntityAllTeammate", &cocolia_ctx),
+            vec!["Gepard".to_string(), "IceEdge".to_string()]
+        );
+
+        // Light ally modifier (even if cast by an enemy!) resolves teammates from owner's team (Light),
+        // so AllyHiddenFromDark (hidden only from TeamDark) IS included as a Light teammate.
+        let mut enemy_cast_on_luocha = ExecutionContext::new("Gepard", "Enemy_Debuff");
+        enemy_cast_on_luocha.modifier_owner_id = Some("Luocha".to_string());
+        assert_eq!(
+            resolve_target_alias(&w, "ModifierOwnerEntityAllTeammate", &enemy_cast_on_luocha),
+            vec!["AllyHiddenFromDark".to_string(), "MemoA".to_string()]
+        );
+
+        // Level/unknown owner has no teammates.
+        let mut level_ctx = ExecutionContext::new("__LEVEL__", "Stage_Ab");
+        level_ctx.modifier_owner_id = Some("__LEVEL__".to_string());
+        assert!(resolve_target_alias(&w, "ModifierOwnerEntityAllTeammate", &level_ctx).is_empty());
+
+        // ModifierOwnerAllSummoner resolves owner's summoner.
+        let mut memo_ctx = ExecutionContext::new("Gepard", "Ab");
+        memo_ctx.modifier_owner_id = Some("MemoA".to_string());
+        assert_eq!(
+            resolve_target_alias(&w, "ModifierOwnerAllSummoner", &memo_ctx),
+            vec!["Luocha".to_string()]
         );
     }
 

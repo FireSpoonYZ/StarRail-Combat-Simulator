@@ -2164,6 +2164,17 @@ impl ModifierEngine {
             for (k, s) in params.custom_strings {
                 mod_inst.custom_strings.insert(k, s);
             }
+            if matches!(
+                stacking,
+                StackingType::Replace
+                    | StackingType::ReplaceButKeepLifeTime
+                    | StackingType::RetainGlobalLatest
+            ) && !params.caster_id.is_empty()
+                && mod_inst.caster_id != params.caster_id
+            {
+                mod_inst.caster_id = params.caster_id.to_string();
+                mod_inst.caster_snapshot = None;
+            }
             if !params.ability_name.is_empty() {
                 mod_inst.ability_name = params.ability_name.to_string();
             }
@@ -5542,5 +5553,205 @@ mod tests {
         ] {
             assert_eq!(adsorb_family_stat_value(stat, 1.23405), 1.23405);
         }
+    }
+
+    #[test]
+    fn cross_caster_replace_updates_caster_id_and_clears_stale_snapshot() {
+        let mut bundle = CompiledAbilityBundle::default();
+        for (name, stacking) in [
+            ("M_Replace_Taunt", "Replace"),
+            ("M_ReplaceKeepLT", "ReplaceButKeepLifeTime"),
+            ("M_RetainLatest", "RetainGlobalLatest"),
+            ("M_Unique", "Unique"),
+            ("M_Refresh", "Refresh"),
+            ("M_Merge", "Merge"),
+            ("M_Prolong", "Prolong"),
+            ("M_ByCaster", "ReplaceByCaster"),
+        ] {
+            bundle.load_global_modifier_value(
+                name,
+                &serde_json::json!({
+                    "Stacking": stacking,
+                    "LifeTime": {"IsDynamic": false, "FixedValue": {"Value": 2}},
+                    "BehaviorFlagList": ["Taunt", "RemoveWhenCasterDead"]
+                }),
+            );
+        }
+
+        let snap_for = |caster: &str| CasterSnapshot {
+            caster_id: caster.to_string(),
+            level: 80,
+            is_enemy: false,
+            element: "Fire".to_string(),
+            base_elem_dmg_boost: 0.0,
+            use_snapshot_entity: false,
+            atk: 1000.0,
+            base_atk: 1000.0,
+            max_hp: 3000.0,
+            base_hp: 3000.0,
+            current_hp: 3000.0,
+            def: 500.0,
+            base_def: 500.0,
+            speed: 100.0,
+            base_speed: 100.0,
+            crit_rate: 0.05,
+            crit_dmg: 0.5,
+            dmg_boost: 0.0,
+            res_pen: 0.0,
+            def_ignore: 0.0,
+            break_effect: 0.0,
+            elation: 0.0,
+            elation_extra: 0.0,
+        };
+
+        let mut eng = ModifierEngine::new();
+        let apply = |eng: &mut ModifierEngine,
+                     owner: &str,
+                     caster: &str,
+                     name: &str,
+                     ability: &str,
+                     life: Option<f64>| {
+            eng.add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: owner,
+                    caster_id: caster,
+                    mod_name: name,
+                    ability_name: ability,
+                    life_time: life,
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap()
+        };
+
+        // 1) StackingType::Replace updates caster_id, ability_name, life_time, and clears stale snapshot.
+        let o1 = apply(
+            &mut eng,
+            "Elite",
+            "HeroB",
+            "M_Replace_Taunt",
+            "AbB",
+            Some(1.0),
+        );
+        assert!(o1.is_new);
+        eng.set_caster_snapshot(o1.uid, snap_for("HeroB"));
+        // Same-caster replace keeps existing snapshot intact when called directly.
+        let o1_same = apply(
+            &mut eng,
+            "Elite",
+            "HeroB",
+            "M_Replace_Taunt",
+            "AbB",
+            Some(2.0),
+        );
+        assert!(!o1_same.is_new);
+        assert_eq!(o1_same.uid, o1.uid);
+        assert_eq!(
+            eng.get_modifier(o1.uid)
+                .unwrap()
+                .caster_snapshot
+                .as_ref()
+                .map(|s| s.caster_id.as_str()),
+            Some("HeroB")
+        );
+        // Cross-caster replace updates caster_id to HeroC and clears HeroB's stale snapshot.
+        let o2 = apply(
+            &mut eng,
+            "Elite",
+            "HeroC",
+            "M_Replace_Taunt",
+            "AbC",
+            Some(3.0),
+        );
+        assert!(!o2.is_new);
+        assert_eq!(o2.uid, o1.uid);
+        let inst = eng.get_modifier(o2.uid).unwrap();
+        assert_eq!(inst.caster_id, "HeroC");
+        assert_eq!(inst.ability_name, "AbC");
+        assert_eq!(inst.life_time, Some(3.0));
+        assert!(inst.caster_snapshot.is_none());
+        assert!(!eng.has_modifier("Elite", "M_Replace_Taunt", Some("HeroB")));
+        assert!(eng.has_modifier("Elite", "M_Replace_Taunt", Some("HeroC")));
+        let mut filter_b = FxHashSet::default();
+        filter_b.insert("HeroB".to_string());
+        let mut filter_c = FxHashSet::default();
+        filter_c.insert("HeroC".to_string());
+        assert!(!eng.has_behavior_flag("Elite", "RemoveWhenCasterDead", Some(&filter_b)));
+        assert!(eng.has_behavior_flag("Elite", "RemoveWhenCasterDead", Some(&filter_c)));
+
+        // Empty caster_id on system refresh does not clobber existing caster_id.
+        let o2_empty = apply(&mut eng, "Elite", "", "M_Replace_Taunt", "", None);
+        assert_eq!(o2_empty.uid, o2.uid);
+        assert_eq!(eng.get_modifier(o2.uid).unwrap().caster_id, "HeroC");
+
+        // 2) ReplaceButKeepLifeTime updates caster_id and clears stale snapshot while keeping life_time.
+        let rk1 = apply(
+            &mut eng,
+            "Elite",
+            "HeroB",
+            "M_ReplaceKeepLT",
+            "AbB",
+            Some(2.0),
+        );
+        eng.set_caster_snapshot(rk1.uid, snap_for("HeroB"));
+        let rk2 = apply(
+            &mut eng,
+            "Elite",
+            "HeroC",
+            "M_ReplaceKeepLT",
+            "AbC",
+            Some(5.0),
+        );
+        assert_eq!(rk2.uid, rk1.uid);
+        let rk_inst = eng.get_modifier(rk2.uid).unwrap();
+        assert_eq!(rk_inst.caster_id, "HeroC");
+        assert_eq!(rk_inst.life_time, Some(2.0));
+        assert!(rk_inst.caster_snapshot.is_none());
+
+        // 3) RetainGlobalLatest updates caster_id and clears stale snapshot on same-owner reapply.
+        let rl1 = apply(
+            &mut eng,
+            "Elite",
+            "HeroB",
+            "M_RetainLatest",
+            "AbB",
+            Some(2.0),
+        );
+        eng.set_caster_snapshot(rl1.uid, snap_for("HeroB"));
+        let rl2 = apply(
+            &mut eng,
+            "Elite",
+            "HeroC",
+            "M_RetainLatest",
+            "AbC",
+            Some(4.0),
+        );
+        assert_eq!(rl2.uid, rl1.uid);
+        let rl_inst = eng.get_modifier(rl2.uid).unwrap();
+        assert_eq!(rl_inst.caster_id, "HeroC");
+        assert_eq!(rl_inst.life_time, Some(4.0));
+        assert!(rl_inst.caster_snapshot.is_none());
+
+        // 4) Unique, Refresh, Merge, Prolong keep original caster_id; ReplaceByCaster splits per caster.
+        for name in ["M_Unique", "M_Refresh", "M_Merge", "M_Prolong"] {
+            let first = apply(&mut eng, "Other", "HeroB", name, "AbB", Some(2.0));
+            eng.set_caster_snapshot(first.uid, snap_for("HeroB"));
+            let second = apply(&mut eng, "Other", "HeroC", name, "AbC", Some(2.0));
+            assert_eq!(second.uid, first.uid, "{name} should reuse existing uid");
+            let m = eng.get_modifier(second.uid).unwrap();
+            assert_eq!(m.caster_id, "HeroB", "{name} must keep original caster_id");
+            assert_eq!(
+                m.caster_snapshot.as_ref().map(|s| s.caster_id.as_str()),
+                Some("HeroB"),
+                "{name} must keep original caster_snapshot"
+            );
+        }
+        let bc1 = apply(&mut eng, "Other", "HeroB", "M_ByCaster", "AbB", Some(2.0));
+        let bc2 = apply(&mut eng, "Other", "HeroC", "M_ByCaster", "AbC", Some(2.0));
+        assert_ne!(bc1.uid, bc2.uid);
+        assert_eq!(eng.get_modifier(bc1.uid).unwrap().caster_id, "HeroB");
+        assert_eq!(eng.get_modifier(bc2.uid).unwrap().caster_id, "HeroC");
     }
 }

@@ -2534,7 +2534,9 @@ impl BattleWorld {
                 self.write_dynamic_scoped(map, ctx, kh, val)?;
             }
             "SetDynamicValueByCharacterCount" => self.exec_arm_set_dynamic_value_by_character_count(map, ctx)?,
-            "SetDynamicValueByCopying" => self.exec_arm_set_dynamic_value_by_copying(map, ctx)?,
+            "SetDynamicValueByCopying" => {
+                self.exec_arm_set_dynamic_value_by_copying(map, ctx, can_suspend)?
+            }
             "SetDynamicValueByAttackTargetCount" => {
                 let kh = map
                     .get("DynamicKey")

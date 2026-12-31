@@ -3003,7 +3003,6 @@ fn test_hp_shared_no_sub_die_floor_and_propagate_metadata() {
     sub.monster_phase = 1;
     world.add_entity(sub);
 
-    world.hp_shared_groups.insert("SubPart".to_string(), "Boss".to_string());
     world.hp_shared_no_sub_die.insert("SubPart".to_string());
 
     // Direct lethal LoseHP on no-sub-die multi-phase subtarget clamps to 0.001 and never enters PhaseLimbo
@@ -3067,6 +3066,9 @@ fn test_hp_shared_no_sub_die_floor_and_propagate_metadata() {
     world.bundle_mut().load_ability_json("TestAb", ab_json).unwrap();
     world.grant_modifier_simple("Boss", "Boss", "M_BossWatch").unwrap();
     world.get_entity_mut("Boss").unwrap().current_hp = 1000.0;
+    world
+        .hp_shared_groups
+        .insert("SubPart".to_string(), "Boss".to_string());
 
     // Direct propagate_hp_shared_group_with_floor respects locked HP floor & triggers OnLockHPThresholdReached
     let loss = world

@@ -269,7 +269,9 @@ impl BattleWorld {
         if pool.iter().any(|id| self.get_entity(id).is_some_and(|e| e.in_deathrattle_limbo)) {
             return Ok(None);
         }
-        self.check_random_enemy_alias(ctx, &pool)?;
+        if let Some(taunt) = self.taunt_random_enemy_override(ctx, &pool)? {
+            return Ok(Some(vec![taunt]));
+        }
         Ok(Some(pool))
     }
 

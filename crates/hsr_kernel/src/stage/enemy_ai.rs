@@ -381,9 +381,32 @@ impl TurnSimulator {
         };
         self.world.sync_views_fast();
         let pool = self.ai_candidates(sk, &ctx, friend)?;
-        if pool.is_empty() || ai_picked.iter().any(|id| !pool.contains(id)) {
-            return Err(self.world.random_gap(&ctx, RandomKind::EnemyTarget,
-                &format!("empty or stale {ty} for {}: {pool:?}, AI selected {ai_picked:?}", sk.trigger_key)));
+        if ai_picked.iter().any(|id| !pool.contains(id)) {
+            return Err(self.world.random_gap(
+                &ctx,
+                RandomKind::EnemyTarget,
+                &format!(
+                    "empty or stale {ty} for {}: {pool:?}, AI selected {ai_picked:?}",
+                    sk.trigger_key
+                ),
+            ));
+        }
+        if pool.is_empty() {
+            if ty == "EnemySelect"
+                && sk.target_type != "Caster"
+                && sk.target_filter.is_none()
+                && sk.complex_skill_ai.is_none()
+            {
+                return Ok(Some(Vec::new()));
+            }
+            return Err(self.world.random_gap(
+                &ctx,
+                RandomKind::EnemyTarget,
+                &format!(
+                    "empty or stale {ty} for {}: {pool:?}, AI selected {ai_picked:?}",
+                    sk.trigger_key
+                ),
+            ));
         }
         // 4.8 UseSkill 0x18c0b85a3: a preselection is an ordered list of
         // slots, not an aggro filter. Next(0, count) also consumes a singleton.
@@ -970,19 +993,14 @@ impl TurnSimulator {
             }
             "RPG.GameCore.DefineDynamicValue"
             | "RPG.GameCore.SetDynamicValue"
-            | "RPG.GameCore.SetDynamicValueByAddValue" => {
-                self.world.execute_task(node, ai_ctx)?;
-                let dk = obj
-                    .get("DynamicKey")
-                    .or_else(|| obj.get("Key"))
-                    .and_then(|v| v.get("Value").and_then(Value::as_str).or_else(|| v.as_str()))
-                    .unwrap_or("");
-                if dk == "AIFlag" {
-                    let h = dotnet_hash("AIFlag");
+            | "RPG.GameCore.SetDynamicValueByAddValue"
+            | "RPG.GameCore.SetDynamicValueByCopying" => {
+                let h_aiflag = dotnet_hash("AIFlag");
+                if self.world.execute_dynamic_value_task(node, ai_ctx)? == Some(h_aiflag) {
                     if let Some(&nf) = self
                         .world
                         .entity_dynamics
-                        .get(&(actor_name.to_string(), h))
+                        .get(&(actor_name.to_string(), h_aiflag))
                     {
                         *ai_flag_out = nf.round() as i32;
                     }
@@ -1150,8 +1168,13 @@ impl TurnSimulator {
                         .and_then(Value::as_array)
                         .map(|arr| {
                             arr.iter().any(|t| {
-                                t.get("$type").and_then(Value::as_str)
-                                    == Some("RPG.GameCore.SetDynamicValueByAddValue")
+                                matches!(
+                                    t.get("$type").and_then(Value::as_str),
+                                    Some(
+                                        "RPG.GameCore.SetDynamicValueByAddValue"
+                                            | "RPG.GameCore.SetDynamicValueByCopying"
+                                    )
+                                )
                             })
                         })
                         .unwrap_or(false)
@@ -1279,7 +1302,7 @@ impl TurnSimulator {
                 .world
                 .get_entity(actor_name)
                 .is_some_and(|e| e.current_hp > 0.0 || e.is_infinite_hp);
-            if !alive {
+            if !alive || !self.has_living_side(false) {
                 break;
             }
             if cursor.pending_skills.is_empty() {
@@ -1468,6 +1491,7 @@ impl TurnSimulator {
                                         "RPG.GameCore.PredicateTaskList"
                                             | "RPG.GameCore.Retarget"
                                             | "RPG.GameCore.SetDynamicValueByAddValue"
+                                            | "RPG.GameCore.SetDynamicValueByCopying"
                                             | "RPG.GameCore.SequenceConfig"
                                     )
                                 )
@@ -1477,7 +1501,22 @@ impl TurnSimulator {
                     let mut ai_ctx = ExecutionContext::new(actor_name.to_string(), "");
                     ai_ctx.ability_target_ids = vec![actor_name.to_string()];
                     ai_ctx.modifier_owner_id = Some(actor_name.to_string());
-                    if has_dynamic_root {
+                    let has_root_aiflag_write = root_tasks_val.as_array().is_some_and(|arr| {
+                        arr.iter().any(|t| {
+                            matches!(
+                                t.get("$type").and_then(Value::as_str),
+                                Some(
+                                    "RPG.GameCore.DefineDynamicValue"
+                                        | "RPG.GameCore.SetDynamicValue"
+                                )
+                            ) && t.as_object().and_then(|map| {
+                                crate::vm::executor::BattleWorld::dynamic_task_write_key_hash(
+                                    map, &ai_ctx,
+                                )
+                            }) == Some(h_aiflag)
+                        })
+                    });
+                    if has_dynamic_root || has_root_aiflag_write {
                         state.ai_flag = prev_ai_flag;
                     }
                     self.world.entity_dynamics.insert(
@@ -1495,6 +1534,10 @@ impl TurnSimulator {
                     if !has_dynamic_root || !keys.is_empty() || self.world.free_run_rng_seed.is_some() {
                         chosen_keys = keys;
                     }
+                } else if let Some(nf) = dec.next_ai_flag {
+                    self.world
+                        .entity_dynamics
+                        .insert((actor_name.to_string(), h_aiflag), nf as f64);
                 }
                 if chosen_keys.is_empty() {
                     if self.world.free_run_rng_seed.is_some() {
@@ -1522,6 +1565,7 @@ impl TurnSimulator {
             cursor.sub_idx += 1;
             self.action_seq += 1;
             self.av_batch_seq += 1;
+            let prev_reset = self.world.pending_turn_reset_distance;
             self.world.pending_turn_reset_distance = Some(10000.0 * sk_meta.delay_ratio);
             let ai_picked = std::mem::take(&mut state.ai_selected_targets);
             let idx = cursor.sub_idx.saturating_sub(1);
@@ -1556,6 +1600,24 @@ impl TurnSimulator {
                 }));
                 return Ok(());
             };
+            if targets.is_empty() {
+                self.action_seq -= 1;
+                self.av_batch_seq -= 1;
+                self.world.pending_turn_reset_distance = prev_reset;
+                let more = self.after_enemy_skill(actor_name, state, &mut cursor)?;
+                if self.strict.active {
+                    return self.finish_enemy_step(actor_name, state, cursor, more);
+                }
+                self.drain_scheduler()?;
+                if self.auto_ult {
+                    self.enqueue_ready_ultimates();
+                }
+                self.drain_scheduler()?;
+                if cursor.sub_idx >= 32 {
+                    break;
+                }
+                continue;
+            }
             let Some(next) = self.start_enemy_skill(
                 actor_name,
                 sk_key,
@@ -1830,5 +1892,618 @@ impl TurnSimulator {
         }
         Ok(())
     }
+}
 
+#[cfg(test)]
+mod enemy_ai_tests {
+    use super::*;
+    use crate::entity::EntityId;
+    use serde_json::json;
+
+    fn gepard_fixture(has_one_more: bool, lethal: bool) -> TurnSimulator {
+        let mut sim = TurnSimulator::new();
+        sim.world.set_free_run_rng_seed(Some(53));
+        sim.world
+            .add_entity(Entity::new(EntityId(1), "gepard", 100.0, 1000.0, true));
+        sim.world
+            .add_entity(Entity::new(EntityId(2), "hero", 100.0, 1000.0, false));
+        let on_start = if lethal {
+            json!([
+                {
+                    "$type": "RPG.GameCore.SetDynamicEntityParam",
+                    "ReadTargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+                    "ParamTargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "AbilityTargetEntity"},
+                    "DynamicKey": "hit"
+                },
+                {
+                    "$type": "RPG.GameCore.ForceKill",
+                    "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "AbilityTargetEntity"}
+                }
+            ])
+        } else {
+            json!([
+                {
+                    "$type": "RPG.GameCore.SetDynamicEntityParam",
+                    "ReadTargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+                    "ParamTargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "AbilityTargetEntity"},
+                    "DynamicKey": "hit"
+                }
+            ])
+        };
+        sim.world
+            .bundle_mut()
+            .load_ability_value("ab_skill02", &json!({"OnStart": on_start}));
+        sim.set_enemy_ai_json(
+            "gepard",
+            &json!({
+                "initial_ai_flag": 101,
+                "has_one_more": has_one_more,
+                "decisions": [{
+                    "decision_name": "UseSkill02",
+                    "ai_flag_condition": 101,
+                    "use_skills": ["Skill02"],
+                    "root_task": {
+                        "$type": "RPG.GameCore.SequenceConfig",
+                        "TaskList": [{"$type": "RPG.GameCore.UseSkill", "SkillName": "Skill02"}]
+                    }
+                }],
+                "skills_by_key": {
+                    "Skill02": {
+                        "trigger_key": "Skill02",
+                        "entry_ability": "ab_skill02",
+                        "skill_target_type": "EnemySelect",
+                        "target_type": "EnemySelect"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        sim
+    }
+
+    #[test]
+    fn enemy_turn_skips_cleanly_when_all_allies_dead_before_turn_or_before_one_more() {
+        // Subcase A: all allies dead before enemy turn begins.
+        let mut dead_before = gepard_fixture(false, false);
+        dead_before.world.get_entity_mut("hero").unwrap().current_hp = 0.0;
+        dead_before.execute_enemy_ai_turn("gepard").unwrap();
+        assert!(dead_before.turn_log.is_empty());
+        assert_eq!(dead_before.world.random_cursor(), 0);
+        assert_eq!(dead_before.action_seq, 0);
+        assert!(!dead_before
+            .world
+            .dynamic_entity_params
+            .contains_key(&("gepard".into(), "hit".into())));
+
+        // Subcase B: Action 1 kills sole living ally before OneMore Action 2.
+        let mut kill_before_one_more = gepard_fixture(true, true);
+        kill_before_one_more
+            .execute_enemy_ai_turn("gepard")
+            .unwrap();
+        assert_eq!(kill_before_one_more.turn_log.len(), 1);
+        assert_eq!(kill_before_one_more.world.random_cursor(), 1);
+        assert_eq!(
+            kill_before_one_more.world.dynamic_entity_params[&("gepard".into(), "hit".into())],
+            ["hero"]
+        );
+    }
+
+    #[test]
+    fn enemy_select_skips_cleanly_when_all_remaining_allies_are_non_targetable() {
+        let mut base = gepard_fixture(false, false);
+        base.world
+            .bundle_mut()
+            .load_global_modifier_value("StealthMod", &json!({"BehaviorFlagList": ["Stealth"]}));
+
+        let setup_cases: [(&str, fn(&mut TurnSimulator)); 6] = [
+            ("departed", |s| {
+                s.world.get_entity_mut("hero").unwrap().is_departed = true;
+            }),
+            ("unselectable", |s| {
+                s.world.get_entity_mut("hero").unwrap().is_unselectable = true;
+            }),
+            ("team_dark_unselectable", |s| {
+                s.world
+                    .get_entity_mut("hero")
+                    .unwrap()
+                    .unselectable_by_teams
+                    .insert("TeamDark".into());
+            }),
+            ("revivable_limbo", |s| {
+                let h = s.world.get_entity_mut("hero").unwrap();
+                h.current_hp = 0.0;
+                h.in_revivable_limbo = true;
+            }),
+            ("stealth", |s| {
+                s.world
+                    .grant_modifier_simple("hero", "hero", "StealthMod")
+                    .unwrap();
+            }),
+            ("forbidden_servant_only", |s| {
+                s.world.get_entity_mut("hero").unwrap().is_memosprite = true;
+                s.set_enemy_ai_json(
+                    "gepard",
+                    &json!({
+                        "initial_ai_flag": 101,
+                        "decisions": [{
+                            "decision_name": "UseSkill02",
+                            "ai_flag_condition": 101,
+                            "use_skills": ["Skill02"],
+                            "root_task": {
+                                "$type": "RPG.GameCore.SequenceConfig",
+                                "TaskList": [{"$type": "RPG.GameCore.UseSkill", "SkillName": "Skill02"}]
+                            }
+                        }],
+                        "skills_by_key": {
+                            "Skill02": {
+                                "trigger_key": "Skill02",
+                                "entry_ability": "ab_skill02",
+                                "skill_target_type": "EnemySelect",
+                                "allow_enemy_servant": "Forbidden"
+                            }
+                        }
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            }),
+        ];
+
+        for (label, mutate) in setup_cases {
+            for strict in [false, true] {
+                let mut sim = base.clone();
+                sim.strict.active = strict;
+                mutate(&mut sim);
+                sim.execute_enemy_ai_turn("gepard")
+                    .unwrap_or_else(|e| panic!("{label} (strict={strict}) failed: {e}"));
+                assert!(
+                    sim.turn_log.is_empty(),
+                    "{label} (strict={strict}) must not cast skill"
+                );
+                assert_eq!(sim.world.random_cursor(), 0, "{label} (strict={strict})");
+                assert_eq!(sim.action_seq, 0, "{label} (strict={strict})");
+                assert!(
+                    !sim.world
+                        .dynamic_entity_params
+                        .contains_key(&("gepard".into(), "hit".into())),
+                    "{label} (strict={strict}) must not hit any invalid target"
+                );
+            }
+        }
+
+        // Mixed team: 1 selectable ally alongside all excluded states -> targets strictly hero_ok.
+        let mut mixed = base.clone();
+        mixed.strict.active = true;
+        for (idx, name) in ["departed", "unsel", "limbo", "stealth", "dead"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut e = Entity::new(EntityId(10 + idx as u32), name, 100.0, 1000.0, false);
+            match name {
+                "departed" => e.is_departed = true,
+                "unsel" => e.is_unselectable = true,
+                "limbo" => {
+                    e.current_hp = 0.0;
+                    e.in_revivable_limbo = true;
+                }
+                "dead" => e.current_hp = 0.0,
+                _ => {}
+            }
+            mixed.world.add_entity(e);
+        }
+        mixed
+            .world
+            .grant_modifier_simple("stealth", "stealth", "StealthMod")
+            .unwrap();
+        mixed.world.pause_enemy_targets(true).unwrap();
+        mixed.execute_enemy_ai_turn("gepard").unwrap();
+        let pt = mixed.world.pending_random().unwrap();
+        assert_eq!(pt.id.kind, RandomKind::EnemyTarget);
+        assert_eq!(pt.candidates.len(), 1);
+        assert_eq!(pt.candidates[0].value, "hero");
+        assert_eq!(pt.candidates[0].probability, 1.0);
+        mixed.resume_strict(&pt.id, Some("hero")).unwrap();
+        assert_eq!(
+            mixed.world.dynamic_entity_params[&("gepard".into(), "hit".into())],
+            ["hero"]
+        );
+    }
+
+    #[test]
+    fn enemy_select_stale_ai_picked_empty_target_filter_and_empty_friend_select_still_fail_closed()
+    {
+        let mut sim = gepard_fixture(false, false);
+        sim.world
+            .add_entity(Entity::new(EntityId(3), "other_enemy", 100.0, 1000.0, true));
+        let mut dead = Entity::new(EntityId(4), "dead_ally", 100.0, 1000.0, false);
+        dead.current_hp = 0.0;
+        sim.world.add_entity(dead);
+        let mut dep = Entity::new(EntityId(5), "dep_ally", 100.0, 1000.0, false);
+        dep.is_departed = true;
+        sim.world.add_entity(dep);
+
+        let sk = EnemySkillMeta {
+            trigger_key: "Skill02".into(),
+            entry_ability: "ab_skill02".into(),
+            skill_target_type: "EnemySelect".into(),
+            target_type: "EnemySelect".into(),
+            ..Default::default()
+        };
+
+        // Stale or illegal ai_picked MUST fail closed whether pool is non-empty or empty.
+        for bad in [
+            vec!["dead_ally".into()],
+            vec!["dep_ally".into()],
+            vec!["other_enemy".into()],
+            vec!["hero".into(), "dead_ally".into()],
+        ] {
+            let mut s = sim.clone();
+            assert!(s
+                .resolve_enemy_skill_targets("gepard", &sk, &bad, 0, None)
+                .unwrap_err()
+                .contains("empty or stale EnemySelect"));
+            assert_eq!(s.world.random_cursor(), 0);
+        }
+        let mut empty_pool = sim.clone();
+        empty_pool.world.get_entity_mut("hero").unwrap().is_departed = true;
+        let mut empty_pool_stale = empty_pool.clone();
+        assert!(empty_pool_stale
+            .resolve_enemy_skill_targets("gepard", &sk, &["hero".into()], 0, None)
+            .unwrap_err()
+            .contains("empty or stale EnemySelect"));
+        assert_eq!(empty_pool_stale.world.random_cursor(), 0);
+
+        // Empty-pool AllEnemy, EnemySelect with EntryAbility=Caster, and ComplexSkillAI MUST fail closed.
+        let mut all_enemy_sk = sk.clone();
+        all_enemy_sk.skill_target_type = "AllEnemy".into();
+        all_enemy_sk.target_type = "AllEnemy".into();
+        let mut s_all = empty_pool.clone();
+        assert!(s_all
+            .resolve_enemy_skill_targets("gepard", &all_enemy_sk, &[], 0, None)
+            .unwrap_err()
+            .contains("empty or stale AllEnemy"));
+        assert_eq!(s_all.world.random_cursor(), 0);
+
+        let mut caster_entry_sk = sk.clone();
+        caster_entry_sk.target_type = "Caster".into();
+        let mut s_caster = empty_pool.clone();
+        assert!(s_caster
+            .resolve_enemy_skill_targets("gepard", &caster_entry_sk, &[], 0, None)
+            .unwrap_err()
+            .contains("empty or stale EnemySelect"));
+        assert_eq!(s_caster.world.random_cursor(), 0);
+
+        let mut complex_sk = sk.clone();
+        complex_sk.complex_skill_ai = Some(json!({"Groups": []}));
+        let mut s_complex = empty_pool.clone();
+        assert!(s_complex
+            .resolve_enemy_skill_targets("gepard", &complex_sk, &[], 0, None)
+            .unwrap_err()
+            .contains("empty or stale EnemySelect"));
+        assert_eq!(s_complex.world.random_cursor(), 0);
+
+        // EnemySelect with TargetFilter matching nobody MUST fail closed.
+        let mut filtered_sk = sk.clone();
+        filtered_sk.target_filter = Some(json!({
+            "$type": "RPG.GameCore.TargetSequence",
+            "Sequence": [
+                {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllLightTeam"},
+                {
+                    "$type": "RPG.GameCore.TargetFilter",
+                    "Predicate": {
+                        "$type": "RPG.GameCore.ByIsContainModifier",
+                        "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "ParamEntity"},
+                        "ModifierName": {"Value": "NeverPresent"}
+                    }
+                }
+            ]
+        }));
+        assert!(sim
+            .clone()
+            .resolve_enemy_skill_targets("gepard", &filtered_sk, &[], 0, None)
+            .unwrap_err()
+            .contains("empty or stale EnemySelect"));
+
+        // Empty FriendSelect (AvoidSelf with solo enemy) MUST fail closed.
+        let mut solo_enemy = TurnSimulator::new();
+        solo_enemy.world.set_free_run_rng_seed(Some(53));
+        solo_enemy
+            .world
+            .add_entity(Entity::new(EntityId(1), "witch", 100.0, 1000.0, true));
+        solo_enemy
+            .world
+            .add_entity(Entity::new(EntityId(2), "hero", 100.0, 1000.0, false));
+        let friend_sk = EnemySkillMeta {
+            trigger_key: "Skill02".into(),
+            entry_ability: "ab_skill02".into(),
+            skill_target_type: "FriendSelect".into(),
+            avoid_self: true,
+            plain_friend_select: true,
+            ..Default::default()
+        };
+        assert!(solo_enemy
+            .resolve_enemy_skill_targets("witch", &friend_sk, &[], 0, None)
+            .unwrap_err()
+            .contains("empty or stale FriendSelect"));
+    }
+
+    #[test]
+    fn enemy_select_empty_skip_drains_inserts_before_one_more_action_two() {
+        for strict in [false, true] {
+            let mut sim = TurnSimulator::new();
+            sim.strict.active = strict;
+            sim.world.set_free_run_rng_seed(Some(57));
+            sim.world
+                .add_entity(Entity::new(EntityId(1), "gepard", 100.0, 1000.0, true));
+            let mut hero = Entity::new(EntityId(2), "hero", 100.0, 1000.0, false);
+            hero.is_departed = true;
+            sim.world.add_entity(hero);
+            sim.world.current_turn_id = 1;
+            sim.world.current_turn_entity = Some("gepard".into());
+
+            sim.world.bundle_mut().load_global_modifier_value(
+                "Phase1EndInsert",
+                &json!({
+                    "_CallbackList": [{
+                        "Event": "OnListenBeforeTurnPhase1End",
+                        "CallbackConfig": [{
+                            "$type": "RPG.GameCore.TurnInsertAbility",
+                            "AbilityName": {"Value": "ab_insert"},
+                            "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+                            "AbilityTarget": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"}
+                        }]
+                    }]
+                }),
+            );
+            sim.world
+                .grant_modifier_simple("gepard", "gepard", "Phase1EndInsert")
+                .unwrap();
+            sim.world.bundle_mut().load_ability_value(
+                "ab_insert",
+                &json!({
+                    "OnStart": [{
+                        "$type": "RPG.GameCore.SetDynamicValue",
+                        "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+                        "DynamicKey": {"Value": "InsertBeforeAction2"},
+                        "Value": {"IsDynamic": false, "FixedValue": {"Value": 1}}
+                    }]
+                }),
+            );
+            sim.world
+                .bundle_mut()
+                .load_ability_value("ab_skill02", &json!({"OnStart": []}));
+            sim.world.bundle_mut().load_ability_value(
+                "ab_skill03",
+                &json!({
+                    "OnStart": [{
+                        "$type": "RPG.GameCore.SetDynamicValueByCopying",
+                        "FromTargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+                        "FromDynamicKey": {"Value": "InsertBeforeAction2"},
+                        "ToDynamicKey": {"Value": "SawInsertInAction2"}
+                    }]
+                }),
+            );
+            sim.set_enemy_ai_json(
+                "gepard",
+                &json!({
+                    "initial_ai_flag": 1,
+                    "has_one_more": true,
+                    "decisions": [
+                        {
+                            "decision_name": "Act1",
+                            "ai_flag_condition": 1,
+                            "next_ai_flag": 2,
+                            "use_skills": ["Skill02"],
+                            "root_task": {
+                                "$type": "RPG.GameCore.SequenceConfig",
+                                "TaskList": [{"$type": "RPG.GameCore.UseSkill", "SkillName": "Skill02"}]
+                            }
+                        },
+                        {
+                            "decision_name": "Act2",
+                            "ai_flag_condition": 2,
+                            "next_ai_flag": 1,
+                            "use_skills": ["Skill03"],
+                            "root_task": {
+                                "$type": "RPG.GameCore.SequenceConfig",
+                                "TaskList": [{"$type": "RPG.GameCore.UseSkill", "SkillName": "Skill03"}]
+                            }
+                        }
+                    ],
+                    "skills_by_key": {
+                        "Skill02": {
+                            "trigger_key": "Skill02",
+                            "entry_ability": "ab_skill02",
+                            "skill_target_type": "EnemySelect",
+                            "target_type": "EnemySelect"
+                        },
+                        "Skill03": {
+                            "trigger_key": "Skill03",
+                            "entry_ability": "ab_skill03",
+                            "skill_target_type": "Caster",
+                            "target_type": "Caster"
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            sim.execute_enemy_ai_turn("gepard").unwrap();
+            if strict {
+                assert!(sim.enemy_sub_action_pending("gepard"));
+                assert!(sim.world.scheduler.has_pending());
+                sim.drain_scheduler().unwrap();
+                sim.execute_enemy_ai_turn("gepard").unwrap();
+                assert!(!sim.enemy_sub_action_pending("gepard"));
+            }
+            assert_eq!(sim.world.random_cursor(), 0, "strict={strict}");
+            assert_eq!(
+                sim.world
+                    .entity_dynamics
+                    .get(&("gepard".into(), dotnet_hash("InsertBeforeAction2")))
+                    .copied(),
+                Some(1.0),
+                "strict={strict}"
+            );
+            assert_eq!(
+                sim.world
+                    .entity_dynamics
+                    .get(&("gepard".into(), dotnet_hash("SawInsertInAction2")))
+                    .copied(),
+                Some(1.0),
+                "strict={strict}: insert must drain before OneMore Action 2"
+            );
+            assert!(
+                sim.turn_log.iter().all(|e| e.ability_name != "ab_skill02"),
+                "strict={strict}: skipped Skill02 must not be logged"
+            );
+            assert!(
+                sim.turn_log.iter().any(|e| e.ability_name == "ab_skill03"),
+                "strict={strict}: Action 2 Caster skill must execute"
+            );
+        }
+    }
+
+    #[test]
+    fn dynamic_root_set_dynamic_value_by_copying_executes_in_order_and_isolates_foreign_targets() {
+        let mut sim = TurnSimulator::new();
+        sim.world.set_free_run_rng_seed(Some(59));
+        for (i, (name, is_enemy)) in [("boss", true), ("actor", true), ("hero", false)]
+            .into_iter()
+            .enumerate()
+        {
+            sim.world.add_entity(Entity::new(
+                EntityId(1 + i as u32),
+                name,
+                100.0,
+                1000.0,
+                is_enemy,
+            ));
+        }
+        sim.world.bundle_mut().load_ability_value("ab1", &json!({}));
+        sim.world
+            .entity_dynamics
+            .insert(("boss".into(), dotnet_hash("AIFlag")), 4.0);
+
+        let run_root = |base: &TurnSimulator, root_task: Value| {
+            let mut s = base.clone();
+            s.set_enemy_ai_json(
+                "actor",
+                &json!({
+                    "initial_ai_flag": 1,
+                    "decisions": [{
+                        "decision_name": "act",
+                        "ai_flag_condition": 1,
+                        "use_skills": ["Skill01"],
+                        "root_task": root_task
+                    }],
+                    "skills_by_key": {
+                        "Skill01": {
+                            "trigger_key": "Skill01",
+                            "entry_ability": "ab1",
+                            "skill_target_type": "EnemySelect"
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            s.execute_enemy_ai_turn("actor").unwrap();
+            s
+        };
+
+        let copy_boss_aiflag = json!({
+            "$type": "RPG.GameCore.SetDynamicValueByCopying",
+            "FromTargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllTeammate"},
+            "FromDynamicKey": {"Value": "AIFlag"},
+            "ToDynamicKey": {"Value": "AIFlag"}
+        });
+        let define_aiflag_9 = json!({
+            "$type": "RPG.GameCore.DefineDynamicValue",
+            "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+            "DynamicKey": {"Value": "AIFlag"},
+            "ResetValue": {"IsDynamic": false, "FixedValue": {"Value": 9}}
+        });
+
+        // PredicateTaskList dynamic root copies AIFlag cleanly.
+        let via_pred = run_root(
+            &sim,
+            json!({
+                "$type": "RPG.GameCore.SequenceConfig",
+                "TaskList": [
+                    {
+                        "$type": "RPG.GameCore.PredicateTaskList",
+                        "SuccessTaskList": [
+                            copy_boss_aiflag.clone(),
+                            {"$type": "RPG.GameCore.UseSkill", "SkillName": "Skill01"}
+                        ]
+                    }
+                ]
+            }),
+        );
+        assert_eq!(via_pred.enemy_ai_states["actor"].ai_flag, 4);
+
+        // Source-order parity: copy then define(9) -> 9; define(9) then copy -> 4.
+        let copy_then_def = run_root(
+            &sim,
+            json!({
+                "$type": "RPG.GameCore.SequenceConfig",
+                "TaskList": [
+                    copy_boss_aiflag.clone(),
+                    define_aiflag_9.clone(),
+                    {"$type": "RPG.GameCore.UseSkill", "SkillName": "Skill01"}
+                ]
+            }),
+        );
+        assert_eq!(copy_then_def.enemy_ai_states["actor"].ai_flag, 9);
+
+        let def_then_copy = run_root(
+            &sim,
+            json!({
+                "$type": "RPG.GameCore.SequenceConfig",
+                "TaskList": [
+                    define_aiflag_9,
+                    copy_boss_aiflag,
+                    {"$type": "RPG.GameCore.UseSkill", "SkillName": "Skill01"}
+                ]
+            }),
+        );
+        assert_eq!(def_then_copy.enemy_ai_states["actor"].ai_flag, 4);
+
+        // Foreign ToTargetType (LevelEntity) and ContextAbility scope must NOT corrupt actor.ai_flag.
+        let foreign = run_root(
+            &sim,
+            json!({
+                "$type": "RPG.GameCore.SequenceConfig",
+                "TaskList": [
+                    {
+                        "$type": "RPG.GameCore.SetDynamicValueByCopying",
+                        "FromTargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllTeammate"},
+                        "ToTargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "LevelEntity"},
+                        "FromDynamicKey": {"Value": "AIFlag"},
+                        "ToDynamicKey": {"Value": "AIFlag"}
+                    },
+                    {
+                        "$type": "RPG.GameCore.SetDynamicValueByCopying",
+                        "FromTargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllTeammate"},
+                        "FromDynamicKey": {"Value": "AIFlag"},
+                        "ToDynamicKey": {"Value": "AIFlag"},
+                        "TargetContextScope": "ContextAbility"
+                    },
+                    {"$type": "RPG.GameCore.UseSkill", "SkillName": "Skill01"}
+                ]
+            }),
+        );
+        assert_eq!(foreign.enemy_ai_states["actor"].ai_flag, 1);
+        assert_eq!(
+            foreign
+                .world
+                .entity_dynamics
+                .get(&("__LEVEL__".into(), dotnet_hash("AIFlag")))
+                .copied(),
+            Some(4.0)
+        );
+    }
 }

@@ -1845,3 +1845,1038 @@ fn manual_assist_ultra_gating_defer_cast_validation_and_mode_separation() {
         assert!(d.unavailable.iter().any(|u| u.actor == be));
     }
 }
+
+#[test]
+fn insert_aborts_cleanly_when_interrupting_ult_clears_battle_wave_or_actor() {
+    use crate::stage::director::WaveSpec;
+
+    let build_point_b2_sim = |with_wave2: bool, ult_kills_insert_actor: bool| {
+        let mut sim = TurnSimulator::new();
+        sim.world.set_free_run_rng_seed(Some(202641));
+        sim.world.bundle_mut().load_ability_value(
+            "attack_basic",
+            &json!({"OnStart": [{
+                "$type": "RPG.GameCore.DamageByAttackProperty",
+                "TargetType": {"Alias": "AbilityTargetEntity"},
+                "AttackProperty": {"DamageProperty": "Attack", "DamagePercentage": 0.1}
+            }]}),
+        );
+        sim.world
+            .bundle_mut()
+            .load_ability_value("skill_ally", &json!({"OnStart": []}));
+        sim.world
+            .bundle_mut()
+            .load_ability_value("ult_noop", &json!({"OnStart": []}));
+        sim.world.bundle_mut().load_ability_value(
+            "trigger_insert",
+            &json!({"OnStart": [{
+                "$type": "RPG.GameCore.TurnInsertAction",
+                "TargetType": {
+                    "$type": "RPG.GameCore.TargetSequence",
+                    "Sequence": [
+                        {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllTeamMember"},
+                        {"$type": "RPG.GameCore.TargetFilter", "Predicate": {
+                            "$type": "RPG.GameCore.ByIsContainModifier",
+                            "TargetType": {"Alias": "ParamEntity"},
+                            "ModifierName": {"Value": "MPointB2_Watcher"}
+                        }}
+                    ]
+                },
+                "CanInsertUltraSkill": true,
+                "OnInsertAbort": [{
+                    "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                    "TargetType": {"Alias": "Caster"},
+                    "DynamicKey": {"Hash": 41001},
+                    "AddValue": 1
+                }],
+                "CustomTags": [{"Value": "PointB2_Test"}]
+            }]}),
+        );
+        let ult_tasks = if ult_kills_insert_actor {
+            json!([{"$type": "RPG.GameCore.ForceKill", "TargetType": {
+                "$type": "RPG.GameCore.TargetSequence",
+                "Sequence": [
+                    {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllTeamMember"},
+                    {"$type": "RPG.GameCore.TargetFilter", "Predicate": {
+                        "$type": "RPG.GameCore.ByIsContainModifier",
+                        "TargetType": {"Alias": "ParamEntity"},
+                        "ModifierName": {"Value": "MPointB2_Active"}
+                    }}
+                ]
+            }}])
+        } else {
+            json!([{
+                "$type": "RPG.GameCore.DamageByAttackProperty",
+                "TargetType": {"Alias": "AllEnemy"},
+                "AttackProperty": {"DamageProperty": "Attack", "DamagePercentage": 10.0}
+            }])
+        };
+        sim.world
+            .bundle_mut()
+            .load_ability_value("ult_lethal", &json!({"OnStart": ult_tasks}));
+        sim.world.bundle_mut().load_global_modifier_value(
+            "MSpecialArea",
+            &json!({"BehaviorFlagList": ["SpecialBattleArea"]}),
+        );
+        sim.world
+            .bundle_mut()
+            .load_global_modifier_value("MPointB2_Active", &json!({}));
+        sim.world.bundle_mut().load_global_modifier_value(
+            "MPointB2_Watcher",
+            &json!({"_CallbackList": [
+                {"Event": "OnInsertActionStart", "CallbackConfig": [{
+                    "$type": "RPG.GameCore.AddModifier",
+                    "TargetType": {"Alias": "ModifierOwnerEntity"},
+                    "ModifierName": {"Value": "MPointB2_Active"}
+                }]},
+                {"Event": "OnInsertActionFinish", "CallbackConfig": [{
+                    "$type": "RPG.GameCore.RemoveModifier",
+                    "TargetType": {"Alias": "ModifierOwnerEntity"},
+                    "ModifierName": {"Value": "MPointB2_Active"}
+                }]}
+            ]}),
+        );
+
+        let mut hero_a_skills = ActorSkillSet::ally("attack_basic", "skill_ally", "ult_noop");
+        hero_a_skills
+            .skill_target_infos
+            .insert("Skill01".into(), json!({"TargetType": "EnemySelect"}));
+        hero_a_skills
+            .skill_target_infos
+            .insert("Skill02".into(), json!({"TargetType": "AllTeamMember"}));
+        hero_a_skills
+            .skill_target_infos
+            .insert("Skill03".into(), json!({"TargetType": "AllEnemy"}));
+        hero_a_skills.skill_usable_conditions.insert(
+            "Skill02".into(),
+            vec![json!({
+                "$type": "RPG.GameCore.ByTargetListAny",
+                "TargetType": {"Alias": "AllTeamMember"},
+                "Predicate": {
+                    "$type": "RPG.GameCore.ByContainBehaviorFlag",
+                    "TargetType": {"Alias": "ParamEntity"},
+                    "Flag": "SpecialBattleArea"
+                },
+                "Inverse": true
+            })],
+        );
+        let mut hero_a = Entity::new(EntityId(1), "hero_a", 120.0, 1000.0, false);
+        hero_a.energy = 0.0;
+        hero_a.max_energy = 100.0;
+        sim.add_entity(hero_a, hero_a_skills);
+
+        let mut hero_b_skills = ActorSkillSet::ally("trigger_insert", "skill_ally", "ult_lethal");
+        hero_b_skills
+            .skill_target_infos
+            .insert("Skill01".into(), json!({"TargetType": "EnemySelect"}));
+        hero_b_skills
+            .skill_target_infos
+            .insert("Skill02".into(), json!({"TargetType": "Caster"}));
+        hero_b_skills
+            .skill_target_infos
+            .insert("Skill03".into(), json!({"TargetType": "AllEnemy"}));
+        let mut hero_b = Entity::new(EntityId(2), "hero_b", 160.0, 1000.0, false);
+        hero_b.base_atk = 5000.0;
+        hero_b.energy = 100.0;
+        hero_b.max_energy = 100.0;
+        sim.add_entity(hero_b, hero_b_skills);
+
+        sim.add_entity(
+            Entity::new(EntityId(3), "foe_w1", 80.0, 500.0, true),
+            ActorSkillSet::enemy(vec![]),
+        );
+        if with_wave2 {
+            let mut wave2 = WaveSpec::default();
+            wave2.wave_index = 2;
+            wave2.is_moc = true;
+            wave2.enemies.push((
+                Entity::new(EntityId(4), "foe_w2", 70.0, 1000.0, true),
+                ActorSkillSet::enemy(vec![]),
+            ));
+            sim.add_wave(wave2);
+        }
+        sim.world
+            .grant_modifier_simple("hero_a", "hero_a", "MSpecialArea")
+            .unwrap();
+        sim.world
+            .grant_modifier_simple("hero_a", "hero_a", "MPointB2_Watcher")
+            .unwrap();
+        sim
+    };
+
+    let enter_insert_and_cast_ult = |sim: &mut TurnSimulator| {
+        let open = next(sim);
+        assert_eq!(open.anchor.window, Window::Opening);
+        sim.submit_strict(&open.anchor, &Command::Wait).unwrap();
+        let primary = next(sim);
+        assert_eq!(primary.anchor.window, Window::Primary);
+        assert_eq!(primary.anchor.actor, "hero_b");
+        let basic = primary
+            .legal
+            .iter()
+            .find(|c| matches!(c, Command::Cast { actor, kind: ActionKind::Basic, .. } if actor == "hero_b"))
+            .unwrap()
+            .clone();
+        sim.submit_strict(&primary.anchor, &basic).unwrap();
+        let insert = next(sim);
+        assert_eq!(insert.anchor.window, Window::Insert);
+        assert_eq!(insert.anchor.actor, "hero_a");
+        assert!(sim
+            .world
+            .modifier_engine
+            .has_modifier("hero_a", "MPointB2_Active", None));
+        assert!(!insert
+            .legal
+            .iter()
+            .any(|c| matches!(c, Command::Cast { actor, kind: ActionKind::Skill, .. } if actor == "hero_a")));
+        let ult = insert
+            .legal
+            .iter()
+            .find(|c| matches!(c, Command::Cast { actor, kind: ActionKind::Ultimate, .. } if actor == "hero_b"))
+            .unwrap()
+            .clone();
+        sim.submit_strict(&insert.anchor, &ult).unwrap();
+    };
+
+    // Subcase A: Single wave cleared by interrupting Ultimate -> aborts stale insert & settles Victory.
+    let mut win_sim = build_point_b2_sim(false, false);
+    enter_insert_and_cast_ult(&mut win_sim);
+    assert_eq!(win_sim.advance_strict(5).unwrap(), Advance::SideEnded);
+    assert!(win_sim.paused_insert_action.is_none());
+    assert!(!win_sim.has_living_side(true));
+    assert!(win_sim.has_living_side(false));
+    assert!(!win_sim.world.scheduler.has_pending());
+    assert!(!win_sim.world.scheduler.continuous_action_hold());
+    assert!(!win_sim
+        .world
+        .modifier_engine
+        .has_modifier("hero_a", "MPointB2_Active", None));
+    assert_eq!(
+        win_sim.world.entity_dynamics.get_str("hero_a", 41001),
+        Some(1.0)
+    );
+
+    // Subcase B: Wave 1 cleared with Wave 2 pending -> aborts stale insert & transitions cleanly to Wave 2.
+    let mut wave_sim = build_point_b2_sim(true, false);
+    enter_insert_and_cast_ult(&mut wave_sim);
+    let w2_menu = next(&mut wave_sim);
+    assert_eq!(wave_sim.world.current_wave, 2);
+    assert_eq!(w2_menu.anchor.wave, 2);
+    assert_eq!(w2_menu.anchor.window, Window::Primary);
+    assert!(wave_sim.paused_insert_action.is_none());
+    assert!(!wave_sim
+        .world
+        .modifier_engine
+        .has_modifier("hero_a", "MPointB2_Active", None));
+    assert!(w2_menu
+        .legal
+        .iter()
+        .any(|c| matches!(c, Command::Cast { targets, .. } if targets == &["foe_w2"])));
+    assert!(!w2_menu
+        .legal
+        .iter()
+        .any(|c| matches!(c, Command::Cast { targets, .. } if targets == &["foe_w1"])));
+
+    // Subcase C: Interrupting Ult kills the insert actor while foe_w1 survives -> insert aborts, battle continues.
+    let mut dead_actor_sim = build_point_b2_sim(false, true);
+    enter_insert_and_cast_ult(&mut dead_actor_sim);
+    let after = next(&mut dead_actor_sim);
+    assert_eq!(after.anchor.window, Window::Primary);
+    assert_eq!(after.anchor.actor, "hero_b");
+    assert!(dead_actor_sim.paused_insert_action.is_none());
+    assert_eq!(
+        dead_actor_sim
+            .world
+            .get_entity("hero_a")
+            .unwrap()
+            .death_state(),
+        crate::entity::DeathState::Dead
+    );
+
+    // Subcase D: OnInsertActionStart callback itself kills the sole enemy before Window::Insert opens.
+    let mut start_kill_sim = build_point_b2_sim(false, false);
+    start_kill_sim
+        .world
+        .get_entity_mut("hero_b")
+        .unwrap()
+        .energy = 0.0;
+    start_kill_sim.world.bundle_mut().load_global_modifier_value(
+        "MStartKill",
+        &json!({"_CallbackList": [{
+            "Event": "OnInsertActionStart",
+            "CallbackConfig": [{"$type": "RPG.GameCore.ForceKill", "TargetType": {"Alias": "AllEnemy"}}]
+        }]}),
+    );
+    start_kill_sim
+        .world
+        .grant_modifier_simple("hero_a", "hero_a", "MStartKill")
+        .unwrap();
+    let primary = next(&mut start_kill_sim);
+    assert_eq!(primary.anchor.window, Window::Primary);
+    let basic = primary
+        .legal
+        .iter()
+        .find(|c| {
+            matches!(
+                c,
+                Command::Cast {
+                    kind: ActionKind::Basic,
+                    ..
+                }
+            )
+        })
+        .unwrap()
+        .clone();
+    start_kill_sim
+        .submit_strict(&primary.anchor, &basic)
+        .unwrap();
+    assert_eq!(
+        start_kill_sim.advance_strict(5).unwrap(),
+        Advance::SideEnded
+    );
+    assert!(start_kill_sim.paused_insert_action.is_none());
+    assert!(!start_kill_sim
+        .world
+        .modifier_engine
+        .has_modifier("hero_a", "MPointB2_Active", None));
+}
+
+#[test]
+fn insert_selectability_matches_cast_targets_and_preserves_legitimate_ally_inserts() {
+    use crate::priority_table::ActionScheduleCategory;
+    use crate::vm::world::PendingInsertAction;
+
+    let setup_insert_sim = |bp: i32, skill_ty: &str| {
+        let mut sim = TurnSimulator::new();
+        sim.world.set_free_run_rng_seed(Some(202642));
+        sim.world.sp.current_sp = bp;
+        for ab in ["basic_e", "skill_any", "ult_e"] {
+            sim.world
+                .bundle_mut()
+                .load_ability_value(ab, &json!({"OnStart": []}));
+        }
+        sim.world.bundle_mut().load_global_modifier_value(
+            "MTrackStart",
+            &json!({"_CallbackList": [{
+                "Event": "OnInsertActionStart",
+                "CallbackConfig": [{
+                    "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                    "TargetType": {"Alias": "ModifierOwnerEntity"},
+                    "DynamicKey": {"Hash": 42001},
+                    "AddValue": 1
+                }]
+            }]}),
+        );
+        let mut skills = ActorSkillSet::ally("basic_e", "skill_any", "ult_e");
+        skills
+            .skill_target_infos
+            .insert("Skill01".into(), json!({"TargetType": "EnemySelect"}));
+        skills
+            .skill_target_infos
+            .insert("Skill02".into(), json!({"TargetType": skill_ty}));
+        skills
+            .skill_target_infos
+            .insert("Skill03".into(), json!({"TargetType": "AllEnemy"}));
+        let mut hero = Entity::new(EntityId(1), "hero", 150.0, 1000.0, false);
+        hero.energy = 0.0;
+        hero.max_energy = 100.0;
+        sim.add_entity(hero, skills);
+        sim.add_entity(
+            Entity::new(EntityId(2), "foe", 60.0, 1000.0, true),
+            ActorSkillSet::enemy(vec![]),
+        );
+        sim.world
+            .grant_modifier_simple("hero", "hero", "MTrackStart")
+            .unwrap();
+        sim
+    };
+
+    let enqueue_hero_insert = |sim: &mut TurnSimulator| {
+        sim.world.enqueue_insert_action(PendingInsertAction {
+            actor_id: "hero".into(),
+            name: "hero_extra".into(),
+            action_kind: ActionKind::Basic,
+            category: ActionScheduleCategory::ReservedExtraTurn,
+            target_ids: Vec::new(),
+            custom_tags: vec!["ExtraTurn".into()],
+            active_predicate: None,
+            on_insert_abort: Some(json!([{
+                "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                "TargetType": {"Alias": "Caster"},
+                "DynamicKey": {"Hash": 42002},
+                "AddValue": 1
+            }])),
+            pred_ctx: ExecutionContext::new("hero", ""),
+            abort_on_wave_clear: true,
+            emit_insert_events: true,
+            can_insert_ultra_skill: true,
+            override_ability: None,
+            abort_behavior_flags: Vec::new(),
+            dynamic_values: FxHashMap::default(),
+            custom_strings: FxHashMap::default(),
+        });
+    };
+
+    // Subcase A: Every non-selectable enemy flag must abort an enemy-only insert in drain_scheduler.
+    for mode in [
+        "departed",
+        "removed",
+        "stage_controller",
+        "team_light_unselectable",
+        "unselectable",
+        "phase_limbo",
+        "deathrattle_limbo",
+    ] {
+        let mut sim = setup_insert_sim(0, "AllTeamMember");
+        sim.strict.active = true;
+        sim.manual_pause_on_insert = true;
+        {
+            let foe = sim.world.get_entity_mut("foe").unwrap();
+            match mode {
+                "departed" => foe.is_departed = true,
+                "removed" => foe.removed_from_battle = true,
+                "stage_controller" => foe.is_stage_controller = true,
+                "team_light_unselectable" => {
+                    foe.unselectable_by_teams.insert("TeamLight".into());
+                }
+                "unselectable" => foe.is_unselectable = true,
+                "phase_limbo" => foe.vm_limbo_pending = true,
+                "deathrattle_limbo" => {
+                    foe.current_hp = 0.0;
+                    foe.in_deathrattle_limbo = true;
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert!(
+            !sim.has_selectable_enemy(false),
+            "mode {mode} must not be selectable"
+        );
+        enqueue_hero_insert(&mut sim);
+        sim.drain_scheduler().unwrap();
+        assert!(
+            sim.paused_insert_action.is_none(),
+            "mode {mode} must not pause uncastable Window::Insert"
+        );
+        assert_eq!(
+            sim.world.entity_dynamics.get_str("hero", 42001),
+            None,
+            "mode {mode} must abort before OnInsertActionStart"
+        );
+        assert_eq!(
+            sim.world.entity_dynamics.get_str("hero", 42002),
+            Some(1.0),
+            "mode {mode} must run OnInsertAbort"
+        );
+    }
+
+    // Subcase B (IRON RULE): When enemies are temporarily unselectable (has_living_side == true)
+    // AND Skill02 (AllTeamMember) is affordable & usable, Window::Insert MUST open and offer Skill02.
+    let mut ally_insert = setup_insert_sim(1, "AllTeamMember");
+    ally_insert
+        .world
+        .get_entity_mut("foe")
+        .unwrap()
+        .is_unselectable = true;
+    assert!(ally_insert.has_living_side(true));
+    assert!(!ally_insert.has_selectable_enemy(false));
+    enqueue_hero_insert(&mut ally_insert);
+    let menu = next(&mut ally_insert);
+    assert_eq!(menu.anchor.window, Window::Insert);
+    assert_eq!(
+        menu.legal,
+        [Command::Cast {
+            actor: "hero".into(),
+            kind: ActionKind::Skill,
+            skill_key: "Skill02".into(),
+            targets: vec!["hero".into()],
+        }]
+    );
+    // Reject casting Basic onto the unselectable enemy.
+    assert!(matches!(
+        ally_insert.submit_strict(
+            &menu.anchor,
+            &Command::Cast {
+                actor: "hero".into(),
+                kind: ActionKind::Basic,
+                skill_key: "Skill01".into(),
+                targets: vec!["foe".into()],
+            }
+        ),
+        Err(Reject::Illegal(_))
+    ));
+
+    // Subcase C: Same actor with BP = 1 and AllTeamMember Skill02 when enemy is DEAD (!has_living_side)
+    // MUST abort the insert and settle SideEnded instead of opening Window::Insert on an empty board.
+    let mut dead_enemy_ally = setup_insert_sim(1, "AllTeamMember");
+    dead_enemy_ally
+        .world
+        .get_entity_mut("foe")
+        .unwrap()
+        .current_hp = 0.0;
+    assert!(!dead_enemy_ally.has_living_side(true));
+    enqueue_hero_insert(&mut dead_enemy_ally);
+    assert_eq!(
+        dead_enemy_ally.advance_strict(5).unwrap(),
+        Advance::SideEnded
+    );
+    assert!(dead_enemy_ally.paused_insert_action.is_none());
+    assert_eq!(
+        dead_enemy_ally.world.entity_dynamics.get_str("hero", 42002),
+        Some(1.0)
+    );
+}
+
+#[test]
+fn confirm_window_aborts_when_no_selectable_enemy_remains_and_preserves_limbo_chains() {
+    use crate::stage::director::WaveSpec;
+
+    // Subcase A: ControlSkill01 UseSkillOneMore (SelectEntity & UIButtonClick) kills the final enemy
+    // without SkipAttackSettlement -> aborts Confirm cleanly (single-wave SideEnded + multi-wave transition).
+    for (use_type, ty, with_wave2) in [
+        ("SelectEntity", "EnemySelect", false),
+        ("UIButtonClick", "AllEnemy", false),
+        ("SelectEntity", "EnemySelect", true),
+    ] {
+        let mut sim = battle(202643);
+        sim.world.get_entity_mut("hero").unwrap().base_atk = 5000.0;
+        sim.world.get_entity_mut("hero").unwrap().energy = 0.0;
+        sim.world.get_entity_mut("target3").unwrap().current_hp = 0.0;
+        sim.world.bundle_mut().load_ability_value(
+            "hit_and_one_more",
+            &json!({"OnStart": [
+                {"$type": "RPG.GameCore.DamageByAttackProperty",
+                 "TargetType": {"Alias": "AllEnemy"},
+                 "AttackProperty": {"DamageProperty": "Attack", "DamagePercentage": 2.0}},
+                {"$type": "RPG.GameCore.SetControlSkillMapping",
+                 "TargetType": {"Alias": "Caster"},
+                 "SkillTriggerKey": "Skill12"},
+                {"$type": "RPG.GameCore.UseSkillOneMore", "SkillType": "ControlSkill01"}
+            ]}),
+        );
+        sim.world.bundle_mut().load_global_modifier_value(
+            "MConfirmEndWatch",
+            &json!({"_CallbackList": [{
+                "Event": "OnActionEnd",
+                "CallbackConfig": [{
+                    "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                    "TargetType": {"Alias": "ModifierOwnerEntity"},
+                    "DynamicKey": {"Hash": 43001},
+                    "AddValue": 1
+                }]
+            }]}),
+        );
+        sim.world
+            .grant_modifier_simple("hero", "hero", "MConfirmEndWatch")
+            .unwrap();
+        let ss = sim.skill_sets.get_mut("hero").unwrap();
+        ss.basic_ability = "hit_and_one_more".into();
+        ss.skill_abilities_by_key
+            .insert("Skill01".into(), "hit_and_one_more".into());
+        ss.skill_abilities_by_key
+            .insert("Skill12".into(), "attack".into());
+        ss.skill_target_infos.insert(
+            "Skill12".into(),
+            json!({"TargetType": ty, "AliveState": "AliveOrLimbo"}),
+        );
+        sim.set_skill_use_type("hero", "Skill12", use_type);
+        if with_wave2 {
+            let mut wave2 = WaveSpec::default();
+            wave2.wave_index = 2;
+            wave2.is_moc = true;
+            wave2.enemies.push((
+                Entity::new(EntityId(9), "foe_w2", 70.0, 1000.0, true),
+                ActorSkillSet::enemy(vec![]),
+            ));
+            sim.add_wave(wave2);
+        }
+
+        let primary = next(&mut sim);
+        assert_eq!(primary.anchor.window, Window::Primary);
+        let basic = primary
+            .legal
+            .iter()
+            .find(|c| {
+                matches!(
+                    c,
+                    Command::Cast {
+                        kind: ActionKind::Basic,
+                        ..
+                    }
+                )
+            })
+            .unwrap()
+            .clone();
+        sim.submit_strict(&primary.anchor, &basic).unwrap();
+        assert!(sim.strict.confirm.is_some());
+
+        if with_wave2 {
+            let w2 = next(&mut sim);
+            assert_eq!(sim.world.current_wave, 2);
+            assert_eq!(w2.anchor.window, Window::Primary);
+        } else {
+            assert_eq!(sim.advance_strict(5).unwrap(), Advance::SideEnded);
+        }
+        assert!(sim.strict.confirm.is_none());
+        assert!(sim
+            .world
+            .pending_use_skill_one_more
+            .get("hero")
+            .is_none_or(Vec::is_empty));
+        assert!(!sim.world.scheduler.continuous_action_hold());
+        assert_eq!(sim.world.entity_dynamics.get_str("hero", 43001), Some(1.0));
+        assert_eq!(sim.turn_log.len(), 1);
+        assert_eq!(sim.turn_log[0].actor_name, "hero");
+        assert_eq!(sim.turn_log[0].action_kind, "Basic");
+        assert_eq!(sim.turn_log[0].ability_name, "hit_and_one_more");
+        assert_eq!(sim.turn_log[0].targets, vec!["target2"]);
+        assert!(sim.turn_log[0].damage_dealt > 0.0);
+        assert!(sim.turn_log[0].dmg_log_end > sim.turn_log[0].dmg_log_start);
+    }
+
+    // Subcase A2: BPSkill originating ControlTail abort preserves "Skill"/"BPSkill" metadata,
+    // end-event targets, and score_only turn recording.
+    for score_only in [false, true] {
+        let mut bp_sim = battle(202643);
+        bp_sim.world.score_only = score_only;
+        bp_sim.world.get_entity_mut("hero").unwrap().base_atk = 5000.0;
+        bp_sim.world.get_entity_mut("hero").unwrap().energy = 0.0;
+        bp_sim.world.get_entity_mut("target3").unwrap().current_hp = 0.0;
+        bp_sim.world.bundle_mut().load_ability_value(
+            "skill_one_more",
+            &json!({"OnStart": [
+                {"$type": "RPG.GameCore.DamageByAttackProperty",
+                 "TargetType": {"Alias": "AllEnemy"},
+                 "AttackProperty": {"DamageProperty": "Attack", "DamagePercentage": 2.0}},
+                {"$type": "RPG.GameCore.SetControlSkillMapping",
+                 "TargetType": {"Alias": "Caster"},
+                 "SkillTriggerKey": "Skill12"},
+                {"$type": "RPG.GameCore.UseSkillOneMore", "SkillType": "ControlSkill01"}
+            ]}),
+        );
+        bp_sim.world.bundle_mut().load_global_modifier_value(
+            "MBpEndCheck",
+            &json!({"_CallbackList": [{
+                "Event": "OnAfterSkillUse",
+                "CallbackConfig": [{
+                    "$type": "RPG.GameCore.PredicateTaskList",
+                    "Predicate": {
+                        "$type": "RPG.GameCore.ByAttackType",
+                        "AttackType": "BPSkill"
+                    },
+                    "SuccessTaskList": [{
+                        "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                        "TargetType": {"Alias": "ModifierOwnerEntity"},
+                        "DynamicKey": {"Hash": 43011},
+                        "AddValue": 1
+                    }]
+                }]
+            }]}),
+        );
+        bp_sim
+            .world
+            .grant_modifier_simple("hero", "hero", "MBpEndCheck")
+            .unwrap();
+        let ss = bp_sim.skill_sets.get_mut("hero").unwrap();
+        ss.skill_ability = "skill_one_more".into();
+        ss.skill_abilities_by_key
+            .insert("Skill02".into(), "skill_one_more".into());
+        ss.skill_target_infos
+            .insert("Skill02".into(), json!({"TargetType": "EnemySelect"}));
+        ss.skill_abilities_by_key
+            .insert("Skill12".into(), "attack".into());
+        ss.skill_target_infos.insert(
+            "Skill12".into(),
+            json!({"TargetType": "EnemySelect", "AliveState": "AliveOrLimbo"}),
+        );
+        bp_sim.set_skill_use_type("hero", "Skill12", "SelectEntity");
+
+        let primary = next(&mut bp_sim);
+        let skill = primary
+            .legal
+            .iter()
+            .find(|c| {
+                matches!(
+                    c,
+                    Command::Cast {
+                        kind: ActionKind::Skill,
+                        ..
+                    }
+                )
+            })
+            .unwrap()
+            .clone();
+        bp_sim.submit_strict(&primary.anchor, &skill).unwrap();
+        assert!(bp_sim.strict.confirm.is_some());
+        assert_eq!(bp_sim.advance_strict(5).unwrap(), Advance::SideEnded);
+        assert_eq!(
+            bp_sim.world.entity_dynamics.get_str("hero", 43011),
+            Some(1.0)
+        );
+        if score_only {
+            assert!(bp_sim.turn_log.is_empty());
+            assert_eq!(bp_sim.action_seq, 1);
+            assert_eq!(bp_sim.world.score_turn_count, 1);
+        } else {
+            assert_eq!(bp_sim.turn_log.len(), 1);
+            assert_eq!(bp_sim.turn_log[0].action_kind, "Skill");
+            assert_eq!(bp_sim.turn_log[0].ability_name, "skill_one_more");
+            assert_eq!(bp_sim.turn_log[0].targets, vec!["target2"]);
+        }
+    }
+
+    // Subcase B (420104 pattern): Ultimate UseSkillOneMore (strict.ultimate) when the surviving
+    // enemy becomes unselectable/off-formation mid-chain -> aborts Confirm cleanly, fires OnActionEnd,
+    // and releases continuous_action_hold so OnActionEnd restores the enemy cleanly.
+    let mut ult_sim = battle(202643);
+    ult_sim.world.get_entity_mut("target3").unwrap().current_hp = 0.0;
+    ult_sim.world.bundle_mut().load_ability_value(
+        "ult_hide_and_confirm",
+        &json!({"OnStart": [
+            {"$type": "RPG.GameCore.RemoveEntityFromTeamFormation", "TargetType": {"Alias": "AllEnemy"}},
+            {"$type": "RPG.GameCore.SetControlSkillMapping", "ControlSkillType": "ControlSkill03",
+             "TargetType": {"Alias": "Caster"}, "SkillTriggerKey": "combo"},
+            {"$type": "RPG.GameCore.UseSkillOneMore", "SkillType": "ControlSkill03", "ChildSkillIndex": 0}
+        ]}),
+    );
+    ult_sim.world.bundle_mut().load_global_modifier_value(
+        "MUltEndRestore",
+        &json!({"_CallbackList": [{
+            "Event": "OnActionEnd",
+            "CallbackConfig": [
+                {
+                    "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                    "TargetType": {"Alias": "ModifierOwnerEntity"},
+                    "DynamicKey": {"Hash": 43002},
+                    "AddValue": 1
+                },
+                {
+                    "$type": "RPG.GameCore.AddEntityToTeamFormation",
+                    "TargetType": {"Alias": "AllDarkTeamWithAllDarkTeamUnselectable"}
+                },
+                {
+                    "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                    "TargetType": {"Alias": "AbilityTargetEntity"},
+                    "DynamicKey": {"Hash": 43012},
+                    "AddValue": 1
+                }
+            ]
+        }]}),
+    );
+    ult_sim
+        .world
+        .grant_modifier_simple("hero", "hero", "MUltEndRestore")
+        .unwrap();
+    {
+        let ss = ult_sim.skill_sets.get_mut("hero").unwrap();
+        ss.ult_ability = "ult_hide_and_confirm".into();
+        ss.skill_abilities_by_key
+            .insert("Skill03".into(), "ult_hide_and_confirm".into());
+        ss.skill_child_lists
+            .insert("combo".into(), vec!["Skill11".into(), "Skill21".into()]);
+        for key in ["Skill11", "Skill21"] {
+            ss.skill_abilities_by_key
+                .insert(key.into(), "attack".into());
+            ss.skill_target_infos.insert(
+                key.into(),
+                json!({"TargetType": "AllEnemy", "AliveState": "AliveOrLimbo"}),
+            );
+        }
+    }
+    ult_sim.set_skill_use_type("hero", "Skill11", "UIButtonClick");
+    ult_sim.set_skill_use_type("hero", "Skill21", "UIButtonClick");
+
+    let open = next(&mut ult_sim);
+    assert_eq!(open.anchor.window, Window::Opening);
+    let ult = open
+        .legal
+        .iter()
+        .find(|c| {
+            matches!(
+                c,
+                Command::Cast {
+                    kind: ActionKind::Ultimate,
+                    ..
+                }
+            )
+        })
+        .unwrap()
+        .clone();
+    ult_sim.submit_strict(&open.anchor, &ult).unwrap();
+    assert!(ult_sim.strict.ultimate.is_some());
+    assert!(ult_sim.world.get_entity("target2").unwrap().is_unselectable);
+    assert!(ult_sim.has_living_side(true));
+    assert!(!ult_sim.has_selectable_enemy(true));
+    let after = next(&mut ult_sim);
+    assert!(ult_sim.strict.ultimate.is_none());
+    assert!(!ult_sim.world.scheduler.continuous_action_hold());
+    assert_eq!(
+        ult_sim.world.entity_dynamics.get_str("hero", 43002),
+        Some(1.0)
+    );
+    assert_eq!(
+        ult_sim.world.entity_dynamics.get_str("target2", 43012),
+        Some(1.0)
+    );
+    assert!(!ult_sim.world.get_entity("target2").unwrap().is_unselectable);
+    assert_eq!(ult_sim.turn_log.len(), 1);
+    assert_eq!(ult_sim.turn_log[0].actor_name, "hero");
+    assert_eq!(ult_sim.turn_log[0].action_kind, "Ultimate");
+    assert_eq!(ult_sim.turn_log[0].ability_name, "ult_hide_and_confirm");
+    assert_eq!(ult_sim.turn_log[0].targets, vec!["target2"]);
+    assert_eq!(after.anchor.window, Window::Primary);
+
+    // Subcase C: Multi-hit Ultimate interrupting Window::Insert where Hit 1 puts sole enemy into
+    // AttackLimbo (SkipAttackSettlement: true) -> Window::Confirm STILL opens legitimately for Hit 2,
+    // and after Hit 2 settles the kill, the outer paused_insert_action aborts cleanly to SideEnded!
+    let mut nested = battle(202643);
+    nested.world.get_entity_mut("hero").unwrap().base_atk = 5000.0;
+    nested.world.get_entity_mut("target3").unwrap().current_hp = 0.0;
+    nested.world.bundle_mut().load_ability_value(
+        "ult_hit1_limbo",
+        &json!({"OnStart": [
+            {"$type": "RPG.GameCore.DamageByAttackProperty",
+             "TargetType": {"Alias": "AllEnemy"},
+             "AttackProperty": {"DamageProperty": "Attack", "DamagePercentage": 2.0}},
+            {"$type": "RPG.GameCore.SetControlSkillMapping", "ControlSkillType": "ControlSkill03",
+             "TargetType": {"Alias": "Caster"}, "SkillTriggerKey": "combo"},
+            {"$type": "RPG.GameCore.UseSkillOneMore", "SkillType": "ControlSkill03", "ChildSkillIndex": 0},
+            {"$type": "RPG.GameCore.SkillPerformFinish", "SkipAttackSettlement": true}
+        ]}),
+    );
+    nested.world.bundle_mut().load_ability_value(
+        "ult_hit2_finish",
+        &json!({"OnStart": [
+            {"$type": "RPG.GameCore.DamageByAttackProperty",
+             "TargetType": {"Alias": "AllEnemy"},
+             "AttackProperty": {"DamageProperty": "Attack", "DamagePercentage": 1.0}},
+            {"$type": "RPG.GameCore.SkillPerformFinish"}
+        ]}),
+    );
+    {
+        let ss = nested.skill_sets.get_mut("hero").unwrap();
+        ss.ult_ability = "ult_hit1_limbo".into();
+        ss.skill_abilities_by_key
+            .insert("Skill03".into(), "ult_hit1_limbo".into());
+        ss.skill_child_lists
+            .insert("combo".into(), vec!["Skill11".into()]);
+        ss.skill_abilities_by_key
+            .insert("Skill11".into(), "ult_hit2_finish".into());
+        ss.skill_target_infos.insert(
+            "Skill11".into(),
+            json!({"TargetType": "AllEnemy", "AliveState": "AliveOrLimbo"}),
+        );
+    }
+    nested.set_skill_use_type("hero", "Skill11", "UIButtonClick");
+    nested
+        .world
+        .enqueue_insert_action(crate::vm::world::PendingInsertAction {
+            actor_id: "hero".into(),
+            name: "hero_insert".into(),
+            action_kind: ActionKind::Basic,
+            category: crate::priority_table::ActionScheduleCategory::ReservedExtraTurn,
+            target_ids: Vec::new(),
+            custom_tags: vec!["NestedInsert".into()],
+            active_predicate: None,
+            on_insert_abort: None,
+            pred_ctx: ExecutionContext::new("hero", ""),
+            abort_on_wave_clear: true,
+            emit_insert_events: true,
+            can_insert_ultra_skill: true,
+            override_ability: None,
+            abort_behavior_flags: Vec::new(),
+            dynamic_values: FxHashMap::default(),
+            custom_strings: FxHashMap::default(),
+        });
+    let ins = next(&mut nested);
+    assert_eq!(ins.anchor.window, Window::Insert);
+    let ult = ins
+        .legal
+        .iter()
+        .find(|c| {
+            matches!(
+                c,
+                Command::Cast {
+                    kind: ActionKind::Ultimate,
+                    ..
+                }
+            )
+        })
+        .unwrap()
+        .clone();
+    nested.submit_strict(&ins.anchor, &ult).unwrap();
+    let conf = next(&mut nested);
+    assert_eq!(conf.anchor.window, Window::Confirm);
+    assert_eq!(
+        nested.world.get_entity("target2").unwrap().death_state(),
+        crate::entity::DeathState::AttackLimbo
+    );
+    let fin = conf.legal[0].clone();
+    nested.submit_strict(&conf.anchor, &fin).unwrap();
+    assert_eq!(nested.advance_strict(5).unwrap(), Advance::SideEnded);
+    assert!(nested.paused_insert_action.is_none());
+    assert!(nested.strict.ultimate.is_none());
+    assert!(!nested.world.scheduler.continuous_action_hold());
+}
+
+#[test]
+fn continuous_turn_exits_when_all_enemies_unselectable_and_preserves_ally_or_ult_options() {
+    // Subcase A: Normal-turn Window::Continuous with nested hold_depth == 2, merged_attack_scope_active,
+    // and stale pending_use_skill_one_more when all living enemies become unselectable and no
+    // Basic/Skill/Ultimate is castable -> exits cleanly to EndTurn, drains hold_depth & settles scope.
+    let mut sim = battle(202644);
+    sim.world.sp.current_sp = 0;
+    sim.world.get_entity_mut("hero").unwrap().energy = 0.0;
+    sim.world.bundle_mut().load_global_modifier_value(
+        "MRevealOnTurnEnd",
+        &json!({"_CallbackList": [{
+            "Event": "OnTurnEnd",
+            "CallbackConfig": [{
+                "$type": "RPG.GameCore.AddEntityToTeamFormation",
+                "TargetType": {"Alias": "AllDarkTeamWithAllDarkTeamUnselectable"}
+            }]
+        }]}),
+    );
+    sim.world
+        .grant_modifier_simple("hero", "hero", "MRevealOnTurnEnd")
+        .unwrap();
+    let primary = next(&mut sim);
+    assert_eq!(primary.anchor.window, Window::Primary);
+    sim.strict.decision = None;
+    sim.world.scheduler.acquire_continuous_action_hold();
+    sim.world.scheduler.acquire_continuous_action_hold();
+    sim.world.merged_attack_scope_active = true;
+    sim.world
+        .pending_use_skill_one_more
+        .entry("hero".into())
+        .or_default()
+        .push(("ControlSkill01".into(), None, false));
+    for target in ["target2", "target3"] {
+        let foe = sim.world.get_entity_mut(target).unwrap();
+        foe.is_unselectable = true;
+        foe.not_in_formation = true;
+    }
+    sim.world.get_entity_mut("target3").unwrap().current_hp = 0.0;
+    sim.world.get_entity_mut("target3").unwrap().in_attack_limbo = true;
+    sim.world
+        .pending_skip_dead_enemies
+        .push(("target3".into(), "hero".into()));
+    assert!(sim.has_living_side(true));
+    assert!(!sim.has_selectable_enemy(false));
+
+    let next_menu = next(&mut sim);
+    assert!(!sim.world.scheduler.continuous_action_hold());
+    assert_eq!(sim.world.scheduler.hold_depth, 0);
+    assert!(!sim.world.merged_attack_scope_active);
+    assert!(sim
+        .world
+        .pending_use_skill_one_more
+        .get("hero")
+        .is_none_or(Vec::is_empty));
+    assert_eq!(
+        sim.world.get_entity("target3").unwrap().death_state(),
+        crate::entity::DeathState::Dead
+    );
+    assert!(!sim.world.get_entity("target2").unwrap().is_unselectable);
+    assert_eq!(next_menu.anchor.window, Window::Primary);
+
+    // Subcase B (IRON RULE): Enemies unselectable during Window::Continuous, BUT ally/self-targeted
+    // Skill02 (Caster) is castable (BP >= 1) -> Window::Continuous MUST open and offer Skill02.
+    let mut ally_skill_sim = battle(202644);
+    ally_skill_sim.world.sp.current_sp = 1;
+    ally_skill_sim.world.get_entity_mut("hero").unwrap().energy = 0.0;
+    let primary = next(&mut ally_skill_sim);
+    assert_eq!(primary.anchor.window, Window::Primary);
+    ally_skill_sim.strict.decision = None;
+    ally_skill_sim
+        .world
+        .scheduler
+        .acquire_continuous_action_hold();
+    for target in ["target2", "target3"] {
+        ally_skill_sim
+            .world
+            .get_entity_mut(target)
+            .unwrap()
+            .is_unselectable = true;
+    }
+    let cont = next(&mut ally_skill_sim);
+    assert_eq!(cont.anchor.window, Window::Continuous);
+    assert_eq!(
+        cont.legal,
+        [Command::Cast {
+            actor: "hero".into(),
+            kind: ActionKind::Skill,
+            skill_key: "Skill02".into(),
+            targets: vec!["hero".into()],
+        }]
+    );
+
+    // Subcase C (IRON RULE): Enemies unselectable during Window::Continuous, Basic & Skill uncastable,
+    // BUT a ready ally/self-targeted Ultimate (Caster) IS castable -> Window::Continuous MUST open.
+    let mut ally_ult_sim = battle(202644);
+    ally_ult_sim.world.sp.current_sp = 0;
+    ally_ult_sim
+        .skill_sets
+        .get_mut("hero")
+        .unwrap()
+        .skill_target_infos
+        .insert("Skill03".into(), json!({"TargetType": "Caster"}));
+    let open = next(&mut ally_ult_sim);
+    ally_ult_sim
+        .submit_strict(&open.anchor, &Command::Wait)
+        .unwrap();
+    let primary = next(&mut ally_ult_sim);
+    assert_eq!(primary.anchor.window, Window::Primary);
+    ally_ult_sim.strict.decision = None;
+    ally_ult_sim
+        .world
+        .scheduler
+        .acquire_continuous_action_hold();
+    for target in ["target2", "target3"] {
+        ally_ult_sim
+            .world
+            .get_entity_mut(target)
+            .unwrap()
+            .is_unselectable = true;
+    }
+    let cont = next(&mut ally_ult_sim);
+    assert_eq!(cont.anchor.window, Window::Continuous);
+    assert_eq!(
+        cont.legal,
+        [Command::Cast {
+            actor: "hero".into(),
+            kind: ActionKind::Ultimate,
+            skill_key: "Skill03".into(),
+            targets: vec!["hero".into()],
+        }]
+    );
+
+    // Subcase D: Wave clear (!has_living_side(true)) with nested hold_depth == 2,
+    // merged_attack_scope_active, and stale pending_use_skill_one_more settles cleanly.
+    let mut clear_sim = battle(202644);
+    clear_sim.world.get_entity_mut("hero").unwrap().energy = 0.0;
+    let primary = next(&mut clear_sim);
+    assert_eq!(primary.anchor.window, Window::Primary);
+    clear_sim.strict.decision = None;
+    clear_sim.world.scheduler.acquire_continuous_action_hold();
+    clear_sim.world.scheduler.acquire_continuous_action_hold();
+    clear_sim.world.merged_attack_scope_active = true;
+    clear_sim
+        .world
+        .pending_use_skill_one_more
+        .entry("hero".into())
+        .or_default()
+        .push(("ControlSkill01".into(), None, false));
+    for target in ["target2", "target3"] {
+        clear_sim.world.get_entity_mut(target).unwrap().current_hp = 0.0;
+    }
+    assert_eq!(clear_sim.advance_strict(5).unwrap(), Advance::SideEnded);
+    assert!(!clear_sim.world.scheduler.continuous_action_hold());
+    assert_eq!(clear_sim.world.scheduler.hold_depth, 0);
+    assert!(!clear_sim.world.merged_attack_scope_active);
+    assert!(clear_sim
+        .world
+        .pending_use_skill_one_more
+        .get("hero")
+        .is_none_or(Vec::is_empty));
+}

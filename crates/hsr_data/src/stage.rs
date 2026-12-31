@@ -2581,12 +2581,6 @@ pub fn compile_monster_ai_json(
     };
     let char_cfg = load_char_config_with_parent(tables, &monster.json_config_path)?;
 
-    let initial_ai_flag = char_cfg
-        .get("CustomValues")
-        .and_then(|c| c.get("AIFlag"))
-        .and_then(Value::as_i64)
-        .unwrap_or(1) as i32;
-
     let mut skill_config = FxHashMap::default();
     if let Some(slist) = char_cfg.get("SkillList").and_then(Value::as_array) {
         for sk_cfg in slist {
@@ -2645,9 +2639,12 @@ pub fn compile_monster_ai_json(
         } else {
             sk.damage_type.is_some()
         };
-        let plain_friend_select = config["UseType"] == "SelectEntity"
-            && config["TargetInfo"] == json!({"TargetType":"FriendSelect"})
-            && config.get("ComplexSkillAI").is_none();
+        let plain_friend_select = is_plain_friend_select_config(config);
+        let avoid_self = config["TargetInfo"]["AvoidSelf"] == true;
+        let friend_select_caster = plain_friend_select
+            && !avoid_self
+            && config["TargetInfo"].get("TargetFilter").is_none()
+            && tinfo == "Caster";
         skills_out.insert(
             sk_key.to_owned(),
             json!({
@@ -2659,11 +2656,11 @@ pub fn compile_monster_ai_json(
                 "skill_target_type": config["TargetInfo"]["TargetType"].as_str().unwrap_or_default(),
                 "allow_enemy_servant": config["TargetInfo"]["AllowEnemyServant"].as_str().unwrap_or_default(),
                 "target_filter": config["TargetInfo"].get("TargetFilter"),
-                "avoid_self": config["TargetInfo"]["AvoidSelf"] == true,
+                "avoid_self": avoid_self,
                 "complex_skill_ai": config.get("ComplexSkillAI"),
                 "verified_hp_shield_ai": verified_hp_shield_ai(tables, config)?,
                 "plain_friend_select": plain_friend_select,
-                "friend_select_caster": plain_friend_select && tinfo == "Caster",
+                "friend_select_caster": friend_select_caster,
                 "is_passive": sk.is_passive,
                 "has_damage": has_dmg,
                 "sp_hit_base": sk.sp_hit_base,
@@ -2678,6 +2675,7 @@ pub fn compile_monster_ai_json(
         }
     }
 
+    let initial_ai_flag = resolve_initial_ai_flag(monster, &char_cfg, &decisions_out);
     let has_one_more = detect_has_one_more(ability_index, monster, &char_cfg);
 
     let payload = json!({
@@ -2688,6 +2686,215 @@ pub fn compile_monster_ai_json(
         "override_ai_skill_sequence": monster.override_ai_skill_sequence,
     });
     Ok(payload.to_string())
+}
+
+fn parse_custom_ai_flag(v: &Value) -> Option<i32> {
+    v.as_i64()
+        .or_else(|| {
+            v.as_f64()
+                .filter(|f| f.is_finite() && f.fract() == 0.0)
+                .map(|f| f as i64)
+        })
+        .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+        .and_then(|n| i32::try_from(n).ok())
+}
+
+fn decision_matches_phase_one(dec: &Value) -> bool {
+    match dec["phase_condition"].as_i64() {
+        None => true,
+        Some(p) => match dec["phase_compare_type"].as_str().unwrap_or("Equal") {
+            "Equal" => p == 1,
+            "GreaterEqual" => 1 >= p,
+            "Greater" => 1 > p,
+            "LessEqual" => 1 <= p,
+            "Less" => 1 < p,
+            _ => false,
+        },
+    }
+}
+
+fn predicate_has_negative_ai_flag(pred: &Value) -> bool {
+    match pred {
+        Value::Object(obj) => {
+            if obj.get("$type").and_then(Value::as_str)
+                == Some("RPG.GameCore.ByCompareDynamicValue")
+                && obj.get("DynamicKey").and_then(|d| {
+                    d.get("Value")
+                        .and_then(Value::as_str)
+                        .or_else(|| d.as_str())
+                }) == Some("AIFlag")
+                && obj
+                    .get("CompareValue")
+                    .and_then(|cv| cv.get("FixedValue"))
+                    .and_then(|fv| fv.get("Value"))
+                    .and_then(Value::as_f64)
+                    .is_some_and(|n| n < 0.0)
+            {
+                return true;
+            }
+            obj.values().any(predicate_has_negative_ai_flag)
+        }
+        Value::Array(arr) => arr.iter().any(predicate_has_negative_ai_flag),
+        _ => false,
+    }
+}
+
+fn resolve_initial_ai_flag(
+    monster: &CompiledMonsterSpec,
+    char_cfg: &Value,
+    decisions: &[Value],
+) -> i32 {
+    if let Some(flag) = monster
+        .custom_values
+        .get("AIFlag")
+        .and_then(parse_custom_ai_flag)
+    {
+        return flag;
+    }
+    if let Some(flag) = char_cfg
+        .get("CustomValues")
+        .and_then(|c| c.get("AIFlag"))
+        .and_then(parse_custom_ai_flag)
+    {
+        return flag;
+    }
+    let has_negative_flag = decisions.iter().any(|dec| {
+        dec["ai_flag_condition"].as_i64().is_some_and(|f| f < 0)
+            || dec["condition_predicates"]
+                .as_array()
+                .is_some_and(|preds| preds.iter().any(predicate_has_negative_ai_flag))
+    });
+    let first_phase_one_requires_zero = decisions
+        .iter()
+        .find(|dec| decision_matches_phase_one(dec))
+        .is_some_and(|dec| dec["ai_flag_condition"].as_i64() == Some(0));
+    if first_phase_one_requires_zero && !has_negative_flag {
+        0
+    } else {
+        1
+    }
+}
+
+fn is_exact_target_alias(spec: &Value, alias: &str) -> bool {
+    spec.as_object().is_some_and(|o| {
+        o.len() == 2
+            && o.get("$type").and_then(Value::as_str) == Some("RPG.GameCore.TargetAlias")
+            && o.get("Alias").and_then(Value::as_str) == Some(alias)
+    })
+}
+
+fn is_non_empty_name_or_value(v: &Value) -> bool {
+    v.as_str().is_some_and(|s| !s.is_empty())
+        || v.as_object().is_some_and(|o| {
+            o.len() == 1
+                && o.get("Value")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+        })
+}
+
+fn is_valid_custom_bool_key(v: &Value) -> bool {
+    v.as_str().is_some_and(|s| !s.is_empty())
+        || v.as_object().is_some_and(|o| {
+            o.len() == 1
+                && (o
+                    .get("Value")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                    || o.get("Hash")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|h| i32::try_from(h).is_ok()))
+        })
+}
+
+fn supported_friend_target_filter_predicate(pred: &Value) -> bool {
+    let Some(obj) = pred.as_object() else {
+        return false;
+    };
+    if !obj
+        .get("TargetType")
+        .is_some_and(|tt| is_exact_target_alias(tt, "ParamEntity"))
+    {
+        return false;
+    }
+    match obj.get("$type").and_then(Value::as_str) {
+        Some("RPG.GameCore.ByIsContainModifier") => {
+            obj.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "$type" | "TargetType" | "ModifierName" | "Inverse"
+                )
+            }) && obj
+                .get("ModifierName")
+                .is_some_and(is_non_empty_name_or_value)
+                && obj.get("Inverse").is_none_or(Value::is_boolean)
+        }
+        Some("RPG.GameCore.ByCheckCustomValueBool") => {
+            obj.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "$type" | "TargetType" | "Key" | "ExpectedValue" | "Inverse"
+                )
+            }) && obj.get("Key").is_some_and(is_valid_custom_bool_key)
+                && obj.get("ExpectedValue").is_none_or(Value::is_boolean)
+                && obj.get("Inverse").is_none_or(Value::is_boolean)
+        }
+        _ => false,
+    }
+}
+
+// Only the verified deterministic FriendSelect TargetFilter ASTs; the runtime
+// target resolver is permissive on unknown suffixes, steps, and predicates.
+fn supported_friend_target_filter(spec: &Value) -> bool {
+    if is_exact_target_alias(spec, "Caster") {
+        return true;
+    }
+    let Some(obj) = spec.as_object() else {
+        return false;
+    };
+    if obj.len() != 2
+        || obj.get("$type").and_then(Value::as_str) != Some("RPG.GameCore.TargetSequence")
+    {
+        return false;
+    }
+    let Some(steps) = obj.get("Sequence").and_then(Value::as_array) else {
+        return false;
+    };
+    let [step0, step1] = steps.as_slice() else {
+        return false;
+    };
+    is_exact_target_alias(step0, "AllDarkTeam")
+        && step1.as_object().is_some_and(|o| {
+            o.len() == 2
+                && o.get("$type").and_then(Value::as_str) == Some("RPG.GameCore.TargetFilter")
+                && o.get("Predicate")
+                    .is_some_and(supported_friend_target_filter_predicate)
+        })
+}
+
+fn is_plain_friend_select_config(config: &Value) -> bool {
+    if config["UseType"] != "SelectEntity"
+        || config.get("UsableConditions").is_some()
+        || config.get("ComplexSkillAI").is_some()
+        || config.get("ComplexSkillAIPreCheck").is_some()
+    {
+        return false;
+    }
+    let Some(ti) = config["TargetInfo"].as_object() else {
+        return false;
+    };
+    ti.get("TargetType").and_then(Value::as_str) == Some("FriendSelect")
+        && ti.keys().all(|k| {
+            matches!(
+                k.as_str(),
+                "TargetType" | "AvoidSelf" | "TargetFilter" | "IsDynamicTarget"
+            )
+        })
+        && ti.get("AvoidSelf").is_none_or(Value::is_boolean)
+        && ti.get("IsDynamicTarget").is_none_or(Value::is_boolean)
+        && ti
+            .get("TargetFilter")
+            .is_none_or(supported_friend_target_filter)
 }
 
 fn ability_has_damage(
@@ -2954,7 +3161,7 @@ fn walk_ai_decision(node: &Value, inherited_axes: &[Value], out: &mut Vec<Value>
         "phase_condition": phase_conds.first().map(|p| p.1),
         "phase_compare_type": phase_conds.first().map(|p| p.0.as_str()).unwrap_or("Equal"),
         "ai_flag_condition": flag_conds.first().copied(),
-        "next_ai_flag": next_flags.last().copied(),
+        "next_ai_flag": next_flags.last().copied().flatten(),
         "use_skills": use_skills,
         "condition_predicates": cond_preds,
         "root_task": root_task,
@@ -2963,10 +3170,102 @@ fn walk_ai_decision(node: &Value, inherited_axes: &[Value], out: &mut Vec<Value>
     }));
 }
 
+fn is_ai_flag_dynamic_key(obj: &Map<String, Value>) -> bool {
+    let Some(dk) = obj.get("DynamicKey").or_else(|| obj.get("Key")) else {
+        return false;
+    };
+    let h_aiflag = dotnet_hash("AIFlag");
+    match dk {
+        Value::Number(n) => n.as_i64().map(|x| x as i32) == Some(h_aiflag),
+        Value::String(s) => s == "AIFlag",
+        Value::Object(m) => {
+            if let Some(h) = m.get("Hash").and_then(Value::as_i64) {
+                return h as i32 == h_aiflag;
+            }
+            let name = m
+                .get("Value")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    m.get("RawString")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                });
+            name == Some("AIFlag")
+        }
+        _ => false,
+    }
+}
+
+fn writes_caster_entity_dynamic(obj: &Map<String, Value>) -> bool {
+    let target_ok = obj.get("TargetType").is_none_or(|tt| {
+        tt.get("Alias").and_then(Value::as_str) == Some("Caster")
+            && tt
+                .get("$type")
+                .is_none_or(|ty| ty == "RPG.GameCore.TargetAlias")
+    });
+    let scope_ok = obj
+        .get("ContextScope")
+        .and_then(Value::as_str)
+        .is_none_or(|s| matches!(s, "" | "TargetEntity" | "ContextCaster" | "ContextOwner"));
+    target_ok && scope_ok
+}
+
+fn extract_static_dynamic_flag_value(obj: &Map<String, Value>) -> Option<i32> {
+    let to_i32 = |f: f64| {
+        f.is_finite()
+            .then(|| f.round() as i64)
+            .and_then(|n| i32::try_from(n).ok())
+    };
+    // HSR omits default ResetValue=0 on DefineDynamicValue (and vm/executor.rs defaults
+    // omitted Value/ResetValue to 0.0 for both DefineDynamicValue and SetDynamicValue).
+    let Some(val_spec) = obj.get("Value").or_else(|| obj.get("ResetValue")) else {
+        return Some(0);
+    };
+    match val_spec {
+        Value::Null => Some(0),
+        Value::Number(n) => n.as_f64().and_then(to_i32),
+        Value::Bool(b) => Some(i32::from(*b)),
+        Value::String(s) => s.parse::<f64>().ok().and_then(to_i32),
+        Value::Object(vs) => {
+            if vs
+                .get("IsDynamic")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return None;
+            }
+            if let Some(fv) = vs.get("FixedValue") {
+                return match fv {
+                    Value::Null => Some(0),
+                    Value::Number(n) => n.as_f64().and_then(to_i32),
+                    Value::Object(fv_obj) => match fv_obj.get("Value") {
+                        None | Some(Value::Null) => Some(0),
+                        Some(v) => v.as_f64().and_then(to_i32),
+                    },
+                    _ => None,
+                };
+            }
+            if let Some(v) = vs.get("Value") {
+                return match v {
+                    Value::Null => Some(0),
+                    Value::Number(n) => n.as_f64().and_then(to_i32),
+                    _ => None,
+                };
+            }
+            if vs.contains_key("PostfixExpr") || vs.contains_key("DynamicKey") {
+                return None;
+            }
+            Some(0)
+        }
+        _ => None,
+    }
+}
+
 fn extract_use_skills_and_flag(
     node: &Value,
     use_skills: &mut Vec<String>,
-    next_flags: &mut Vec<i64>,
+    next_flags: &mut Vec<Option<i32>>,
 ) {
     match node {
         Value::Array(arr) => {
@@ -2986,23 +3285,10 @@ fn extract_use_skills_and_flag(
             } else if matches!(
                 t,
                 "RPG.GameCore.DefineDynamicValue" | "RPG.GameCore.SetDynamicValue"
-            ) {
-                let dk_name = obj
-                    .get("DynamicKey")
-                    .and_then(|d| d.get("Value").and_then(Value::as_str).or_else(|| d.as_str()))
-                    .unwrap_or("");
-                if dk_name == "AIFlag" || dk_name.ends_with("_AIFlag") {
-                    let val_spec = obj.get("ResetValue").or_else(|| obj.get("Value"));
-                    if let Some(vs) = val_spec.and_then(Value::as_object) {
-                        if !vs.get("IsDynamic").and_then(Value::as_bool).unwrap_or(false) {
-                            if let Some(fv) = vs.get("FixedValue") {
-                                if let Some(n) = fv.get("Value").and_then(Value::as_f64) {
-                                    next_flags.push(n.round() as i64);
-                                }
-                            }
-                        }
-                    }
-                }
+            ) && is_ai_flag_dynamic_key(obj)
+                && writes_caster_entity_dynamic(obj)
+            {
+                next_flags.push(extract_static_dynamic_flag_value(obj));
             }
             for (k, v) in obj {
                 if k != "$type" {
@@ -3110,8 +3396,8 @@ pub fn collect_monster_blueprint_extras(
         .and_then(|d| d.get("Floats"))
         .and_then(Value::as_object)
     {
+        let cvals = char_cfg.get("CustomValues").and_then(Value::as_object);
         if monster.max_phase > 1 {
-            let cvals = char_cfg.get("CustomValues").and_then(Value::as_object);
             for pf in [
                 "ChangePhase",
                 "InsertCheck",
@@ -3123,6 +3409,16 @@ pub fn collect_monster_blueprint_extras(
                 if floats.contains_key(&h_pf.to_string()) && !has_cv {
                     init_dyns.entry(h_pf).or_insert(1.0);
                 }
+            }
+        }
+        for key in ["Phase_Flag", "AIFlag_IF"] {
+            let h = dotnet_hash(key);
+            let h_str = h.to_string();
+            let has_cv = cvals.is_some_and(|c| c.contains_key(key))
+                || monster.custom_values.contains_key(key)
+                || monster.custom_values.contains_key(&h_str);
+            if floats.contains_key(&h_str) && !has_cv {
+                init_dyns.entry(h).or_insert(1.0);
             }
         }
         for (h_str, entry) in floats {
@@ -3160,6 +3456,9 @@ pub fn collect_monster_blueprint_extras(
             .or_insert(sid as f64);
         init_dyns
             .entry(dotnet_hash(&format!("_SummonID{one_based:02}")))
+            .or_insert(sid as f64);
+        init_dyns
+            .entry(dotnet_hash(&format!("SummonEliteID_{one_based}")))
             .or_insert(sid as f64);
     }
 
@@ -3485,5 +3784,1006 @@ mod tests {
                 .any(|a| a == "Monster_W4_IronTombCorePart_00_PassiveSkill02_Insert"),
             "active Skill named PassiveSkill02 must not auto-start: {part_passives:?}"
         );
+    }
+
+    #[test]
+    fn friend_select_target_info_whitelist_and_fail_closed() {
+        let filter_seq = json!({
+            "$type": "RPG.GameCore.TargetSequence",
+            "Sequence": [
+                {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllDarkTeam"},
+                {
+                    "$type": "RPG.GameCore.TargetFilter",
+                    "Predicate": {
+                        "$type": "RPG.GameCore.ByIsContainModifier",
+                        "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "ParamEntity"},
+                        "ModifierName": {"Value": "Test_Boss_Passive"}
+                    }
+                }
+            ]
+        });
+        let filter_custom_bool = json!({
+            "$type": "RPG.GameCore.TargetSequence",
+            "Sequence": [
+                {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllDarkTeam"},
+                {
+                    "$type": "RPG.GameCore.TargetFilter",
+                    "Predicate": {
+                        "$type": "RPG.GameCore.ByCheckCustomValueBool",
+                        "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "ParamEntity"},
+                        "Key": {"Hash": -635409194}
+                    }
+                }
+            ]
+        });
+        let filter_caster = json!({"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"});
+
+        // All 4 supported monster FriendSelect TargetInfo shapes pass.
+        for cfg in [
+            json!({"UseType": "SelectEntity", "TargetInfo": {"TargetType": "FriendSelect"}}),
+            json!({"UseType": "SelectEntity", "TargetInfo": {"TargetType": "FriendSelect", "AvoidSelf": true}}),
+            json!({"UseType": "SelectEntity", "TargetInfo": {"TargetType": "FriendSelect", "AvoidSelf": false}}),
+            json!({"UseType": "SelectEntity", "TargetInfo": {"TargetType": "FriendSelect", "IsDynamicTarget": true}}),
+            json!({"UseType": "SelectEntity", "TargetInfo": {"TargetType": "FriendSelect", "TargetFilter": filter_seq}}),
+            json!({"UseType": "SelectEntity", "TargetInfo": {"TargetType": "FriendSelect", "TargetFilter": filter_custom_bool}}),
+            json!({"UseType": "SelectEntity", "TargetInfo": {"TargetType": "FriendSelect", "TargetFilter": filter_caster}}),
+            json!({"UseType": "SelectEntity", "TargetInfo": {"TargetType": "FriendSelect", "AvoidSelf": true, "IsDynamicTarget": true, "TargetFilter": filter_seq}}),
+        ] {
+            assert!(
+                is_plain_friend_select_config(&cfg),
+                "expected valid FriendSelect config to pass: {cfg}"
+            );
+        }
+
+        // Unknown keys, wrong value types, unverified TargetFilter ASTs, ComplexSkillAI,
+        // ComplexSkillAIPreCheck, UsableConditions (including null), and non-SelectEntity fail closed.
+        let with_filter = |f: Value| json!({"UseType": "SelectEntity", "TargetInfo": {"TargetType": "FriendSelect", "TargetFilter": f}});
+        for bad in [
+            json!({"UseType": "SelectEntity", "TargetInfo": {"TargetType": "FriendSelect", "UnknownRule": true}}),
+            json!({"UseType": "SelectEntity", "TargetInfo": {"TargetType": "FriendSelect", "AllowFriendServant": "Forbidden"}}),
+            json!({"UseType": "SelectEntity", "TargetInfo": {"TargetType": "FriendSelect", "AliveState": "AliveOrLimbo"}}),
+            json!({"UseType": "SelectEntity", "TargetInfo": {"TargetType": "FriendSelect", "AvoidSelf": "true"}}),
+            json!({"UseType": "SelectEntity", "TargetInfo": {"TargetType": "FriendSelect", "IsDynamicTarget": 1}}),
+            with_filter(json!("Caster")),
+            with_filter(json!({})),
+            with_filter(json!({"$type": "RPG.GameCore.UnknownTargetType"})),
+            with_filter(
+                json!({"$type": "RPG.GameCore.TargetAlias", "Alias": "AllDarkTeam.UnknownSuffix"}),
+            ),
+            with_filter(json!({"$type": "RPG.GameCore.TargetAlias", "Alias": "RandomEnemy"})),
+            with_filter(
+                json!({"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster", "Extra": true}),
+            ),
+            with_filter(json!({"$type": "RPG.GameCore.TargetSequence", "Sequence": [
+                {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllDarkTeam"},
+                {"$type": "RPG.GameCore.TargetShuffle"}
+            ]})),
+            with_filter(json!({"$type": "RPG.GameCore.TargetSequence", "Sequence": [
+                {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllDarkTeam.UnknownSuffix"},
+                {"$type": "RPG.GameCore.TargetFilter", "Predicate": {
+                    "$type": "RPG.GameCore.ByIsContainModifier",
+                    "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "ParamEntity"},
+                    "ModifierName": {"Value": "Test_Boss_Passive"}
+                }}
+            ]})),
+            with_filter(json!({"$type": "RPG.GameCore.TargetSequence", "Sequence": [
+                {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllDarkTeam"},
+                {"$type": "RPG.GameCore.TargetFilter", "Predicate": {
+                    "$type": "RPG.GameCore.ByRandomChance",
+                    "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "ParamEntity"},
+                    "Chance": 0.5
+                }}
+            ]})),
+            with_filter(json!({"$type": "RPG.GameCore.TargetSequence", "Sequence": [
+                {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllDarkTeam"},
+                {"$type": "RPG.GameCore.TargetFilter", "Predicate": {
+                    "$type": "RPG.GameCore.ByUnknownPredicate",
+                    "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "ParamEntity"}
+                }}
+            ]})),
+            with_filter(json!({"$type": "RPG.GameCore.TargetSequence", "Sequence": [
+                {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllDarkTeam"},
+                {"$type": "RPG.GameCore.TargetFilter", "Predicate": {
+                    "$type": "RPG.GameCore.ByIsContainModifier",
+                    "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "ParamEntity"},
+                    "ModifierName": {"Value": "Test_Boss_Passive"},
+                    "ExtraField": true
+                }}
+            ]})),
+            with_filter(json!({"$type": "RPG.GameCore.TargetSequence", "Sequence": [
+                {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllDarkTeam"},
+                {"$type": "RPG.GameCore.TargetFilter", "Predicate": {
+                    "$type": "RPG.GameCore.ByIsContainModifier",
+                    "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+                    "ModifierName": {"Value": "Test_Boss_Passive"}
+                }}
+            ]})),
+            with_filter(json!({"$type": "RPG.GameCore.TargetSequence", "Sequence": [
+                {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllDarkTeam"},
+                {"$type": "RPG.GameCore.TargetFilter", "Predicate": {
+                    "$type": "RPG.GameCore.ByCheckCustomValueBool",
+                    "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "ParamEntity"},
+                    "Key": {"Hash": 3000000000i64}
+                }}
+            ]})),
+            with_filter(json!({"$type": "RPG.GameCore.TargetSequence", "Sequence": [
+                {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllDarkTeam"},
+                {"$type": "RPG.GameCore.TargetFilter", "Predicate": {
+                    "$type": "RPG.GameCore.ByIsContainModifier",
+                    "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "ParamEntity"},
+                    "ModifierName": {"Value": "Test_Boss_Passive"}
+                }},
+                {"$type": "RPG.GameCore.TargetTake", "Count": {"IsDynamic": false, "FixedValue": {"Value": 1}}}
+            ]})),
+            json!({"UseType": "SelectEntity", "TargetInfo": {"TargetType": "FriendSelect"}, "ComplexSkillAI": {"Groups": []}}),
+            json!({"UseType": "SelectEntity", "TargetInfo": {"TargetType": "FriendSelect"}, "ComplexSkillAI": null}),
+            json!({"UseType": "SelectEntity", "TargetInfo": {"TargetType": "FriendSelect"}, "ComplexSkillAIPreCheck": {}}),
+            json!({"UseType": "SelectEntity", "TargetInfo": {"TargetType": "FriendSelect"}, "UsableConditions": []}),
+            json!({"UseType": "SelectEntity", "TargetInfo": {"TargetType": "FriendSelect"}, "UsableConditions": null}),
+            json!({"UseType": "Passive", "TargetInfo": {"TargetType": "FriendSelect"}}),
+            json!({"TargetInfo": {"TargetType": "FriendSelect"}}),
+            json!({"UseType": "SelectEntity", "TargetInfo": {"TargetType": "EnemySelect"}}),
+            json!({"UseType": "SelectEntity", "TargetInfo": {"TargetType": "AllTeamMember"}}),
+        ] {
+            assert!(
+                !is_plain_friend_select_config(&bad),
+                "expected unsupported FriendSelect config to fail closed: {bad}"
+            );
+        }
+
+        // End-to-end compile_monster_ai_json check via in-memory store.
+        let mut store = crate::MemoryDataStore::new();
+        store.insert_json(
+            "Config/ConfigAI/Test_FriendSelect_AI.json",
+            json!({"DecisionList": []}),
+        );
+        store.insert_json(
+            "Config/ConfigCharacter/Monster/Test_FriendSelect_Config.json",
+            json!({
+                "SkillList": [
+                    {
+                        "Name": "Skill01",
+                        "UseType": "SelectEntity",
+                        "TargetInfo": {"TargetType": "FriendSelect", "TargetFilter": filter_seq},
+                        "EntryAbility": "Test_Skill01"
+                    },
+                    {
+                        "Name": "Skill02",
+                        "UseType": "SelectEntity",
+                        "TargetInfo": {"TargetType": "FriendSelect", "AvoidSelf": true},
+                        "EntryAbility": "Test_Skill02"
+                    },
+                    {
+                        "Name": "Skill03",
+                        "UseType": "SelectEntity",
+                        "TargetInfo": {"TargetType": "FriendSelect", "IsDynamicTarget": true},
+                        "EntryAbility": "Test_Skill03"
+                    },
+                    {
+                        "Name": "Skill04",
+                        "UseType": "SelectEntity",
+                        "TargetInfo": {"TargetType": "FriendSelect", "UnknownRule": true},
+                        "EntryAbility": "Test_Skill04"
+                    },
+                    {
+                        "Name": "Skill05",
+                        "UseType": "SelectEntity",
+                        "TargetInfo": {"TargetType": "FriendSelect"},
+                        "ComplexSkillAI": {"Groups": []},
+                        "EntryAbility": "Test_Skill05"
+                    },
+                    {
+                        "Name": "Skill06",
+                        "UseType": "SelectEntity",
+                        "TargetInfo": {"TargetType": "FriendSelect", "AvoidSelf": true},
+                        "EntryAbility": "Test_Skill03"
+                    },
+                    {
+                        "Name": "Skill07",
+                        "UseType": "SelectEntity",
+                        "TargetInfo": {"TargetType": "FriendSelect", "TargetFilter": filter_seq},
+                        "EntryAbility": "Test_Skill03"
+                    }
+                ]
+            }),
+        );
+        let mut tables = ExcelTables::from_memory(store);
+        let mut index = AbilityIndex::default();
+        index.ingest_json_value(
+            "test_abilities.json",
+            &json!({
+                "AbilityList": [
+                    {"Name": "Test_Skill01", "TargetInfo": {"TargetType": "SkillTargetEntityList"}},
+                    {"Name": "Test_Skill02", "TargetInfo": {"TargetType": "SkillTargetEntityList"}},
+                    {"Name": "Test_Skill03", "TargetInfo": {"TargetType": "Caster"}},
+                    {"Name": "Test_Skill04", "TargetInfo": {"TargetType": "Caster"}},
+                    {"Name": "Test_Skill05", "TargetInfo": {"TargetType": "SkillTargetEntityList"}}
+                ]
+            }),
+        );
+        let mut monster = CompiledMonsterSpec {
+            monster_id: 9999001,
+            monster_template_id: 9999001,
+            name: "TestFriendSelect".into(),
+            rank: "Minion".into(),
+            level: 80,
+            hard_level_group: 1,
+            elite_group: 1,
+            initial_delay_ratio: 1.0,
+            initial_distance: 10000.0,
+            stance_count: 1,
+            hp: 1000.0,
+            raw_hp: 1000.0,
+            atk: 100.0,
+            def_: 200.0,
+            speed: 100.0,
+            toughness: 30.0,
+            status_probability: 0.0,
+            status_resistance: 0.0,
+            weaknesses: Vec::new(),
+            damage_res: FxHashMap::default(),
+            debuff_resist: FxHashMap::default(),
+            max_phase: 1,
+            phases: Vec::new(),
+            skills: FxHashMap::default(),
+            skills_by_key: FxHashMap::default(),
+            summon_ids: Vec::new(),
+            custom_values: FxHashMap::default(),
+            json_config_path: "Config/ConfigCharacter/Monster/Test_FriendSelect_Config.json".into(),
+            ai_path: "Config/ConfigAI/Test_FriendSelect_AI.json".into(),
+            ability_list: Vec::new(),
+            battle_events: Vec::new(),
+            custom_value_tags: Vec::new(),
+            override_ai_skill_sequence: Vec::new(),
+        };
+        for (i, key) in [
+            "Skill01", "Skill02", "Skill03", "Skill04", "Skill05", "Skill06", "Skill07",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            monster.skills_by_key.insert(
+                key.into(),
+                CompiledMonsterSkillSpec {
+                    skill_id: 99990010 + i as i64,
+                    trigger_key: key.into(),
+                    damage_type: None,
+                    attack_type: None,
+                    sp_hit_base: 0.0,
+                    base_params: Vec::new(),
+                    effective_params: Vec::new(),
+                    is_passive: false,
+                    is_blast: false,
+                    is_aoe: false,
+                    hit_count: 1,
+                    delay_ratio: 1.0,
+                    target_type: None,
+                },
+            );
+        }
+        let compiled = compile_monster_ai_json(&mut tables, &index, &monster).unwrap();
+        let compiled: Value = serde_json::from_str(&compiled).unwrap();
+        let rows = &compiled["skills_by_key"];
+        assert_eq!(rows["Skill01"]["plain_friend_select"], true);
+        assert_eq!(rows["Skill01"]["friend_select_caster"], false);
+        assert_eq!(rows["Skill01"]["target_filter"], filter_seq);
+        assert_eq!(rows["Skill02"]["plain_friend_select"], true);
+        assert_eq!(rows["Skill02"]["avoid_self"], true);
+        assert_eq!(rows["Skill03"]["plain_friend_select"], true);
+        assert_eq!(rows["Skill03"]["friend_select_caster"], true);
+        assert_eq!(rows["Skill04"]["plain_friend_select"], false);
+        assert_eq!(rows["Skill04"]["friend_select_caster"], false);
+        assert_eq!(rows["Skill05"]["plain_friend_select"], false);
+        assert_eq!(rows["Skill05"]["friend_select_caster"], false);
+        // AvoidSelf: true or TargetFilter with Caster EntryAbility must NOT emit friend_select_caster: true.
+        assert_eq!(rows["Skill06"]["plain_friend_select"], true);
+        assert_eq!(rows["Skill06"]["avoid_self"], true);
+        assert_eq!(rows["Skill06"]["friend_select_caster"], false);
+        assert_eq!(rows["Skill07"]["plain_friend_select"], true);
+        assert_eq!(rows["Skill07"]["friend_select_caster"], false);
+    }
+
+    #[test]
+    #[ignore = "requires fixed 4.8.0 tables from prepare-axis480.sh"]
+    fn ripper_part_and_xuanlu_twig_friend_select_compile_with_filters() {
+        let root = std::env::var_os("HSR_AXIS_DATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tbg-480")
+            });
+        let mut tables = ExcelTables::new(root);
+        let mut index = AbilityIndex::default();
+        for path in [
+            "Config/ConfigAbility/Monster/Monster_W5_RipperPart_00_Ability.json",
+            "Config/ConfigAbility/Monster/Monster_W2_Xuanlu_02_Ability.json",
+        ] {
+            index.ingest_json_value(path, tables.read_rel_json(path).unwrap());
+        }
+
+        // Stage 30506021 Wave 3 summon 5022010 (RipperPart Skill01: TargetFilter on Ripper passive)
+        let stage_ripper = load_stage(&mut tables, &index, 30506021).unwrap();
+        let ripper_part = stage_ripper
+            .summon_monsters
+            .get(&5022010)
+            .expect("missing RipperPart summon 5022010 in stage 30506021");
+        let ai_ripper: Value = serde_json::from_str(
+            &compile_monster_ai_json(&mut tables, &index, ripper_part).unwrap(),
+        )
+        .unwrap();
+        let rp_s1 = &ai_ripper["skills_by_key"]["Skill01"];
+        assert_eq!(rp_s1["skill_target_type"], "FriendSelect");
+        assert_eq!(rp_s1["plain_friend_select"], true);
+        assert_eq!(rp_s1["friend_select_caster"], false);
+        assert_eq!(
+            rp_s1["target_filter"]["Sequence"][1]["Predicate"]["ModifierName"]["Value"],
+            "Monster_W5_Ripper_00_Passive"
+        );
+
+        // Stage 420502 summon 202208202 (Xuanlu Twig Skill02 TargetFilter=Caster, Skill01 TargetFilter=Xuanlu tag)
+        let stage_xuanlu = load_stage(&mut tables, &index, 420502).unwrap();
+        let twig = stage_xuanlu
+            .summon_monsters
+            .get(&202208202)
+            .expect("missing Xuanlu twig summon 202208202 in stage 420502");
+        let ai_twig: Value =
+            serde_json::from_str(&compile_monster_ai_json(&mut tables, &index, twig).unwrap())
+                .unwrap();
+        let twig_s2 = &ai_twig["skills_by_key"]["Skill02"];
+        assert_eq!(twig_s2["skill_target_type"], "FriendSelect");
+        assert_eq!(twig_s2["plain_friend_select"], true);
+        assert_eq!(twig_s2["friend_select_caster"], false);
+        assert_eq!(
+            twig_s2["target_filter"],
+            json!({"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"})
+        );
+        let twig_s1 = &ai_twig["skills_by_key"]["Skill01"];
+        assert_eq!(twig_s1["skill_target_type"], "FriendSelect");
+        assert_eq!(twig_s1["plain_friend_select"], true);
+        assert_eq!(
+            twig_s1["target_filter"]["Sequence"][1]["Predicate"]["Key"]["Hash"],
+            -635409194
+        );
+    }
+
+    #[test]
+    fn synthetic_initial_ai_flag_phase_flag_ai_flag_if_and_summon_elite_seeding() {
+        let eq_flag = |flag: i64| {
+            json!({
+                "$type": "RPG.GameCore.ByCompareDynamicValue",
+                "DynamicKey": {"Value": "AIFlag"},
+                "ContextScope": "TargetEntity",
+                "CompareType": "Equal",
+                "CompareValue": {"IsDynamic": false, "FixedValue": {"Value": flag}}
+            })
+        };
+        let eq_phase = |phase: i64| {
+            json!({
+                "$type": "RPG.GameCore.ByCompareMonsterPhase",
+                "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+                "CompareType": "Equal",
+                "CompareValue": {"IsDynamic": false, "FixedValue": {"Value": phase}}
+            })
+        };
+        let decision = |name: &str, phase: Option<i64>, flag: i64| {
+            let mut preds = vec![eq_flag(flag)];
+            if let Some(p) = phase {
+                preds.push(eq_phase(p));
+            }
+            json!({
+                "$type": "RPG.GameCore.AIDecisionConfig",
+                "DecisionName": name,
+                "RootTask": {"TaskList": []},
+                "ConsiderAxisList": [{
+                    "$type": "RPG.GameCore.CheckPredicateAxis",
+                    "Predicate": {
+                        "$type": "RPG.GameCore.ByAnd",
+                        "PredicateList": preds
+                    }
+                }]
+            })
+        };
+
+        let h_phase_flag = dotnet_hash("Phase_Flag");
+        let h_ai_flag_if = dotnet_hash("AIFlag_IF");
+        let mut store = crate::MemoryDataStore::new();
+        // AI 1: Huanlong-like — first Phase-1 decision requires AIFlag == 0, no negative flags.
+        store.insert_json(
+            "Config/ConfigAI/Test_ZeroFirst_AI.json",
+            json!({"DecisionList": [
+                decision("Phase2Only", Some(2), 1),
+                decision("Decision00", Some(1), 0),
+                decision("Decision01", Some(1), 1)
+            ]}),
+        );
+        // AI 2: Vtuber-like — has AIFlag == 0 later and negative AIFlag == -1.
+        store.insert_json(
+            "Config/ConfigAI/Test_VtuberLike_AI.json",
+            json!({"DecisionList": [
+                decision("DecA", Some(1), 2),
+                decision("DecB", Some(1), 1),
+                decision("DecNeg", Some(1), -1),
+                decision("DecZero", Some(1), 0)
+            ]}),
+        );
+        // AI 3: first Phase-1 decision checks 0, but another decision checks negative AIFlag in ByAny.
+        store.insert_json(
+            "Config/ConfigAI/Test_ZeroWithNeg_AI.json",
+            json!({"DecisionList": [
+                decision("Decision00", Some(1), 0),
+                {
+                    "$type": "RPG.GameCore.AIDecisionConfig",
+                    "DecisionName": "NegAny",
+                    "RootTask": {"TaskList": []},
+                    "ConsiderAxisList": [{
+                        "$type": "RPG.GameCore.CheckPredicateAxis",
+                        "Predicate": {
+                            "$type": "RPG.GameCore.ByAny",
+                            "PredicateList": [eq_flag(-1), eq_flag(2)]
+                        }
+                    }]
+                }
+            ]}),
+        );
+        // AI 4: Phase-2-only AIFlag == 0 before Phase-1 AIFlag == 1.
+        store.insert_json(
+            "Config/ConfigAI/Test_Phase2Zero_AI.json",
+            json!({"DecisionList": [
+                decision("P2Zero", Some(2), 0),
+                decision("P1One", Some(1), 1)
+            ]}),
+        );
+        store.insert_json(
+            "Config/ConfigCharacter/Monster/Test_NoCv_Config.json",
+            json!({
+                "DynamicValues": {
+                    "Floats": {
+                        h_phase_flag.to_string(): {"ReadInfo": {"Type": "None", "Index": 0}},
+                        h_ai_flag_if.to_string(): {"ReadInfo": {"Type": "None", "Index": 0}}
+                    }
+                }
+            }),
+        );
+        store.insert_json(
+            "Config/ConfigCharacter/Monster/Test_ExplicitCv_Config.json",
+            json!({
+                "CustomValues": {
+                    "AIFlag": 1,
+                    "Phase_Flag": 0,
+                    "AIFlag_IF": 2,
+                    "SummonEliteID_2": 7777
+                },
+                "DynamicValues": {
+                    "Floats": {
+                        h_phase_flag.to_string(): {"ReadInfo": {"Type": "None", "Index": 0}},
+                        h_ai_flag_if.to_string(): {"ReadInfo": {"Type": "None", "Index": 0}}
+                    }
+                }
+            }),
+        );
+        store.insert_json(
+            "Config/ConfigCharacter/Monster/Test_EmptyFloats_Config.json",
+            json!({"DynamicValues": {"Floats": {}}}),
+        );
+
+        let mut tables = ExcelTables::from_memory(store);
+        let index = AbilityIndex::default();
+        let make_monster = |cfg_path: &str, ai_path: &str| CompiledMonsterSpec {
+            monster_id: 9999100,
+            monster_template_id: 9999100,
+            name: "TestInit".into(),
+            rank: "Elite".into(),
+            level: 80,
+            hard_level_group: 1,
+            elite_group: 1,
+            initial_delay_ratio: 1.0,
+            initial_distance: 10000.0,
+            stance_count: 1,
+            hp: 1000.0,
+            raw_hp: 1000.0,
+            atk: 100.0,
+            def_: 200.0,
+            speed: 100.0,
+            toughness: 30.0,
+            status_probability: 0.0,
+            status_resistance: 0.0,
+            weaknesses: Vec::new(),
+            damage_res: FxHashMap::default(),
+            debuff_resist: FxHashMap::default(),
+            max_phase: 1,
+            phases: Vec::new(),
+            skills: FxHashMap::default(),
+            skills_by_key: FxHashMap::default(),
+            summon_ids: Vec::new(),
+            custom_values: FxHashMap::default(),
+            json_config_path: cfg_path.into(),
+            ai_path: ai_path.into(),
+            ability_list: Vec::new(),
+            battle_events: Vec::new(),
+            custom_value_tags: Vec::new(),
+            override_ai_skill_sequence: Vec::new(),
+        };
+
+        let ai_flag_of = |tables: &mut ExcelTables, m: &CompiledMonsterSpec| -> i64 {
+            let compiled: Value =
+                serde_json::from_str(&compile_monster_ai_json(tables, &index, m).unwrap()).unwrap();
+            compiled["initial_ai_flag"].as_i64().unwrap()
+        };
+
+        // 1. initial_ai_flag inference and precedence
+        let m_zero = make_monster(
+            "Config/ConfigCharacter/Monster/Test_NoCv_Config.json",
+            "Config/ConfigAI/Test_ZeroFirst_AI.json",
+        );
+        assert_eq!(ai_flag_of(&mut tables, &m_zero), 0);
+
+        let m_vtuber = make_monster(
+            "Config/ConfigCharacter/Monster/Test_NoCv_Config.json",
+            "Config/ConfigAI/Test_VtuberLike_AI.json",
+        );
+        assert_eq!(ai_flag_of(&mut tables, &m_vtuber), 1);
+
+        let m_zero_neg = make_monster(
+            "Config/ConfigCharacter/Monster/Test_NoCv_Config.json",
+            "Config/ConfigAI/Test_ZeroWithNeg_AI.json",
+        );
+        assert_eq!(ai_flag_of(&mut tables, &m_zero_neg), 1);
+
+        let m_p2_zero = make_monster(
+            "Config/ConfigCharacter/Monster/Test_NoCv_Config.json",
+            "Config/ConfigAI/Test_Phase2Zero_AI.json",
+        );
+        assert_eq!(ai_flag_of(&mut tables, &m_p2_zero), 1);
+
+        let mut m_override = make_monster(
+            "Config/ConfigCharacter/Monster/Test_ExplicitCv_Config.json",
+            "Config/ConfigAI/Test_ZeroFirst_AI.json",
+        );
+        // char_cfg CustomValues.AIFlag = 1 wins over inferred 0
+        assert_eq!(ai_flag_of(&mut tables, &m_override), 1);
+        // monster.custom_values.AIFlag = 3 wins over char_cfg CustomValues.AIFlag = 1
+        m_override.custom_values.insert("AIFlag".into(), json!(3));
+        assert_eq!(ai_flag_of(&mut tables, &m_override), 3);
+        // float representation (e.g. from MonsterConfig.DynamicValues) is also honored
+        m_override.custom_values.insert("AIFlag".into(), json!(0.0));
+        assert_eq!(ai_flag_of(&mut tables, &m_override), 0);
+
+        // 2. Phase_Flag, AIFlag_IF, and SummonEliteID_{1..N} seeding
+        let mut m_seed = m_zero.clone();
+        m_seed.summon_ids = vec![800302201, 800301201, 300301401, 301301201];
+        let (_, _, dyns) = collect_monster_blueprint_extras(&mut tables, &m_seed).unwrap();
+        assert_eq!(dyns.get(&h_phase_flag), Some(&1.0));
+        assert_eq!(dyns.get(&h_ai_flag_if), Some(&1.0));
+        assert_eq!(
+            dyns.get(&dotnet_hash("SummonEliteID_1")),
+            Some(&800302201.0)
+        );
+        assert_eq!(
+            dyns.get(&dotnet_hash("SummonEliteID_2")),
+            Some(&800301201.0)
+        );
+        assert_eq!(
+            dyns.get(&dotnet_hash("SummonEliteID_3")),
+            Some(&300301401.0)
+        );
+        assert_eq!(
+            dyns.get(&dotnet_hash("SummonEliteID_4")),
+            Some(&301301201.0)
+        );
+
+        // Explicit char_cfg and monster CustomValues must NOT be overwritten
+        let mut m_explicit = make_monster(
+            "Config/ConfigCharacter/Monster/Test_ExplicitCv_Config.json",
+            "Config/ConfigAI/Test_ZeroFirst_AI.json",
+        );
+        m_explicit.summon_ids = vec![800302201, 800301201];
+        let (_, _, dyns_cv) = collect_monster_blueprint_extras(&mut tables, &m_explicit).unwrap();
+        assert_eq!(dyns_cv.get(&h_phase_flag), Some(&0.0));
+        assert_eq!(dyns_cv.get(&h_ai_flag_if), Some(&2.0));
+        assert_eq!(
+            dyns_cv.get(&dotnet_hash("SummonEliteID_1")),
+            Some(&800302201.0)
+        );
+        assert_eq!(dyns_cv.get(&dotnet_hash("SummonEliteID_2")), Some(&7777.0));
+
+        // Monster-level custom_values override for Phase_Flag = 0.0 is also preserved
+        let mut m_monster_cv = m_zero.clone();
+        m_monster_cv
+            .custom_values
+            .insert("Phase_Flag".into(), json!(0.0));
+        let (_, _, dyns_mcv) =
+            collect_monster_blueprint_extras(&mut tables, &m_monster_cv).unwrap();
+        assert_eq!(dyns_mcv.get(&h_phase_flag), Some(&0.0));
+        assert_eq!(dyns_mcv.get(&h_ai_flag_if), Some(&1.0));
+
+        // Absent from DynamicValues.Floats -> not seeded
+        let m_empty = make_monster(
+            "Config/ConfigCharacter/Monster/Test_EmptyFloats_Config.json",
+            "Config/ConfigAI/Test_ZeroFirst_AI.json",
+        );
+        let (_, _, dyns_empty) = collect_monster_blueprint_extras(&mut tables, &m_empty).unwrap();
+        assert!(!dyns_empty.contains_key(&h_phase_flag));
+        assert!(!dyns_empty.contains_key(&h_ai_flag_if));
+    }
+
+    #[test]
+    #[ignore = "requires fixed 4.8.0 tables from prepare-axis480.sh"]
+    fn monster_ai_flag_and_dynamic_defaults_match_480_data() {
+        let root = std::env::var_os("HSR_AXIS_DATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tbg-480")
+            });
+        let mut tables = ExcelTables::new(root);
+        let index = AbilityIndex::default();
+
+        fn find_monster(stage: &CompiledStageSpec, mid: i64) -> &CompiledMonsterSpec {
+            stage
+                .waves
+                .iter()
+                .flat_map(|w| w.monsters.iter())
+                .find(|m| m.monster_id == mid)
+                .unwrap_or_else(|| panic!("missing monster {mid} in stage {}", stage.stage_id))
+        }
+
+        // 1. 2033010 LycanMecha (max_phase == 1): Phase_Flag seeded to 1.0, initial_ai_flag == 1
+        let stage_lycan = load_stage(&mut tables, &index, 312051).unwrap();
+        let lycan = find_monster(&stage_lycan, 2033010);
+        let ai_lycan: Value =
+            serde_json::from_str(&compile_monster_ai_json(&mut tables, &index, lycan).unwrap())
+                .unwrap();
+        assert_eq!(ai_lycan["initial_ai_flag"], 1);
+        let (_, _, dyns_lycan) = collect_monster_blueprint_extras(&mut tables, lycan).unwrap();
+        assert_eq!(dyns_lycan.get(&dotnet_hash("Phase_Flag")), Some(&1.0));
+
+        // 2. 801502202 Huanlong_00_IF: initial_ai_flag == 0, Phase_Flag seeded to 1.0
+        let stage_huanlong = load_stage(&mut tables, &index, 420142).unwrap();
+        let huanlong = find_monster(&stage_huanlong, 801502202);
+        let ai_huanlong: Value =
+            serde_json::from_str(&compile_monster_ai_json(&mut tables, &index, huanlong).unwrap())
+                .unwrap();
+        assert_eq!(ai_huanlong["initial_ai_flag"], 0);
+        let (_, _, dyns_huanlong) =
+            collect_monster_blueprint_extras(&mut tables, huanlong).unwrap();
+        assert_eq!(dyns_huanlong.get(&dotnet_hash("Phase_Flag")), Some(&1.0));
+
+        // 3. 5014010 Vtuber_00 negative check: must stay initial_ai_flag == 1
+        let stage_vtuber = load_stage(&mut tables, &index, 30120121).unwrap();
+        let vtuber = find_monster(&stage_vtuber, 5014010);
+        let ai_vtuber: Value =
+            serde_json::from_str(&compile_monster_ai_json(&mut tables, &index, vtuber).unwrap())
+                .unwrap();
+        assert_eq!(ai_vtuber["initial_ai_flag"], 1);
+
+        // 4. 200401401 Kafka IF03: SummonEliteID_1..4 seeded from SummonIDList
+        let stage_kafka = load_stage(&mut tables, &index, 420131).unwrap();
+        let kafka = find_monster(&stage_kafka, 200401401);
+        let (_, _, dyns_kafka) = collect_monster_blueprint_extras(&mut tables, kafka).unwrap();
+        assert_eq!(
+            dyns_kafka.get(&dotnet_hash("SummonEliteID_1")),
+            Some(&800302201.0)
+        );
+        assert_eq!(
+            dyns_kafka.get(&dotnet_hash("SummonEliteID_2")),
+            Some(&800301201.0)
+        );
+        assert_eq!(
+            dyns_kafka.get(&dotnet_hash("SummonEliteID_3")),
+            Some(&300301401.0)
+        );
+        assert_eq!(
+            dyns_kafka.get(&dotnet_hash("SummonEliteID_4")),
+            Some(&301301201.0)
+        );
+
+        // 5. 301301201 Dinosaur_01_IF (Kafka summon): AIFlag_IF seeded to 1.0
+        let dino = stage_kafka
+            .summon_monsters
+            .get(&301301201)
+            .expect("missing 301301201 summon in stage 420131");
+        let (_, _, dyns_dino) = collect_monster_blueprint_extras(&mut tables, dino).unwrap();
+        assert_eq!(dyns_dino.get(&dotnet_hash("AIFlag_IF")), Some(&1.0));
+    }
+
+    #[test]
+    fn define_and_set_dynamic_value_next_ai_flag_defaults_and_guards() {
+        let compile_decisions = |decisions: Value| -> Vec<Value> {
+            let mut out = Vec::new();
+            for dec in decisions.as_array().unwrap() {
+                walk_ai_decision(dec, &[], &mut out);
+            }
+            out
+        };
+        let dec = |name: &str, tasks: Value| {
+            json!({
+                "$type": "RPG.GameCore.AIDecisionConfig",
+                "DecisionName": name,
+                "RootTask": {
+                    "$type": "RPG.GameCore.SequenceConfig",
+                    "TaskList": tasks
+                }
+            })
+        };
+        let caster = json!({"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"});
+        let h_aiflag = dotnet_hash("AIFlag");
+        let out = compile_decisions(json!([
+            dec(
+                "define_omit_reset",
+                json!([
+                    {
+                        "$type": "RPG.GameCore.DefineDynamicValue",
+                        "TargetType": caster,
+                        "DynamicKey": {"Value": "AIFlag"},
+                        "ContextScope": "TargetEntity"
+                    },
+                    {"$type": "RPG.GameCore.UseSkill", "SkillName": "Skill07"}
+                ])
+            ),
+            dec(
+                "define_empty_fixed",
+                json!([
+                    {
+                        "$type": "RPG.GameCore.DefineDynamicValue",
+                        "TargetType": caster,
+                        "DynamicKey": {"Value": "AIFlag"},
+                        "ResetValue": {"IsDynamic": false, "FixedValue": {}},
+                        "ContextScope": "TargetEntity"
+                    }
+                ])
+            ),
+            dec(
+                "define_fixed_false_only",
+                json!([
+                    {
+                        "$type": "RPG.GameCore.DefineDynamicValue",
+                        "DynamicKey": {"Hash": h_aiflag},
+                        "ResetValue": {"IsDynamic": false}
+                    }
+                ])
+            ),
+            dec(
+                "define_explicit_neg1",
+                json!([
+                    {
+                        "$type": "RPG.GameCore.DefineDynamicValue",
+                        "TargetType": caster,
+                        "DynamicKey": {"Value": "AIFlag"},
+                        "ResetValue": {"IsDynamic": false, "FixedValue": {"Value": -1}},
+                        "ContextScope": "TargetEntity"
+                    }
+                ])
+            ),
+            dec(
+                "set_omit_value",
+                json!([
+                    {
+                        "$type": "RPG.GameCore.SetDynamicValue",
+                        "DynamicKey": {"Value": "AIFlag"},
+                        "ContextScope": "TargetEntity"
+                    }
+                ])
+            ),
+            dec(
+                "set_explicit_3",
+                json!([
+                    {
+                        "$type": "RPG.GameCore.SetDynamicValue",
+                        "DynamicKey": {"Value": "AIFlag"},
+                        "Value": {"IsDynamic": false, "FixedValue": {"Value": 3}},
+                        "ContextScope": "TargetEntity"
+                    }
+                ])
+            ),
+            dec(
+                "static_then_dynamic_clears_static",
+                json!([
+                    {
+                        "$type": "RPG.GameCore.DefineDynamicValue",
+                        "TargetType": caster,
+                        "DynamicKey": {"Value": "AIFlag"},
+                        "ResetValue": {"IsDynamic": false, "FixedValue": {"Value": 2}},
+                        "ContextScope": "TargetEntity"
+                    },
+                    {
+                        "$type": "RPG.GameCore.SetDynamicValue",
+                        "TargetType": caster,
+                        "DynamicKey": {"Value": "AIFlag"},
+                        "Value": {
+                            "IsDynamic": true,
+                            "PostfixExpr": {"OpCodes": "AQAR", "FixedValues": [], "DynamicHashes": [h_aiflag]}
+                        },
+                        "ContextScope": "TargetEntity"
+                    }
+                ])
+            ),
+            dec(
+                "foreign_target_and_ability_scope_ignored",
+                json!([
+                    {
+                        "$type": "RPG.GameCore.DefineDynamicValue",
+                        "TargetType": caster,
+                        "DynamicKey": {"Value": "AIFlag"},
+                        "ResetValue": {"IsDynamic": false, "FixedValue": {"Value": 4}},
+                        "ContextScope": "TargetEntity"
+                    },
+                    {
+                        "$type": "RPG.GameCore.DefineDynamicValue",
+                        "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "LevelEntity"},
+                        "DynamicKey": {"Value": "AIFlag"},
+                        "ContextScope": "TargetEntity"
+                    },
+                    {
+                        "$type": "RPG.GameCore.DefineDynamicValue",
+                        "TargetType": caster,
+                        "DynamicKey": {"Value": "AIFlag"},
+                        "ContextScope": "ContextAbility"
+                    }
+                ])
+            ),
+            dec(
+                "non_aiflag_ignored",
+                json!([
+                    {
+                        "$type": "RPG.GameCore.DefineDynamicValue",
+                        "TargetType": caster,
+                        "DynamicKey": {"Value": "Phase_Flag"},
+                        "ContextScope": "TargetEntity"
+                    }
+                ])
+            ),
+            dec(
+                "suffixed_aiflag_ignored_and_preserves_aiflag",
+                json!([
+                    {
+                        "$type": "RPG.GameCore.DefineDynamicValue",
+                        "TargetType": caster,
+                        "DynamicKey": {"Value": "AIFlag"},
+                        "ResetValue": {"IsDynamic": false, "FixedValue": {"Value": 3}},
+                        "ContextScope": "TargetEntity"
+                    },
+                    {
+                        "$type": "RPG.GameCore.DefineDynamicValue",
+                        "TargetType": caster,
+                        "DynamicKey": {"Value": "Monster_XP_Elite02_00_AIFlag"},
+                        "ResetValue": {"IsDynamic": false, "FixedValue": {"Value": 6}},
+                        "ContextScope": "TargetEntity"
+                    },
+                    {
+                        "$type": "RPG.GameCore.DefineDynamicValue",
+                        "TargetType": caster,
+                        "DynamicKey": {"Value": "Monster_XP_Elite02_00_AIFlag"},
+                        "ContextScope": "TargetEntity"
+                    }
+                ])
+            ),
+            dec(
+                "suffixed_aiflag_only_omitting_reset",
+                json!([
+                    {
+                        "$type": "RPG.GameCore.DefineDynamicValue",
+                        "TargetType": caster,
+                        "DynamicKey": {"Value": "Monster_XP_Elite02_00_AIFlag"},
+                        "ContextScope": "TargetEntity"
+                    }
+                ])
+            ),
+            dec(
+                "empty_value_with_aiflag_hash",
+                json!([
+                    {
+                        "$type": "RPG.GameCore.DefineDynamicValue",
+                        "TargetType": caster,
+                        "DynamicKey": {"Value": "", "Hash": h_aiflag},
+                        "ContextScope": "TargetEntity"
+                    }
+                ])
+            )
+        ]));
+
+        let flag_of = |name: &str| {
+            out.iter().find(|d| d["decision_name"] == name).unwrap()["next_ai_flag"].clone()
+        };
+        assert_eq!(flag_of("define_omit_reset"), json!(0));
+        assert_eq!(flag_of("define_empty_fixed"), json!(0));
+        assert_eq!(flag_of("define_fixed_false_only"), json!(0));
+        assert_eq!(flag_of("define_explicit_neg1"), json!(-1));
+        assert_eq!(flag_of("set_omit_value"), json!(0));
+        assert_eq!(flag_of("set_explicit_3"), json!(3));
+        assert_eq!(flag_of("static_then_dynamic_clears_static"), Value::Null);
+        assert_eq!(
+            flag_of("foreign_target_and_ability_scope_ignored"),
+            json!(4)
+        );
+        assert_eq!(flag_of("non_aiflag_ignored"), Value::Null);
+        assert_eq!(
+            flag_of("suffixed_aiflag_ignored_and_preserves_aiflag"),
+            json!(3)
+        );
+        assert_eq!(flag_of("suffixed_aiflag_only_omitting_reset"), Value::Null);
+        assert_eq!(flag_of("empty_value_with_aiflag_hash"), json!(0));
+    }
+
+    #[test]
+    #[ignore = "requires fixed 4.8.0 tables from prepare-axis480.sh"]
+    fn define_dynamic_value_omitting_reset_value_compiles_zero_across_480_bosses() {
+        let root = std::env::var_os("HSR_AXIS_DATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tbg-480")
+            });
+        let mut tables = ExcelTables::new(root);
+        let index = AbilityIndex::default();
+
+        // 1. Real compiled Huanlong AS 801502202: Skill07 & Skill06 decisions reset AIFlag -> 0.
+        let stage_hl = load_stage(&mut tables, &index, 420212).unwrap();
+        let hl = &stage_hl.waves[0].monsters[0];
+        assert_eq!(hl.monster_id, 801502202);
+        let hl_ai: Value =
+            serde_json::from_str(&compile_monster_ai_json(&mut tables, &index, hl).unwrap())
+                .unwrap();
+        let hl_decs = hl_ai["decisions"].as_array().unwrap();
+        for skill in ["Skill07", "Skill06"] {
+            let dec = hl_decs
+                .iter()
+                .find(|d| {
+                    d["phase_condition"] == 1
+                        && d["ai_flag_condition"] == 5
+                        && d["use_skills"] == json!([skill])
+                })
+                .unwrap_or_else(|| panic!("missing Phase 1 AIFlag=5 {skill} decision"));
+            assert_eq!(
+                dec["next_ai_flag"],
+                json!(0),
+                "Huanlong {skill} omitting ResetValue must compile next_ai_flag=0"
+            );
+        }
+
+        // 2. Real compiled Vtuber 5014010: AIFlag == -1 decisions reset AIFlag -> 0.
+        let stage_vt = load_stage(&mut tables, &index, 30120121).unwrap();
+        let vt = stage_vt
+            .waves
+            .iter()
+            .flat_map(|w| w.monsters.iter())
+            .find(|m| m.monster_id == 5014010)
+            .expect("missing Vtuber 5014010 in stage 30120121");
+        let vt_ai: Value =
+            serde_json::from_str(&compile_monster_ai_json(&mut tables, &index, vt).unwrap())
+                .unwrap();
+        let vt_neg_decs: Vec<&Value> = vt_ai["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["ai_flag_condition"] == -1)
+            .collect();
+        assert_eq!(vt_neg_decs.len(), 2);
+        for dec in vt_neg_decs {
+            assert_eq!(
+                dec["next_ai_flag"],
+                json!(0),
+                "Vtuber AIFlag==-1 decision must compile next_ai_flag=0"
+            );
+        }
+
+        // 3. Direct ConfigAI walk across representative 4.8.0 boss AIs omitting ResetValue
+        //    (static decisions; PredicateTaskList decisions like Pollux Decision07 run dynamically).
+        for (rel_path, expected_zero_count) in [
+            ("Config/ConfigAI/Monster_W1_Gepard_00_AI_IF_03.json", 1usize),
+            ("Config/ConfigAI/Monster_W2_Huanlong_00_AI_IF.json", 2),
+            ("Config/ConfigAI/Monster_W3_Sam_00_AI.json", 1),
+            ("Config/ConfigAI/Monster_W4_IronTombCore_00_AI.json", 1),
+            ("Config/ConfigAI/Monster_W4_Nikadory_00_AI_IF.json", 1),
+            ("Config/ConfigAI/Monster_W4_Pollux_00_AI.json", 2),
+            ("Config/ConfigAI/Monster_W5_Vtuber_00_AI.json", 2),
+        ] {
+            let doc = tables.read_rel_json(rel_path).unwrap().clone();
+            let mut decs = Vec::new();
+            for dec in doc["DecisionList"].as_array().unwrap() {
+                walk_ai_decision(dec, &[], &mut decs);
+            }
+            let zero_count = decs.iter().filter(|d| d["next_ai_flag"] == 0).count();
+            assert_eq!(
+                zero_count, expected_zero_count,
+                "{rel_path}: unexpected count of next_ai_flag == 0 decisions"
+            );
+        }
     }
 }

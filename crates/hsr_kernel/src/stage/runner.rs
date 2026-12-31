@@ -2193,6 +2193,55 @@ impl TurnSimulator {
         self.finish_control_turn(&actor)
     }
 
+    pub(crate) fn abort_ultimate_confirm(&mut self, mut tail: UltimateTail) -> Result<(), String> {
+        let actor = tail.actor.clone();
+        self.world.pending_use_skill_one_more.remove(&actor);
+        let release_hold = !self.paused_insert_in_hold
+            || !self.has_living_side(true)
+            || !self.has_living_side(false);
+        if release_hold {
+            tail.one_more_steps = tail.one_more_steps.max(1);
+            self.finish_ultimate_action(&actor, tail)?;
+        } else {
+            let mut ctx = ExecutionContext::new(actor.clone(), tail.ability.clone());
+            ctx.param_entity_id = Some(actor.clone());
+            ctx.current_skill_type = "Ultra".to_owned();
+            ctx.current_attack_type = "Ultra".to_owned();
+            ctx.skill_target_ids = tail.targets.clone();
+            ctx.ability_target_ids = tail.targets.clone();
+            self.finish_skill_events(&actor, &mut ctx)?;
+            tail.one_more_steps = 0;
+            self.finish_ultimate_action(&actor, tail)?;
+        }
+        let stale_child_container = self
+            .world
+            .control_skill_mapping
+            .get(&(actor.clone(), "ControlSkill03".into()))
+            .is_some_and(|key| {
+                self.skill_sets.get(&actor).is_some_and(|ss| {
+                    ss.skill_child_lists.contains_key(key)
+                        && ss
+                            .skill_abilities_by_key
+                            .get(key)
+                            .is_none_or(String::is_empty)
+                })
+            });
+        if stale_child_container {
+            self.world
+                .control_skill_mapping
+                .remove(&(actor, "ControlSkill03".into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn abort_control_confirm(&mut self, mut tail: ControlTail) -> Result<(), String> {
+        let actor = tail.action.actor.clone();
+        self.world.pending_use_skill_one_more.remove(&actor);
+        tail.one_more_steps = tail.one_more_steps.max(1);
+        self.strict.clear_held_target(&actor);
+        self.finish_resumed_control(tail)
+    }
+
     fn finish_control_turn(&mut self, actor: &str) -> Result<(), String> {
         if self.strict.control_paused() {
             return Ok(());

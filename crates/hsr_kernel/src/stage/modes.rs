@@ -79,6 +79,11 @@ fn confirmed_dead(e: &Entity) -> bool {
     e.listen_die_dispatched && e.death_state() == DeathState::Dead && !e.deferred_listen_die
 }
 
+fn reached_final_phase(e: &Entity) -> bool {
+    let max_phase = e.max_phase.max(e.phase_max_hps.len() as i32);
+    e.max_phase >= 1 && (e.monster_phase == max_phase || (max_phase == 1 && e.monster_phase > 1))
+}
+
 fn native_result(
     sim: &TurnSimulator,
     side_ended: bool,
@@ -198,7 +203,7 @@ fn settled_side(
         .iter()
         .filter(|e| e.is_enemy && !e.is_stage_controller && !e.is_battle_event && !e.is_countdown)
     {
-        if !confirmed_dead(e) || e.monster_phase != e.max_phase {
+        if !confirmed_dead(e) || !reached_final_phase(e) {
             return Err(gap(
                 "missing final-phase OnListenCharacterDie for enemy or part",
             ));
@@ -1616,5 +1621,163 @@ mod tests {
             .triggered_custom_strings
             .push("Level_SpecialWin".into());
         assert!(second.check(&sim, 0, false).is_err());
+    }
+
+    #[test]
+    fn settled_side_accepts_owner_torn_down_and_phase_tagged_single_phase_parts_and_keeps_invariants(
+    ) {
+        let mut sim = TurnSimulator::new();
+        sim.world.stage_id = 990001;
+        sim.world.current_wave = 1;
+
+        let mut ally = Entity::new(EntityId(1), "ally", 100.0, 1000.0, false);
+        ally.avatar_id = 1001;
+        sim.world.add_entity(ally);
+
+        let mut boss = Entity::new(EntityId(10), "boss", 100.0, 1000.0, true);
+        boss.monster_id = 9001;
+        boss.max_phase = 2;
+        boss.monster_phase = 2;
+        boss.phase_max_hps = vec![1000.0, 1000.0];
+        boss.current_hp = 0.0;
+        sim.world.add_entity(boss);
+
+        // Alive single-phase owned body part (torn down on boss death).
+        let mut part1 = Entity::new(EntityId(11), "part1", 100.0, 500.0, true);
+        part1.monster_id = 9101;
+        part1.is_body_part = true;
+        part1.body_part_owner = Some("boss".into());
+        part1.max_phase = 1;
+        part1.monster_phase = 1;
+        sim.world.add_entity(part1);
+
+        // Single-phase owned body part tagged with SetMonsterPhase(2) (e.g. AML_Boss_00_Part_IF)
+        // and parked in unselectable DeathrattleLimbo with deferred_listen_die.
+        let mut part2 = Entity::new(EntityId(12), "part2", 100.0, 500.0, true);
+        part2.monster_id = 9102;
+        part2.is_body_part = true;
+        part2.body_part_owner = Some("boss".into());
+        part2.max_phase = 1;
+        part2.monster_phase = 2;
+        part2.current_hp = 0.0;
+        part2.is_unselectable = true;
+        part2.in_deathrattle_limbo = true;
+        part2.deferred_listen_die = true;
+        sim.world.add_entity(part2);
+
+        // Single-phase summoned add tagged with SetMonsterPhase(2) (e.g. DawnsEyePart_03/04),
+        // already confirmed dead via OnListenCharacterDie.
+        let mut summon = Entity::new(EntityId(13), "summon", 100.0, 500.0, true);
+        summon.monster_id = 9103;
+        summon.max_phase = 1;
+        summon.monster_phase = 2;
+        summon.current_hp = 0.0;
+        summon.listen_die_dispatched = true;
+        sim.world.add_entity(summon);
+
+        let final_wave = [(9001, 2)];
+
+        // Before boss OnListenCharacterDie, boss and parts are not confirmed dead -> must fail.
+        let err = settled_side(&sim, false, 1, &final_wave).unwrap_err();
+        assert!(err.contains("missing final-phase OnListenCharacterDie for enemy or part"));
+
+        // Boss death tears down part1 & part2, dispatching their OnListenCharacterDie.
+        sim.world.dispatch_listen_die_once("boss", "ally").unwrap();
+        assert_eq!(
+            settled_side(&sim, false, 1, &final_wave),
+            Ok((
+                NativeOutcome::Win,
+                "DarkTeamDestroyCheck/WaitForTurnEnd/OnListenCharacterDie",
+            ))
+        );
+
+        // Anti-masking 1: dead part missing OnListenCharacterDie still fails closed.
+        let mut missing_die = sim.clone();
+        missing_die
+            .world
+            .get_entity_mut("part1")
+            .unwrap()
+            .listen_die_dispatched = false;
+        assert!(settled_side(&missing_die, false, 1, &final_wave)
+            .unwrap_err()
+            .contains("missing final-phase OnListenCharacterDie for enemy or part"));
+
+        // Anti-masking 2: dead part still flagged deferred_listen_die or in limbo still fails.
+        let mut deferred = sim.clone();
+        deferred
+            .world
+            .get_entity_mut("part1")
+            .unwrap()
+            .deferred_listen_die = true;
+        assert!(settled_side(&deferred, false, 1, &final_wave)
+            .unwrap_err()
+            .contains("missing final-phase OnListenCharacterDie for enemy or part"));
+
+        let mut limbo = sim.clone();
+        limbo
+            .world
+            .get_entity_mut("part2")
+            .unwrap()
+            .in_deathrattle_limbo = true;
+        assert!(settled_side(&limbo, false, 1, &final_wave)
+            .unwrap_err()
+            .contains("missing final-phase OnListenCharacterDie for enemy or part"));
+
+        // Anti-masking 3: multi-phase boss under-phase (1 < 2) or over-phase (3 != 2) still fails.
+        let mut under_phase = sim.clone();
+        under_phase
+            .world
+            .get_entity_mut("boss")
+            .unwrap()
+            .monster_phase = 1;
+        assert!(settled_side(&under_phase, false, 1, &final_wave)
+            .unwrap_err()
+            .contains("missing final-phase OnListenCharacterDie for enemy or part"));
+
+        let mut over_phase = sim.clone();
+        over_phase
+            .world
+            .get_entity_mut("boss")
+            .unwrap()
+            .monster_phase = 3;
+        assert!(settled_side(&over_phase, false, 1, &final_wave)
+            .unwrap_err()
+            .contains("missing final-phase OnListenCharacterDie for enemy or part"));
+
+        // Anti-masking 4: multi-phase body part torn down before its final phase still fails
+        // (teardown must never forge monster_phase).
+        let mut mp_part = sim.clone();
+        let p = mp_part.world.get_entity_mut("part1").unwrap();
+        p.max_phase = 2;
+        p.phase_max_hps = vec![500.0, 500.0];
+        p.monster_phase = 1;
+        assert!(settled_side(&mp_part, false, 1, &final_wave)
+            .unwrap_err()
+            .contains("missing final-phase OnListenCharacterDie for enemy or part"));
+
+        // Anti-masking 5: single-phase entity with invalid monster_phase == 0 fails closed.
+        let mut zero_phase = sim.clone();
+        zero_phase
+            .world
+            .get_entity_mut("part1")
+            .unwrap()
+            .monster_phase = 0;
+        assert!(settled_side(&zero_phase, false, 1, &final_wave)
+            .unwrap_err()
+            .contains("missing final-phase OnListenCharacterDie for enemy or part"));
+
+        // Anti-masking 6: required single-phase final_wave monster with bogus monster_phase == 2
+        // still fails the exact final-wave phase requirement.
+        let mut wave_add = sim.clone();
+        let mut add = Entity::new(EntityId(14), "wave_add", 100.0, 500.0, true);
+        add.monster_id = 9002;
+        add.max_phase = 1;
+        add.monster_phase = 2;
+        add.current_hp = 0.0;
+        add.listen_die_dispatched = true;
+        wave_add.world.add_entity(add);
+        assert!(settled_side(&wave_add, false, 1, &[(9001, 2), (9002, 1)])
+            .unwrap_err()
+            .contains("missing required final wave monster or phase"));
     }
 }

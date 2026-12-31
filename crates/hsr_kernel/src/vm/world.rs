@@ -1756,6 +1756,8 @@ impl BattleWorld {
                 v.is_avatar_change_target = e.is_avatar_change_target;
                 v.is_infinite_hp = e.is_infinite_hp;
                 v.is_boss = e.is_boss;
+                v.is_body_part = e.is_body_part;
+                v.body_part_identify_type = e.body_part_identify_type;
                 v.current_hp = e.current_hp;
                 v.max_hp = cur_max_hp;
                 v.current_toughness = e.current_toughness;
@@ -1834,6 +1836,9 @@ impl BattleWorld {
                         v.master_name.clone_from(&e.master_name);
                         v.summoner_name.clone_from(&e.master_name);
                     }
+                    if v.body_part_owner != e.body_part_owner {
+                        v.body_part_owner.clone_from(&e.body_part_owner);
+                    }
                 }
             } else {
                 let view = TargetEntityView {
@@ -1864,6 +1869,7 @@ impl BattleWorld {
                     is_boss: e.is_boss,
                     is_body_part: e.is_body_part,
                     body_part_owner: e.body_part_owner.clone(),
+                    body_part_identify_type: e.body_part_identify_type,
                     current_hp: e.current_hp,
                     max_hp: cur_max_hp,
                     current_toughness: e.current_toughness,

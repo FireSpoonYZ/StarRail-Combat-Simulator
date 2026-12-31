@@ -543,11 +543,48 @@ impl BattleWorld {
     }
 
     pub(in crate::vm) fn apply_shared_loss(
-        &mut self, main_id: &str, loss: f64, attacker_id: &str, attack_type: &str, nonlethal: bool,
+        &mut self,
+        main_id: &str,
+        loss: f64,
+        attacker_id: &str,
+        attack_type: &str,
+        nonlethal: bool,
+    ) -> Result<f64, String> {
+        self.apply_shared_loss_ex(
+            main_id,
+            loss,
+            attacker_id,
+            attack_type,
+            nonlethal,
+            true,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_shared_loss_ex(
+        &mut self,
+        main_id: &str,
+        loss: f64,
+        attacker_id: &str,
+        attack_type: &str,
+        nonlethal: bool,
+        by_damage: bool,
+        source_modifier_uid: Option<u64>,
     ) -> Result<f64, String> {
         let mut hp = HpLoss::default();
-        self.run_shared_loss(main_id, loss, attacker_id, attack_type, nonlethal, &mut hp, false)
-            .map_err(Stop::error)?;
+        self.run_shared_loss(
+            main_id,
+            loss,
+            attacker_id,
+            attack_type,
+            nonlethal,
+            by_damage,
+            source_modifier_uid,
+            &mut hp,
+            false,
+        )
+        .map_err(Stop::error)?;
         Ok(hp.actual)
     }
 
@@ -593,15 +630,45 @@ impl BattleWorld {
         Ok(())
     }
 
+    /// Resolve the active HP-shared main controller for `tid`, if `tid` is a
+    /// sub-entity in `hp_shared_groups` and its main controller still owns the
+    /// shared HP pool (alive, infinite HP, or awaiting phase/attack/deathrattle limbo).
+    fn active_hp_shared_main(&self, tid: &str) -> Option<String> {
+        let main_id = self.hp_shared_groups.get(tid)?;
+        if main_id == tid {
+            return None;
+        }
+        let main = self.get_entity(main_id)?;
+        let active = main.current_hp > 0.0
+            || main.is_infinite_hp
+            || main.vm_limbo_pending
+            || main.vm_phase_change_pending
+            || main.in_attack_limbo
+            || main.in_deathrattle_limbo;
+        active.then(|| main_id.clone())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_shared_loss(
-        &mut self, main_id: &str, loss: f64, attacker_id: &str, attack_type: &str,
-        is_nonlethal: bool, hp: &mut HpLoss, can_suspend: bool,
+        &mut self,
+        main_id: &str,
+        loss: f64,
+        attacker_id: &str,
+        attack_type: &str,
+        is_nonlethal: bool,
+        by_damage: bool,
+        source_modifier_uid: Option<u64>,
+        hp: &mut HpLoss,
+        can_suspend: bool,
     ) -> RunResult {
         if !hp.applied {
             if !hp.mortal_sent {
                 let should_fire_mortal = match self.get_entity(main_id) {
-                    Some(main_ent) if main_ent.current_hp > 0.0 => {
+                    Some(main_ent)
+                        if main_ent.current_hp > 0.0
+                            && !main_ent.is_infinite_hp
+                            && !main_ent.vm_phase_change_pending =>
+                    {
                         let old_hp = main_ent.current_hp;
                         let phase_floor = if is_nonlethal { old_hp.min(1.0) } else { 0.0 };
                         let locked_floor = main_ent.min_locked_hp_floor();
@@ -621,16 +688,29 @@ impl BattleWorld {
                     let mut mortal_ctx = ExecutionContext::new(main_id, "");
                     mortal_ctx.param_entity_id = Some(attacker_id.to_string());
                     mortal_ctx.change_value = loss;
-                    mortal_ctx.current_attack_type = attack_type.to_string();
-                    mortal_ctx.param_flags.push("IsHPChangeByDamage".to_string());
+                    if by_damage {
+                        mortal_ctx.current_attack_type = attack_type.to_string();
+                        mortal_ctx
+                            .param_flags
+                            .push("IsHPChangeByDamage".to_string());
+                    }
                     hp.mortal_sent = true;
-                    self.run_event("OnBeforeMortallyWonded", Some(main_id), None, &mut mortal_ctx, can_suspend)?;
+                    self.run_event(
+                        "OnBeforeMortallyWonded",
+                        Some(main_id),
+                        None,
+                        &mut mortal_ctx,
+                        can_suspend,
+                    )?;
                 }
             }
             hp.applied = true;
             let mut lock_hp_reached = false;
             if let Some(main_ent) = self.get_entity_mut(main_id) {
-                if main_ent.current_hp <= 0.0 {
+                if main_ent.current_hp <= 0.0
+                    || main_ent.is_infinite_hp
+                    || main_ent.vm_phase_change_pending
+                {
                     return Ok(());
                 }
                 let was_alive = main_ent.current_hp > 0.0;
@@ -672,20 +752,52 @@ impl BattleWorld {
             if lock_hp_reached {
                 let mut lock_ctx = ExecutionContext::new(main_id.to_owned(), "");
                 lock_ctx.param_entity_id = Some(main_id.to_owned());
-                self.run_event("OnLockHPThresholdReached", Some(main_id), None, &mut lock_ctx, can_suspend)?;
+                self.run_event(
+                    "OnLockHPThresholdReached",
+                    Some(main_id),
+                    None,
+                    &mut lock_ctx,
+                    can_suspend,
+                )?;
             }
         }
-        self.notify_hit_loss(main_id, attacker_id, attack_type, hp, true, can_suspend)?;
-        if hp.limbo { self.trigger_or_defer_limbo(main_id, attacker_id)?; }
+        self.notify_hit_loss(
+            main_id,
+            attacker_id,
+            attack_type,
+            hp,
+            true,
+            by_damage,
+            source_modifier_uid,
+            can_suspend,
+        )?;
+        if hp.limbo {
+            self.trigger_or_defer_limbo(main_id, attacker_id)?;
+        }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn notify_hit_loss(
-        &mut self, tid: &str, attacker_id: &str, attack_type: &str, hp: &mut HpLoss,
-        sync_parts: bool, can_suspend: bool,
+        &mut self,
+        tid: &str,
+        attacker_id: &str,
+        attack_type: &str,
+        hp: &mut HpLoss,
+        sync_parts: bool,
+        by_damage: bool,
+        source_modifier_uid: Option<u64>,
+        can_suspend: bool,
     ) -> RunResult {
-        let loss = if hp.actual > 0.0 { hp.actual } else { hp.negative };
-        if loss <= 0.0 { return Ok(()); }
+        let loss = if hp.actual > 0.0 {
+            hp.actual
+        } else {
+            hp.negative
+        };
+        if loss <= 0.0 {
+            return Ok(());
+        }
+        let hp_attacker = by_damage.then_some(attacker_id);
         if hp.notified == 0 {
             if hp.dead {
                 hp.dead = self.queue_hit_death(tid, attacker_id);
@@ -698,12 +810,20 @@ impl BattleWorld {
                 }
             }
             hp.notified = 1;
-            let mut hp_ctx = Self::hp_change_context(tid, -loss, Some(attacker_id), attack_type, true, None);
+            let mut hp_ctx = Self::hp_change_context(
+                tid,
+                -loss,
+                hp_attacker,
+                attack_type,
+                by_damage,
+                source_modifier_uid,
+            );
             self.run_event("OnHPChange", Some(tid), None, &mut hp_ctx, can_suspend)?;
         }
         if hp.notified == 1 {
             hp.notified = 2;
-            let mut listen_ctx = Self::listen_hp_context(tid, -loss, Some(attacker_id), attack_type, true);
+            let mut listen_ctx =
+                Self::listen_hp_context(tid, -loss, hp_attacker, attack_type, by_damage);
             self.run_event("OnListenHPChange", None, None, &mut listen_ctx, can_suspend)?;
         }
         if hp.dead {
@@ -750,16 +870,25 @@ impl BattleWorld {
                 if barrier { 0. } else { (hit.damage.final_damage - hit.shield.absorbed).max(0.) }
             }));
             if hit.shield.remaining > 0. {
-                hit.main = self.hp_shared_groups.get(tid)
-                    .filter(|mid| mid.as_str() != tid && self.get_entity(mid).is_some_and(|e| e.current_hp > 0.))
-                    .map(|mid| (mid.clone(), HpLoss::default()));
+                hit.main = self
+                    .active_hp_shared_main(tid)
+                    .map(|mid| (mid, HpLoss::default()));
             }
         }
         let hp = &mut hit.hp;
         if !hp.applied {
             if let Some((main, shared)) = &mut hit.main {
-                self.run_shared_loss(main, hit.shield.remaining, attacker_id,
-                    if split { "" } else { attack_type }, is_nonlethal, shared, can_suspend)?;
+                self.run_shared_loss(
+                    main,
+                    hit.shield.remaining,
+                    attacker_id,
+                    if split { "" } else { attack_type },
+                    is_nonlethal,
+                    true,
+                    None,
+                    shared,
+                    can_suspend,
+                )?;
                 hp.actual = shared.actual;
                 hp.applied = true;
             } else {
@@ -852,7 +981,16 @@ impl BattleWorld {
                 }
             }
         }
-        self.notify_hit_loss(tid, attacker_id, attack_type, hp, hit.main.is_none(), can_suspend)?;
+        self.notify_hit_loss(
+            tid,
+            attacker_id,
+            attack_type,
+            hp,
+            hit.main.is_none(),
+            true,
+            None,
+            can_suspend,
+        )?;
         if std::mem::take(&mut hp.watch_overflow) {
             let overflow = hit.shield.remaining - hp.actual;
             if overflow > 1e-6 {
@@ -879,9 +1017,9 @@ impl BattleWorld {
     // or phase change. The full axis needs a fresh run with natural RNG.
     fn crosses_hp_threshold(&self, input: DamageInput, target: &str) -> bool {
         let Some(e) = self.get_entity(target) else { return true };
-        let owner = self.hp_shared_groups.get(target)
-            .and_then(|main| self.get_entity(main))
-            .filter(|m| m.current_hp > 0.0)
+        let owner = self
+            .active_hp_shared_main(target)
+            .and_then(|main| self.get_entity(&main))
             .unwrap_or(e);
         let floor = owner.min_locked_hp_floor();
         let reaches = |crit| {
@@ -1399,11 +1537,7 @@ impl BattleWorld {
                 } else {
                     0.0
                 };
-                let shared_main_alive = self
-                    .hp_shared_groups
-                    .get(tid)
-                    .filter(|mid| mid.as_str() != tid.as_str())
-                    .is_some_and(|mid| self.get_entity(mid).is_some_and(|m| m.current_hp > 0.0));
+                let shared_main_alive = self.active_hp_shared_main(tid).is_some();
                 let mut should_fire_mortal = false;
                 let mut phase_floor: f64 = if self.hp_shared_no_sub_die.contains(tid) {
                     0.001
@@ -3390,7 +3524,8 @@ impl BattleWorld {
             let mut break_limbo_triggered = false;
             let mut break_lock_hp_reached = false;
             if break_rem > 0.0 {
-                if self.hp_shared_groups.contains_key(tid) {
+                let is_shared_sub = self.active_hp_shared_main(tid).is_some();
+                if is_shared_sub {
                     real_break_loss =
                         self.propagate_hp_shared_group(tid, break_rem, attacker_id)?;
                 } else {
@@ -3445,7 +3580,7 @@ impl BattleWorld {
                         }
                     }
                 }
-                if !self.hp_shared_groups.contains_key(tid) {
+                if !is_shared_sub {
                     self.sync_damaged_parts(tid, attacker_id)?;
                 }
             }
@@ -4377,19 +4512,15 @@ impl BattleWorld {
             .map(|v| self.eval_dynamic_value(Some(v), ctx, 1.0));
         let dyn_set = str_val(map.get("DynamicFloatSet"));
         for tid in targets {
-            let max_hp =
-                self.calculate_entity_stat(&tid, StatType::MaxHpPercent, false, None);
-            let Some((cur_hp, is_enemy, is_inf, neg_enabled)) = self
-                .get_entity(&tid)
-                .map(|e| {
-                    (
-                        e.current_hp,
-                        e.is_enemy,
-                        e.is_infinite_hp,
-                        e.negative_hp_enabled,
-                    )
-                })
-            else {
+            let max_hp = self.calculate_entity_stat(&tid, StatType::MaxHpPercent, false, None);
+            let Some((cur_hp, is_enemy, is_inf, neg_enabled)) = self.get_entity(&tid).map(|e| {
+                (
+                    e.current_hp,
+                    e.is_enemy,
+                    e.is_infinite_hp || e.vm_phase_change_pending,
+                    e.negative_hp_enabled,
+                )
+            }) else {
                 continue;
             };
             if is_inf || cur_hp <= 0.0 {
@@ -4444,6 +4575,58 @@ impl BattleWorld {
                 if rem > 0.0 {
                     rem = self.absorb_entity_shield(&tid, rem, false)?.1;
                 }
+            }
+            let killer = if ctx.caster_id == "__LEVEL__" || ctx.caster_id == tid {
+                ctx.param_entity_id
+                    .clone()
+                    .unwrap_or_else(|| ctx.caster_id.clone())
+            } else {
+                ctx.caster_id.clone()
+            };
+            if let Some(main_id) = self.active_hp_shared_main(&tid) {
+                if rem > 0.0 {
+                    actual_loss = self.apply_shared_loss_ex(
+                        &main_id,
+                        rem,
+                        &killer,
+                        "",
+                        eff_floor > 0.0,
+                        false,
+                        ctx.modifier_uid,
+                    )?;
+                }
+                if actual_loss > 0.0 {
+                    if self.diag.trace_enabled && is_enemy && actual_loss > 1000.0 {
+                        self.diag.delay_diag.push((
+                            self.current_av,
+                            tid.clone(),
+                            raw_loss,
+                            actual_loss,
+                            format!(
+                                "lose_hp(ab={},src={},amt={actual_loss:.1})",
+                                ctx.ability_name, ctx.caster_id
+                            ),
+                            self.current_turn_entity.clone().unwrap_or_default(),
+                            Vec::new(),
+                        ));
+                    }
+                    if !dyn_set.is_empty() && max_hp > 0.0 {
+                        let key_hash = dotnet_hash(&dyn_set);
+                        let value = actual_loss / max_hp;
+                        let caster_id = ctx.caster_id.clone();
+                        let previous = self
+                            .entity_dynamics
+                            .insert((caster_id.clone(), key_hash), value);
+                        self.trace_direct_entity_dynamic_write(
+                            "world.combat.lose_hp_direct_entity",
+                            &caster_id,
+                            key_hash,
+                            previous,
+                            value,
+                        );
+                    }
+                }
+                continue;
             }
             if let Some(e) = self.get_entity_mut(&tid) {
                 let locked_floor = e.min_locked_hp_floor();
@@ -4549,6 +4732,7 @@ impl BattleWorld {
                 self.trigger_or_defer_limbo(&tid, &eff_killer)?;
             }
         }
+        self.settle_out_of_attack_deaths()?;
         Ok(())
     }
 
@@ -4714,30 +4898,45 @@ impl BattleWorld {
                 obd_ctx.param_entity_id = Some(ctx.caster_id.clone());
                 self.dispatch_event("OnBeforeDying", Some(&tid), &mut obd_ctx)?;
             }
-            let (was_limbo, was_deferred_die, deferred_killer) = if let Some(e) = self.get_entity_mut(&tid) {
-                let wl = e.in_deathrattle_limbo;
-                let wd = e.deferred_listen_die;
-                let dk = std::mem::take(&mut e.deferred_listen_die_killer);
-                e.current_hp = 0.0;
-                e.in_attack_limbo = false;
-                e.in_revivable_limbo = false;
-                e.in_deathrattle_limbo = false;
-                e.deferred_listen_die = false;
-                e.die_immediately_after_deathrattle = false;
-                e.pending_deathrattle_actions = 0;
-                e.locked_hp_thresholds.clear();
-                (wl, wd, dk)
-            } else {
-                (false, false, String::new())
-            };
+            let (was_limbo, was_deferred_die, deferred_killer, was_deferred_insert_killer) =
+                if let Some(e) = self.get_entity_mut(&tid) {
+                    let wl = e.in_deathrattle_limbo || e.in_attack_limbo || e.vm_limbo_pending;
+                    let wd = e.deferred_listen_die;
+                    let dk = std::mem::take(&mut e.deferred_listen_die_killer);
+                    let dik = std::mem::take(&mut e.deferred_insert_death_killer);
+                    e.current_hp = 0.0;
+                    e.in_attack_limbo = false;
+                    e.in_revivable_limbo = false;
+                    e.in_deathrattle_limbo = false;
+                    e.vm_limbo_pending = false;
+                    e.vm_phase_change_pending = false;
+                    e.deferred_listen_die = false;
+                    e.die_immediately_after_deathrattle = false;
+                    e.pending_deathrattle_actions = 0;
+                    e.locked_hp_thresholds.clear();
+                    (wl, wd, dk, dik)
+                } else {
+                    (false, false, String::new(), String::new())
+                };
             if !mute_hp_change && !is_enemy && prev_hp > 0.0 {
                 self.emit_hp_change(&tid, -prev_hp, None, "ForceKill", false)?;
             }
             self.ready_queue.retain(|n| n != &tid);
             self.natural_due_names.remove(&tid);
-            if is_enemy && !mute_death && (prev_hp > 0.0 || was_deferred_die || was_limbo) {
+            self.pending_dying_entities.retain(|(n, _)| n != &tid);
+            self.pending_limbo_after_dying.retain(|(n, _)| n != &tid);
+            self.pending_skip_dead_enemies.retain(|(n, _)| n != &tid);
+            if is_enemy
+                && !mute_death
+                && (prev_hp > 0.0
+                    || was_deferred_die
+                    || was_limbo
+                    || !was_deferred_insert_killer.is_empty())
+            {
                 let eff_killer = if !deferred_killer.is_empty() {
                     deferred_killer
+                } else if !was_deferred_insert_killer.is_empty() {
+                    was_deferred_insert_killer
                 } else {
                     ctx.caster_id.clone()
                 };
@@ -4877,9 +5076,10 @@ impl BattleWorld {
         self.sync_views_fast();
         let targets = resolve_target_type(self, map.get("TargetType"), ctx);
         for tid in targets {
-            let Some((cur_hp, max_t, tgt_lvl, q_res)) = self.get_entity(&tid).map(|e| {
+            let Some((cur_hp, is_inf, max_t, tgt_lvl, q_res)) = self.get_entity(&tid).map(|e| {
                 (
                     e.current_hp,
+                    e.is_infinite_hp || e.vm_phase_change_pending,
                     e.max_toughness,
                     e.level.max(1),
                     e.damage_res.get("Quantum").copied().unwrap_or(0.0),
@@ -4894,7 +5094,10 @@ impl BattleWorld {
                 let base_break = crate::damage::avatar_break_base_damage(tgt_lvl);
                 let def_shred = self.calculate_entity_stat(&tid, StatType::DefShred, false, None);
                 let def_mult = defense_multiplier(
-                    tgt_lvl, tgt_lvl, self.defense_before_shred(&tid), def_shred,
+                    tgt_lvl,
+                    tgt_lvl,
+                    self.defense_before_shred(&tid),
+                    def_shred,
                 );
                 let res_mult = (1.0 - q_res).max(0.0);
                 let vuln_mult =
@@ -4911,26 +5114,184 @@ impl BattleWorld {
             if let Some(e) = self.get_entity_mut(&tid) {
                 e.current_toughness = 0.0;
                 e.is_broken = true;
-                e.current_hp = (e.current_hp - break_dmg).max(0.0);
                 if e.distance_remaining < 1e9 {
                     e.distance_remaining += 2500.0;
                 }
             }
+            let attacker_id = if ctx.caster_id == "__LEVEL__" || ctx.caster_id == tid {
+                ctx.param_entity_id
+                    .clone()
+                    .unwrap_or_else(|| ctx.caster_id.clone())
+            } else {
+                ctx.caster_id.clone()
+            };
+            if !is_inf && break_dmg > 0.0 {
+                let (_shd_abs, break_rem) = self.absorb_entity_shield(&tid, break_dmg, true)?;
+                if break_rem > 0.0 {
+                    if let Some(main_id) = self.active_hp_shared_main(&tid) {
+                        self.apply_shared_loss(
+                            &main_id,
+                            break_rem,
+                            &attacker_id,
+                            "ElementDamage",
+                            false,
+                        )?;
+                    } else {
+                        let mut lock_hp_reached = false;
+                        let mut limbo_triggered = false;
+                        let mut should_fire_mortal = false;
+                        let phase_floor = if self.hp_shared_no_sub_die.contains(&tid) {
+                            0.001
+                        } else {
+                            0.0
+                        };
+                        let mut rem = break_rem;
+                        if let Some(te) = self.get_entity_mut(&tid) {
+                            let locked_floor = te.min_locked_hp_floor();
+                            let old_hp = te.current_hp;
+                            if locked_floor > 0.0
+                                && old_hp >= locked_floor - 1e-6
+                                && old_hp - rem < locked_floor - 1e-6
+                            {
+                                lock_hp_reached = true;
+                                rem = (old_hp - locked_floor).max(0.0);
+                            }
+                            if phase_floor <= 0.0
+                                && locked_floor <= 0.0
+                                && te.is_enemy
+                                && !te.is_infinite_hp
+                                && rem > 0.0
+                                && old_hp > 0.0
+                                && old_hp - rem <= 0.0
+                            {
+                                if te.monster_phase.max(1) < te.max_phase.max(1) {
+                                    te.vm_limbo_pending = true;
+                                    limbo_triggered = true;
+                                } else {
+                                    should_fire_mortal = true;
+                                }
+                            }
+                        }
+                        if should_fire_mortal {
+                            let mut mortal_ctx = ExecutionContext::new(&tid, "");
+                            mortal_ctx.param_entity_id = Some(attacker_id.clone());
+                            mortal_ctx.change_value = rem;
+                            mortal_ctx
+                                .param_flags
+                                .push("IsHPChangeByDamage".to_string());
+                            self.dispatch_event(
+                                "OnBeforeMortallyWonded",
+                                Some(&tid),
+                                &mut mortal_ctx,
+                            )?;
+                        }
+                        let mut actual_loss = 0.0;
+                        let mut killed = false;
+                        if let Some(te) = self.get_entity_mut(&tid) {
+                            if !te.is_infinite_hp && !te.vm_phase_change_pending {
+                                let was_alive = te.current_hp > 0.0;
+                                let locked_floor = te.min_locked_hp_floor();
+                                let hp_floor = locked_floor.max(phase_floor);
+                                let old_hp = te.current_hp;
+                                if locked_floor > 0.0
+                                    && old_hp >= locked_floor - 1e-6
+                                    && old_hp - rem < locked_floor - 1e-6
+                                {
+                                    lock_hp_reached = true;
+                                }
+                                actual_loss = (old_hp - hp_floor).min(rem).max(0.0);
+                                if actual_loss > 0.0 {
+                                    te.current_hp -= actual_loss;
+                                }
+                                if was_alive
+                                    && te.current_hp <= 0.0
+                                    && !te.is_infinite_hp
+                                    && !te.vm_limbo_pending
+                                {
+                                    killed = true;
+                                }
+                            }
+                        }
+                        if lock_hp_reached {
+                            let mut lock_ctx = ExecutionContext::new(&tid, "");
+                            lock_ctx.param_entity_id = Some(tid.clone());
+                            self.dispatch_event(
+                                "OnLockHPThresholdReached",
+                                Some(&tid),
+                                &mut lock_ctx,
+                            )?;
+                        }
+                        if actual_loss > 0.0 {
+                            self.sync_damaged_parts(&tid, &attacker_id)?;
+                            self.emit_hp_change(
+                                &tid,
+                                -actual_loss,
+                                Some(&attacker_id),
+                                "ElementDamage",
+                                true,
+                            )?;
+                        }
+                        if killed {
+                            self.enter_hit_limbo(&tid, &attacker_id)?;
+                        }
+                        if limbo_triggered {
+                            self.trigger_or_defer_limbo(&tid, &attacker_id)?;
+                        }
+                    }
+                }
+            }
             if self.diag.trace_enabled {
+                let after_hp = self.get_entity(&tid).map(|e| e.current_hp).unwrap_or(0.0);
                 self.diag.delay_diag.push((
                     self.current_av,
                     tid.clone(),
                     cur_hp,
-                    (cur_hp - break_dmg).max(0.0),
+                    after_hp,
                     format!("stance_cd(lvl={tgt_lvl},base={b_base:.1},ds={b_def_shred:.3},qr={q_res:.3},vm={b_vuln:.3},brk_dmg={break_dmg:.1})"),
                     self.current_turn_entity.clone().unwrap_or_default(),
                     Vec::new(),
                 ));
             }
         }
+        self.settle_out_of_attack_deaths()?;
         Ok(())
     }
 
+    fn settle_out_of_attack_deaths(&mut self) -> Result<(), String> {
+        if self.attack_scope_depth > 0
+            || self.in_after_attack
+            || self.merged_attack_scope_active
+            || self.pending_after_attack.is_some()
+        {
+            return Ok(());
+        }
+        if self.in_make_limbo_die {
+            self.limbo_die_rerun_requested = true;
+            return Ok(());
+        }
+        while !self.pending_dying_entities.is_empty() || !self.pending_limbo_after_dying.is_empty()
+        {
+            self.in_make_limbo_die = true;
+            self.limbo_die_rerun_requested = false;
+            let res = self.settle_attack_boundary();
+            self.in_make_limbo_die = false;
+            res?;
+            if self.attack_scope_depth > 0
+                || self.in_after_attack
+                || self.merged_attack_scope_active
+                || self.pending_after_attack.is_some()
+            {
+                break;
+            }
+            if !self.limbo_die_rerun_requested
+                && self.pending_dying_entities.is_empty()
+                && self.pending_limbo_after_dying.is_empty()
+            {
+                break;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -5569,5 +5930,675 @@ mod tests {
             assert_eq!(value, direct.modifier_engine.get_modifier(*uid).unwrap().team_block_cur);
         }
         assert_split_finished(&world, &direct);
+    }
+
+    #[test]
+    fn trigger_stance_countdown_propagates_hp_share_and_kills_hidden_controller() {
+        let mut world = BattleWorld::new();
+        world.add_entity(Entity::new(EntityId(1), "hero", 100.0, 1000.0, false));
+        let mut ctrl = Entity::new(EntityId(2), "controller", 100.0, 1000.0, true);
+        ctrl.is_unselectable = true;
+        ctrl.not_in_formation = true;
+        world.add_entity(ctrl);
+        for (id, name) in [(3, "p1"), (4, "p2"), (5, "p3")] {
+            let mut p = Entity::new(EntityId(id), name, 100.0, 1000.0, true);
+            p.level = 80;
+            p.max_toughness = 120.0;
+            p.current_toughness = 120.0;
+            world.add_entity(p);
+            world
+                .hp_shared_groups
+                .insert(name.into(), "controller".into());
+        }
+        world.bundle_mut().load_global_modifier_value(
+            "watch_die",
+            &json!({
+                "_CallbackList": [{
+                    "Event": "OnListenCharacterDie",
+                    "CallbackConfig": [{
+                        "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                        "TargetType": { "Alias": "ModifierOwnerEntity" },
+                        "DynamicKey": { "Value": "DieCount" },
+                        "AddValue": 1
+                    }]
+                }]
+            }),
+        );
+        world
+            .grant_modifier_simple("hero", "hero", "watch_die")
+            .unwrap();
+
+        // Non-lethal TriggerStanceCountDown on p1 reduces controller & syncs all 3 puppets.
+        world.get_entity_mut("controller").unwrap().base_max_hp = 50_000.0;
+        world.get_entity_mut("controller").unwrap().current_hp = 50_000.0;
+        for name in ["p1", "p2", "p3"] {
+            let e = world.get_entity_mut(name).unwrap();
+            e.base_max_hp = 50_000.0;
+            e.current_hp = 50_000.0;
+        }
+        let mut ctx = ExecutionContext::new("p1", "");
+        ctx.param_entity_id = Some("hero".into());
+        let single_cd = json!({
+            "$type": "RPG.GameCore.TriggerStanceCountDown",
+            "TargetType": { "Alias": "Caster" }
+        });
+        world.execute_task(&single_cd, &mut ctx).unwrap();
+        let ctrl_hp = world.get_entity("controller").unwrap().current_hp;
+        assert!(ctrl_hp < 50_000.0 && ctrl_hp > 0.0);
+        for name in ["p1", "p2", "p3"] {
+            assert!((world.get_entity(name).unwrap().current_hp - ctrl_hp).abs() < 1e-6);
+        }
+
+        // Lethal TriggerStanceCountDown on AllDarkTeam kills controller AND all 3 puppets together.
+        world.get_entity_mut("controller").unwrap().current_hp = 200.0;
+        for name in ["p1", "p2", "p3"] {
+            world.get_entity_mut(name).unwrap().current_hp = 200.0;
+        }
+        let all_cd = json!({
+            "$type": "RPG.GameCore.TriggerStanceCountDown",
+            "TargetType": { "Alias": "AllDarkTeam" }
+        });
+        world.execute_task(&all_cd, &mut ctx).unwrap();
+        for name in ["controller", "p1", "p2", "p3"] {
+            let e = world.get_entity(name).unwrap();
+            assert_eq!(e.current_hp, 0.0, "{name} should be at 0 HP");
+            assert!(
+                e.listen_die_dispatched,
+                "{name} must dispatch OnListenCharacterDie"
+            );
+        }
+        assert!(world.pending_dying_entities.is_empty());
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("hero", dotnet_hash("DieCount")),
+            Some(4.0)
+        );
+    }
+
+    #[test]
+    fn trigger_stance_countdown_respects_locked_hp_and_multi_phase_limbo() {
+        let mut world = BattleWorld::new();
+        world.add_entity(Entity::new(EntityId(1), "hero", 100.0, 1000.0, false));
+        let mut locked = Entity::new(EntityId(2), "locked_boss", 100.0, 1000.0, true);
+        locked.level = 80;
+        locked.max_toughness = 120.0;
+        locked.current_toughness = 120.0;
+        locked.locked_hp_thresholds.insert("lock".into(), 50.0);
+        world.add_entity(locked);
+
+        world.bundle_mut().load_global_modifier_value(
+            "watch_lock",
+            &json!({
+                "_CallbackList": [{
+                    "Event": "OnLockHPThresholdReached",
+                    "CallbackConfig": [{
+                        "$type": "RPG.GameCore.SetDynamicValue",
+                        "TargetType": { "Alias": "ModifierOwnerEntity" },
+                        "DynamicKey": { "Value": "LockHit" },
+                        "Value": 1
+                    }]
+                }]
+            }),
+        );
+        world
+            .grant_modifier_simple("locked_boss", "locked_boss", "watch_lock")
+            .unwrap();
+
+        let cd = json!({
+            "$type": "RPG.GameCore.TriggerStanceCountDown",
+            "TargetType": { "Alias": "Caster" }
+        });
+        let mut ctx = ExecutionContext::new("locked_boss", "");
+        ctx.param_entity_id = Some("hero".into());
+        world.execute_task(&cd, &mut ctx).unwrap();
+        assert_eq!(world.get_entity("locked_boss").unwrap().current_hp, 50.0);
+        assert!(
+            !world
+                .get_entity("locked_boss")
+                .unwrap()
+                .listen_die_dispatched
+        );
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("locked_boss", dotnet_hash("LockHit")),
+            Some(1.0)
+        );
+
+        // Multi-phase enemy enters PhaseLimbo (OnLimboWaitHeal) instead of dying on Phase 1.
+        let mut phased = Entity::new(EntityId(3), "phased_boss", 100.0, 500.0, true);
+        phased.level = 80;
+        phased.max_toughness = 120.0;
+        phased.current_toughness = 120.0;
+        phased.monster_phase = 1;
+        phased.max_phase = 2;
+        world.add_entity(phased);
+        world.bundle_mut().load_global_modifier_value(
+            "watch_limbo",
+            &json!({
+                "_CallbackList": [{
+                    "Event": "OnLimboWaitHeal",
+                    "CallbackConfig": [{
+                        "$type": "RPG.GameCore.SetDynamicValue",
+                        "TargetType": { "Alias": "ModifierOwnerEntity" },
+                        "DynamicKey": { "Value": "LimboHit" },
+                        "Value": 1
+                    }]
+                }]
+            }),
+        );
+        world
+            .grant_modifier_simple("phased_boss", "phased_boss", "watch_limbo")
+            .unwrap();
+        let mut pctx = ExecutionContext::new("phased_boss", "");
+        pctx.param_entity_id = Some("hero".into());
+        world.execute_task(&cd, &mut pctx).unwrap();
+        let pb = world.get_entity("phased_boss").unwrap();
+        assert_eq!(pb.current_hp, 0.0);
+        assert!(pb.vm_limbo_pending);
+        assert!(!pb.listen_die_dispatched);
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("phased_boss", dotnet_hash("LimboHit")),
+            Some(1.0)
+        );
+    }
+
+    #[test]
+    fn trigger_stance_countdown_out_of_attack_settles_sam_turn_end_death() {
+        // Out of attack scope (OnListenTurnEnd): settles immediately.
+        let mut world = BattleWorld::new();
+        world.add_entity(Entity::new(EntityId(1), "hero", 100.0, 1000.0, false));
+        let mut sam = Entity::new(EntityId(2), "sam", 100.0, 1000.0, true);
+        sam.level = 80;
+        sam.max_toughness = 120.0;
+        sam.current_toughness = 120.0;
+        sam.current_hp = 1.0;
+        world.add_entity(sam);
+        world
+            .bundle_mut()
+            .load_ability_json(
+                "SamStateAb",
+                &json!({
+                    "Name": "SamStateAb",
+                    "Modifiers": {
+                        "MSamCombustion": {
+                            "BehaviorFlagList": []
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        world
+            .grant_modifier_simple("sam", "sam", "MSamCombustion")
+            .unwrap();
+
+        let cd = json!({
+            "$type": "RPG.GameCore.TriggerStanceCountDown",
+            "TargetType": { "Alias": "ModifierOwnerEntity" }
+        });
+        let mut ctx = ExecutionContext::new("sam", "");
+        ctx.modifier_owner_id = Some("sam".into());
+        ctx.param_entity_id = Some("hero".into());
+
+        // Inside an attack scope: queues death until settle_attack_boundary().
+        let mut in_atk = world.clone();
+        in_atk.attack_scope_depth = 1;
+        in_atk.execute_task(&cd, &mut ctx.clone()).unwrap();
+        assert_eq!(in_atk.pending_dying_entities.len(), 1);
+        assert!(!in_atk.get_entity("sam").unwrap().listen_die_dispatched);
+        assert!(!in_atk
+            .modifier_engine
+            .get_owner_modifier_uids("sam", None)
+            .is_empty());
+        in_atk.attack_scope_depth = 0;
+        in_atk.settle_attack_boundary().unwrap();
+        assert!(in_atk.pending_dying_entities.is_empty());
+        assert!(in_atk.get_entity("sam").unwrap().listen_die_dispatched);
+        assert!(in_atk
+            .modifier_engine
+            .get_owner_modifier_uids("sam", None)
+            .is_empty());
+
+        // Outside an attack scope (attack_scope_depth == 0): settles immediately
+        // including modifier lifecycle cleanup.
+        world.execute_task(&cd, &mut ctx).unwrap();
+        let sam_after = world.get_entity("sam").unwrap();
+        assert_eq!(sam_after.current_hp, 0.0);
+        assert!(sam_after.listen_die_dispatched);
+        assert!(world.pending_dying_entities.is_empty());
+        assert!(world
+            .modifier_engine
+            .get_owner_modifier_uids("sam", None)
+            .is_empty());
+    }
+
+    #[test]
+    fn hp_shared_active_main_in_phase_limbo_blocks_sub_part_bypass_across_aoe() {
+        let mut world = BattleWorld::new();
+        world.crit_mode = CritMode::Never;
+        let mut hero = Entity::new(EntityId(1), "hero", 100.0, 1000.0, false);
+        hero.base_atk = 5000.0;
+        world.add_entity(hero);
+
+        let mut ctrl = Entity::new(EntityId(2), "ctrl", 100.0, 1000.0, true);
+        ctrl.monster_phase = 1;
+        ctrl.max_phase = 2;
+        ctrl.current_hp = 100.0;
+        ctrl.is_unselectable = true;
+        ctrl.not_in_formation = true;
+        world.add_entity(ctrl);
+
+        for (id, name) in [(3, "p1"), (4, "p2")] {
+            let mut p = Entity::new(EntityId(id), name, 100.0, 1000.0, true);
+            p.current_hp = 100.0;
+            p.level = 80;
+            p.max_toughness = 120.0;
+            p.current_toughness = 120.0;
+            world.add_entity(p);
+            world.hp_shared_groups.insert(name.into(), "ctrl".into());
+        }
+
+        // AoE DamageByAttackProperty hits p1 then p2 in one attack:
+        // p1 brings ctrl to 0.0 (vm_limbo_pending = true, clamping p1 & p2 to 1.0);
+        // p2 must NOT bypass hp_shared_groups and die!
+        let mut atk_world = world.clone();
+        atk_world.attack_scope_depth = 1;
+        let mut ctx = ExecutionContext::new("hero", "aoe");
+        let aoe = json!({
+            "$type": "RPG.GameCore.DamageByAttackProperty",
+            "TargetType": { "Alias": "AllEnemy" },
+            "AttackProperty": { "DamagePercentage": 1.0, "DamageType": "Fire" }
+        });
+        atk_world.execute_task(&aoe, &mut ctx).unwrap();
+        assert!(atk_world.get_entity("ctrl").unwrap().vm_limbo_pending);
+        assert_eq!(atk_world.get_entity("ctrl").unwrap().current_hp, 0.0);
+        assert_eq!(atk_world.get_entity("p1").unwrap().current_hp, 1.0);
+        assert_eq!(atk_world.get_entity("p2").unwrap().current_hp, 1.0);
+        assert!(atk_world.pending_dying_entities.is_empty());
+
+        // Same check for ByBaseDamage fastpath (`combat.rs` by_base_fastpath) when ctrl is
+        // already in vm_limbo_pending at 0.0 HP: sub-parts must still route through ctrl.
+        let by_base = json!({
+            "$type": "RPG.GameCore.DamageByAttackProperty",
+            "TargetType": { "Alias": "AllEnemy" },
+            "OverrideAttacker": { "Alias": "LevelEntity" },
+            "AttackProperty": {
+                "FinalFormulaType": "ByBaseDamage",
+                "IsTrueDamage": true,
+                "DamageValue": { "FixedValue": { "Value": 5000.0 } }
+            }
+        });
+        atk_world.execute_task(&by_base, &mut ctx).unwrap();
+        assert_eq!(atk_world.get_entity("p1").unwrap().current_hp, 1.0);
+        assert_eq!(atk_world.get_entity("p2").unwrap().current_hp, 1.0);
+        assert!(atk_world.pending_dying_entities.is_empty());
+    }
+
+    #[test]
+    fn lose_hp_propagates_sub_to_main_and_settles_out_of_attack_death() {
+        let mut world = BattleWorld::new();
+        world.add_entity(Entity::new(EntityId(1), "hero", 100.0, 1000.0, false));
+        let mut ctrl = Entity::new(EntityId(2), "ctrl", 100.0, 1000.0, true);
+        ctrl.is_unselectable = true;
+        ctrl.not_in_formation = true;
+        ctrl.locked_hp_thresholds.insert("lock".into(), 200.0);
+        world.add_entity(ctrl);
+        for (id, name) in [(3, "p1"), (4, "p2")] {
+            world.add_entity(Entity::new(EntityId(id), name, 100.0, 1000.0, true));
+            world.hp_shared_groups.insert(name.into(), "ctrl".into());
+        }
+
+        let lose = json!({
+            "$type": "RPG.GameCore.LoseHP",
+            "TargetType": { "Alias": "ParamEntity" },
+            "DamageValue": { "FixedValue": { "Value": 5000.0 } }
+        });
+        let mut ctx = ExecutionContext::new("hero", "test_lose");
+        ctx.param_entity_id = Some("p1".into());
+
+        // Locked main keeps both controller and all sub-parts synced at 200.0.
+        world.execute_task(&lose, &mut ctx).unwrap();
+        assert_eq!(world.get_entity("ctrl").unwrap().current_hp, 200.0);
+        assert_eq!(world.get_entity("p1").unwrap().current_hp, 200.0);
+        assert_eq!(world.get_entity("p2").unwrap().current_hp, 200.0);
+
+        // Removing lock -> lethal LoseHP on p1 kills ctrl + p1 + p2 and settles OnListenCharacterDie.
+        world
+            .get_entity_mut("ctrl")
+            .unwrap()
+            .locked_hp_thresholds
+            .clear();
+        world.execute_task(&lose, &mut ctx).unwrap();
+        for name in ["ctrl", "p1", "p2"] {
+            let e = world.get_entity(name).unwrap();
+            assert_eq!(e.current_hp, 0.0, "{name} should be at 0 HP");
+            assert!(
+                e.listen_die_dispatched,
+                "{name} must dispatch OnListenCharacterDie"
+            );
+        }
+        assert!(world.pending_dying_entities.is_empty());
+    }
+
+    #[test]
+    fn force_kill_clears_limbo_and_dispatches_listen_die_for_deferred_insert_killer() {
+        let mut world = BattleWorld::new();
+        world.add_entity(Entity::new(EntityId(1), "hero", 100.0, 1000.0, false));
+        let mut foe = Entity::new(EntityId(2), "foe", 100.0, 1000.0, true);
+        foe.current_hp = 0.0;
+        foe.vm_limbo_pending = true;
+        foe.vm_phase_change_pending = true;
+        foe.in_attack_limbo = true;
+        foe.deferred_insert_death_killer = "hero".into();
+        world.add_entity(foe);
+        world
+            .pending_dying_entities
+            .push(("foe".into(), "hero".into()));
+        world
+            .pending_limbo_after_dying
+            .push(("foe".into(), "hero".into()));
+
+        let fk = json!({
+            "$type": "RPG.GameCore.ForceKill",
+            "TargetType": { "Alias": "ParamEntity" }
+        });
+        let mut ctx = ExecutionContext::new("hero", "");
+        ctx.param_entity_id = Some("foe".into());
+        world.execute_task(&fk, &mut ctx).unwrap();
+
+        let after = world.get_entity("foe").unwrap();
+        assert_eq!(after.current_hp, 0.0);
+        assert!(!after.vm_limbo_pending);
+        assert!(!after.vm_phase_change_pending);
+        assert!(!after.in_attack_limbo);
+        assert!(after.deferred_insert_death_killer.is_empty());
+        assert!(after.listen_die_dispatched);
+        assert!(world.pending_dying_entities.is_empty());
+        assert!(world.pending_limbo_after_dying.is_empty());
+    }
+
+    #[test]
+    fn lose_hp_shared_loss_omits_by_damage_flag_and_preserves_source_modifier_uid() {
+        let mut world = BattleWorld::new();
+        world.add_entity(Entity::new(EntityId(1), "hero", 100.0, 1000.0, false));
+        let mut ctrl = Entity::new(EntityId(2), "ctrl", 100.0, 5000.0, true);
+        ctrl.is_unselectable = true;
+        ctrl.not_in_formation = true;
+        world.add_entity(ctrl);
+        let mut p1 = Entity::new(EntityId(3), "p1", 100.0, 5000.0, true);
+        p1.level = 80;
+        p1.max_toughness = 120.0;
+        p1.current_toughness = 120.0;
+        world.add_entity(p1);
+        world.hp_shared_groups.insert("p1".into(), "ctrl".into());
+
+        world.bundle_mut().load_global_modifier_value(
+            "src_lose_mod",
+            &json!({
+                "DynamicValues": {
+                    "SrcTag": { "FixedValue": { "Value": 42.0 } }
+                }
+            }),
+        );
+        world.bundle_mut().load_global_modifier_value(
+            "watch_main_hp",
+            &json!({
+                "_CallbackList": [
+                    {
+                        "Event": "OnHPChange",
+                        "CallbackConfig": [
+                            {
+                                "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                                "TargetType": { "Alias": "ModifierOwnerEntity" },
+                                "DynamicKey": { "Value": "MainHpTotal" },
+                                "AddValue": 1
+                            },
+                            {
+                                "$type": "RPG.GameCore.SetDynamicValueByCopying",
+                                "FromModifierName": "ParamModifier",
+                                "FromDynamicKey": { "Value": "SrcTag" },
+                                "ToTargetType": { "Alias": "ModifierOwnerEntity" },
+                                "ToDynamicKey": { "Value": "SeenSrcTag" }
+                            },
+                            {
+                                "$type": "RPG.GameCore.PredicateTaskList",
+                                "Predicate": {
+                                    "$type": "RPG.GameCore.ByContainsParamFlag",
+                                    "Flag": "IsHPChangeByDamage"
+                                },
+                                "SuccessTaskList": [{
+                                    "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                                    "TargetType": { "Alias": "ModifierOwnerEntity" },
+                                    "DynamicKey": { "Value": "MainHpByDmg" },
+                                    "AddValue": 1
+                                }]
+                            },
+                            {
+                                "$type": "RPG.GameCore.PredicateTaskList",
+                                "Predicate": {
+                                    "$type": "RPG.GameCore.ByTargetTeam",
+                                    "TargetType": { "Alias": "CurrentDamageAttackerEntity" },
+                                    "Team": "TeamLight"
+                                },
+                                "SuccessTaskList": [{
+                                    "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                                    "TargetType": { "Alias": "ModifierOwnerEntity" },
+                                    "DynamicKey": { "Value": "MainHpHasAttacker" },
+                                    "AddValue": 1
+                                }]
+                            }
+                        ]
+                    },
+                    {
+                        "Event": "OnBeforeMortallyWonded",
+                        "CallbackConfig": [
+                            {
+                                "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                                "TargetType": { "Alias": "ModifierOwnerEntity" },
+                                "DynamicKey": { "Value": "MortalTotal" },
+                                "AddValue": 1
+                            },
+                            {
+                                "$type": "RPG.GameCore.PredicateTaskList",
+                                "Predicate": {
+                                    "$type": "RPG.GameCore.ByContainsParamFlag",
+                                    "Flag": "IsHPChangeByDamage"
+                                },
+                                "SuccessTaskList": [{
+                                    "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                                    "TargetType": { "Alias": "ModifierOwnerEntity" },
+                                    "DynamicKey": { "Value": "MortalByDmg" },
+                                    "AddValue": 1
+                                }]
+                            }
+                        ]
+                    }
+                ]
+            }),
+        );
+        world.bundle_mut().load_global_modifier_value(
+            "watch_listen_hp",
+            &json!({
+                "_CallbackList": [
+                    {
+                        "Event": "OnListenHPChange",
+                        "CallbackConfig": [
+                            {
+                                "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                                "TargetType": { "Alias": "ModifierOwnerEntity" },
+                                "DynamicKey": { "Value": "ListenHpTotal" },
+                                "AddValue": 1
+                            },
+                            {
+                                "$type": "RPG.GameCore.PredicateTaskList",
+                                "Predicate": {
+                                    "$type": "RPG.GameCore.ByContainsParamFlag",
+                                    "Flag": "IsHPChangeByDamage"
+                                },
+                                "SuccessTaskList": [{
+                                    "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                                    "TargetType": { "Alias": "ModifierOwnerEntity" },
+                                    "DynamicKey": { "Value": "ListenHpByDmg" },
+                                    "AddValue": 1
+                                }]
+                            }
+                        ]
+                    },
+                    {
+                        "Event": "OnTriggerDeath",
+                        "CallbackConfig": [{
+                            "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                            "TargetType": { "Alias": "ModifierOwnerEntity" },
+                            "DynamicKey": { "Value": "HeroKillCredit" },
+                            "AddValue": 1
+                        }]
+                    }
+                ]
+            }),
+        );
+        let src_uid = world
+            .grant_modifier_simple("hero", "hero", "src_lose_mod")
+            .unwrap()
+            .unwrap();
+        world
+            .modifier_engine
+            .update_dynamic_value(src_uid, dotnet_hash("SrcTag"), |_| 42.0);
+        world
+            .grant_modifier_simple("ctrl", "ctrl", "watch_main_hp")
+            .unwrap();
+        world
+            .grant_modifier_simple("hero", "hero", "watch_listen_hp")
+            .unwrap();
+
+        // 1) Non-lethal LoseHP on sub-part p1 propagates to ctrl with by_damage=false,
+        //    no AttackerID, and preserves ctx.modifier_uid as callback_modifier_uid.
+        let lose = json!({
+            "$type": "RPG.GameCore.LoseHP",
+            "TargetType": { "Alias": "ParamEntity" },
+            "DamageValue": { "FixedValue": { "Value": 200.0 } }
+        });
+        let mut ctx = ExecutionContext::new("hero", "test_lose");
+        ctx.param_entity_id = Some("p1".into());
+        ctx.modifier_uid = Some(src_uid);
+        world.execute_task(&lose, &mut ctx).unwrap();
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("ctrl", dotnet_hash("MainHpTotal")),
+            Some(1.0)
+        );
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("ctrl", dotnet_hash("MainHpByDmg")),
+            None
+        );
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("ctrl", dotnet_hash("MainHpHasAttacker")),
+            None
+        );
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("ctrl", dotnet_hash("SeenSrcTag")),
+            Some(42.0)
+        );
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("hero", dotnet_hash("ListenHpTotal")),
+            Some(1.0)
+        );
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("hero", dotnet_hash("ListenHpByDmg")),
+            None
+        );
+
+        // 2) Damage-based TriggerStanceCountDown on p1 propagates to ctrl with
+        //    by_damage=true and AttackerID = hero.
+        let cd = json!({
+            "$type": "RPG.GameCore.TriggerStanceCountDown",
+            "TargetType": { "Alias": "ParamEntity" }
+        });
+        let mut cd_ctx = ExecutionContext::new("hero", "test_cd");
+        cd_ctx.param_entity_id = Some("p1".into());
+        world.execute_task(&cd, &mut cd_ctx).unwrap();
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("ctrl", dotnet_hash("MainHpTotal")),
+            Some(2.0)
+        );
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("ctrl", dotnet_hash("MainHpByDmg")),
+            Some(1.0)
+        );
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("ctrl", dotnet_hash("MainHpHasAttacker")),
+            Some(1.0)
+        );
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("hero", dotnet_hash("ListenHpTotal")),
+            Some(2.0)
+        );
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("hero", dotnet_hash("ListenHpByDmg")),
+            Some(1.0)
+        );
+
+        // 3) Lethal LoseHP on p1 still attributes kill credit to hero without setting
+        //    IsHPChangeByDamage on OnBeforeMortallyWonded / OnHPChange / OnListenHPChange.
+        let lethal_lose = json!({
+            "$type": "RPG.GameCore.LoseHP",
+            "TargetType": { "Alias": "ParamEntity" },
+            "DamageValue": { "FixedValue": { "Value": 99999.0 } }
+        });
+        world.execute_task(&lethal_lose, &mut ctx).unwrap();
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("ctrl", dotnet_hash("MortalTotal")),
+            Some(1.0)
+        );
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("ctrl", dotnet_hash("MortalByDmg")),
+            None
+        );
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("ctrl", dotnet_hash("MainHpByDmg")),
+            Some(1.0)
+        );
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("hero", dotnet_hash("ListenHpByDmg")),
+            Some(1.0)
+        );
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("hero", dotnet_hash("HeroKillCredit")),
+            Some(2.0)
+        );
     }
 }

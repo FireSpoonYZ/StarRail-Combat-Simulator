@@ -195,6 +195,10 @@ impl StrictState {
         self.draining = !enemy;
         self.phase = Phase::BeginAction;
     }
+
+    pub(crate) fn clear_held_target(&mut self, actor: &str) {
+        self.held_target.remove(actor);
+    }
 }
 
 impl TurnSimulator {
@@ -352,11 +356,235 @@ impl TurnSimulator {
         }
     }
 
+    fn actor_can_act(&self, actor: &str) -> bool {
+        let Some(e) = self.world.get_entity(actor) else {
+            return false;
+        };
+        if e.removed_from_battle
+            || e.is_departed
+            || e.death_state() != crate::entity::DeathState::Alive
+        {
+            return false;
+        }
+        !["DisableAction", "STAT_CTRL", "Charm"].iter().any(|flag| {
+            self.world
+                .modifier_engine
+                .has_behavior_flag(actor, flag, None)
+        })
+    }
+
+    fn skill_allows_limbo(&self, actor: &str, key: &str) -> bool {
+        self.skill_sets
+            .get(actor)
+            .and_then(|ss| ss.skill_target_infos.get(key))
+            .and_then(|info| info.get("AliveState"))
+            .and_then(serde_json::Value::as_str)
+            == Some("AliveOrLimbo")
+    }
+
+    fn skill_is_castable(
+        &self,
+        actor: &str,
+        kind: ActionKind,
+        key: &str,
+        ability: &str,
+    ) -> Result<bool, String> {
+        match self.check_cast(actor, kind, key, ability, &[]) {
+            Ok(()) => Ok(true),
+            Err(Reject::Gap(err)) => Err(err),
+            Err(Reject::Illegal(reason))
+                if reason == format!("invalid targets for {actor}/{key}") =>
+            {
+                Ok(!self.player_targets(actor, key, ability)?.is_empty())
+            }
+            Err(Reject::Illegal(_)) => Ok(false),
+            Err(Reject::WrongAnchor) => unreachable!("check_cast never returns WrongAnchor"),
+        }
+    }
+
+    pub(super) fn can_cast_paused_insert(
+        &self,
+        actor: &str,
+        action_kind: ActionKind,
+    ) -> Result<bool, String> {
+        if !self.actor_can_act(actor) {
+            return Ok(false);
+        }
+        if self.is_event_selection(actor) && !self.paused_insert_in_hold {
+            let (key, meta) = self.event_skill(actor, action_kind)?;
+            if meta.use_type == "AutoUse" {
+                return Ok(true);
+            }
+            return self.skill_is_castable(actor, action_kind, &key, &meta.entry_ability);
+        }
+        for kind in [ActionKind::Basic, ActionKind::Skill] {
+            let (key, ability) = self.skill_binding(actor, kind)?;
+            if self.skill_is_castable(actor, kind, &key, &ability)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn should_abort_confirm(&self, actor: &str) -> Result<bool, String> {
+        if !self.has_living_side(true) || !self.has_living_side(false) || !self.actor_can_act(actor)
+        {
+            return Ok(true);
+        }
+        if self.strict.ultimate.is_some() {
+            let buttons = self.ultimate_buttons(actor)?;
+            let mut any_limbo = false;
+            for key in &buttons {
+                let (key, ability) = self.ultimate_binding(actor, key)?;
+                any_limbo |= self.skill_allows_limbo(actor, &key);
+                if self.skill_is_castable(actor, ActionKind::Ultimate, &key, &ability)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(!self.has_selectable_enemy(any_limbo));
+        }
+        let (key, ability) = self.skill_binding(actor, ActionKind::Basic)?;
+        if self.skill_is_castable(actor, ActionKind::Basic, &key, &ability)? {
+            return Ok(false);
+        }
+        Ok(!self.has_selectable_enemy(self.skill_allows_limbo(actor, &key)))
+    }
+
+    fn abort_confirm(&mut self) -> Result<(), String> {
+        if let Some(tail) = self.strict.ultimate.take() {
+            self.abort_ultimate_confirm(*tail)?;
+        } else if let Some(tail) = self.strict.confirm.take() {
+            self.abort_control_confirm(*tail)?;
+        } else {
+            return Ok(());
+        }
+        self.strict.draining = true;
+        Ok(())
+    }
+
+    fn should_exit_continuous_turn(&self, actor: &str) -> Result<bool, String> {
+        if !self.has_living_side(true) || !self.has_living_side(false) || !self.actor_can_act(actor)
+        {
+            return Ok(true);
+        }
+        if self.has_selectable_enemy(false) {
+            return Ok(false);
+        }
+        for kind in [ActionKind::Basic, ActionKind::Skill] {
+            let (key, ability) = self.skill_binding(actor, kind)?;
+            if self.skill_is_castable(actor, kind, &key, &ability)? {
+                return Ok(false);
+            }
+        }
+        if !self.world.scheduler.fake_skill_pending_ultra {
+            for e in &self.world.entities {
+                let eligible = (!e.is_enemy
+                    && !e.is_battle_event
+                    && !e.is_countdown
+                    && !e.is_stage_controller
+                    && !e.is_dummy
+                    && (!e.is_memosprite || e.is_player_controlled))
+                    || self.is_manual_assist_ultra_entity(e);
+                if !eligible {
+                    continue;
+                }
+                let (key, ability) = self.skill_binding(&e.name, ActionKind::Ultimate)?;
+                if self.skill_is_castable(&e.name, ActionKind::Ultimate, &key, &ability)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn exit_continuous_turn(&mut self, actor: &str) -> Result<(), String> {
+        while self.world.scheduler.continuous_action_hold() {
+            self.world.scheduler.release_continuous_action_hold();
+        }
+        if self.world.merged_attack_scope_active {
+            self.world.merged_attack_scope_active = false;
+            self.world.settle_attack_boundary()?;
+        }
+        self.world.pending_use_skill_one_more.remove(actor);
+        self.strict.held_target.remove(actor);
+        self.strict.phase = Phase::EndTurn;
+        self.strict.draining = true;
+        Ok(())
+    }
+
+    fn should_abort_paused_insert(
+        &self,
+        actor: &str,
+        action_kind: ActionKind,
+    ) -> Result<bool, String> {
+        if !self.has_living_side(true) || !self.has_living_side(false) || !self.actor_can_act(actor)
+        {
+            return Ok(true);
+        }
+        if self.has_selectable_enemy(false) {
+            return Ok(false);
+        }
+        Ok(!self.can_cast_paused_insert(actor, action_kind)?)
+    }
+
+    fn abort_paused_insert(&mut self) -> Result<(), String> {
+        let Some(action) = self.paused_insert_action.take() else {
+            return Ok(());
+        };
+        let was_in_hold = self.paused_insert_in_hold;
+        self.paused_insert_in_hold = false;
+        if was_in_hold {
+            while self.world.scheduler.continuous_action_hold() {
+                self.world.scheduler.release_continuous_action_hold();
+            }
+            self.world.in_insert_action = self.paused_insert_prev_in_insert;
+        }
+        if self.world.merged_attack_scope_active && !self.world.scheduler.continuous_action_hold() {
+            self.world.merged_attack_scope_active = false;
+            self.world.settle_attack_boundary()?;
+        }
+        self.strict.insert_source = None;
+        self.strict.held_target.remove(&action.actor_id);
+        self.world
+            .pending_use_skill_one_more
+            .remove(&action.actor_id);
+        if !was_in_hold {
+            if let Some(serde_json::Value::Array(arr)) = &action.on_insert_abort {
+                let mut actx = action.pred_ctx.clone();
+                actx.caster_id = action.actor_id.clone();
+                self.world.execute_tasks(arr, &mut actx)?;
+            }
+        }
+        if action.emit_insert_events {
+            let mut ev_ctx = ExecutionContext::new(action.actor_id.clone(), String::new());
+            ev_ctx.param_entity_id = Some(action.actor_id.clone());
+            ev_ctx.param_strings = action.custom_tags;
+            self.world.dispatch_event(
+                "OnInsertActionFinish",
+                Some(&action.actor_id),
+                &mut ev_ctx,
+            )?;
+            self.world
+                .dispatch_event("OnListenInsertActionFinish", None, &mut ev_ctx)?;
+        }
+        self.strict.draining = true;
+        Ok(())
+    }
+
     fn strict_step(&mut self, max_turns: usize) -> Result<Option<Advance>, String> {
         use Phase::*;
-        if let Some(actor) = self.strict.confirm.as_ref().map(|t| t.action.actor.clone())
+        if let Some(actor) = self
+            .strict
+            .confirm
+            .as_ref()
+            .map(|t| t.action.actor.clone())
             .or_else(|| self.strict.ultimate.as_ref().map(|t| t.actor.clone()))
         {
+            self.world.sync_views();
+            if self.should_abort_confirm(&actor)? {
+                self.abort_confirm()?;
+                return Ok(None);
+            }
             self.open_menu(Window::Confirm, &actor, None)?;
             return Ok(None);
         }
@@ -368,7 +596,13 @@ impl TurnSimulator {
                 ));
             }
             let actor = insert.actor_id.clone();
-            if self.start_automatic_event_skill(&actor, insert.action_kind)? {
+            let action_kind = insert.action_kind;
+            self.world.sync_views();
+            if self.should_abort_paused_insert(&actor, action_kind)? {
+                self.abort_paused_insert()?;
+                return Ok(None);
+            }
+            if self.start_automatic_event_skill(&actor, action_kind)? {
                 return Ok(None);
             }
             let window = if self.paused_insert_in_hold {
@@ -489,13 +723,16 @@ impl TurnSimulator {
                     .world
                     .get_entity(&actor)
                     .ok_or_else(|| format!("missing actor {actor}"))?;
+                let actor_alive_on_field = e.death_state() == crate::entity::DeathState::Alive
+                    && !e.is_departed
+                    && !e.removed_from_battle;
                 let forced = e.is_enemy
                     || e.is_countdown
                     || e.is_dummy
                     || e.is_battle_event
                     || (e.is_memosprite && !e.is_player_controlled)
                     || e.skip_current_turn
-                    || (e.current_hp <= 0.0 && !e.is_infinite_hp)
+                    || !actor_alive_on_field
                     || self
                         .world
                         .modifier_engine
@@ -510,20 +747,29 @@ impl TurnSimulator {
                         .has_behavior_flag(&actor, "STAT_Crazy", None)
                     || !self.has_living_side(true);
                 if forced {
-                    if self.world.scheduler.continuous_action_hold() && !self.has_living_side(true) {
-                        self.world.scheduler.release_continuous_action_hold();
-                        self.strict.held_target.remove(&actor);
-                        self.strict.phase = EndTurn;
+                    if self.world.scheduler.continuous_action_hold()
+                        && (!self.has_living_side(true)
+                            || !self.has_living_side(false)
+                            || !actor_alive_on_field
+                            || (!self.world.modifier_engine.has_behavior_flag(
+                                &actor,
+                                "STAT_Crazy",
+                                None,
+                            ) && !self.actor_can_act(&actor)))
+                    {
+                        self.exit_continuous_turn(&actor)?;
                         return Ok(None);
                     }
                     self.open_menu(Window::BeforeAction, &actor, Some(Automatic))?;
+                } else if self.world.scheduler.continuous_action_hold() {
+                    self.world.sync_views();
+                    if self.should_exit_continuous_turn(&actor)? {
+                        self.exit_continuous_turn(&actor)?;
+                        return Ok(None);
+                    }
+                    self.open_menu(Window::Continuous, &actor, None)?;
                 } else {
-                    let window = if self.world.scheduler.continuous_action_hold() {
-                        Window::Continuous
-                    } else {
-                        Window::Primary
-                    };
-                    self.open_menu(window, &actor, None)?;
+                    self.open_menu(Window::Primary, &actor, None)?;
                 }
             }
             Automatic => {

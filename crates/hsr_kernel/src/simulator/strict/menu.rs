@@ -484,7 +484,7 @@ impl TurnSimulator {
         let ty = info["TargetType"].as_str().unwrap_or_default();
         let enemy = match ty {
             "DarkSelect" | "EnemySelect" | "AllEnemy" => true,
-            "FriendSelect" | "AllTeamMember" => false,
+            "LightSelect" | "FriendSelect" | "AllTeamMember" => false,
             "Caster" => return Ok(vec![vec![actor.into()]]),
             _ => return Err(format!("unsupported {actor}/{key} TargetType: {ty}")),
         };

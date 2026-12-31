@@ -626,6 +626,21 @@ impl TurnSimulator {
         })
     }
 
+    pub(crate) fn has_selectable_enemy(&self, limbo: bool) -> bool {
+        self.world.entities.iter().any(|e| {
+            e.is_enemy
+                && !e.is_departed
+                && !e.removed_from_battle
+                && !e.is_unselectable
+                && !e.is_stage_controller
+                && !e.is_countdown
+                && !e.is_battle_event
+                && !e.unselectable_by_teams.contains("TeamLight")
+                && (e.death_state() == crate::entity::DeathState::Alive
+                    || (limbo && e.is_alive_or_limbo()))
+        })
+    }
+
     pub(crate) fn is_entity_action_bar_frozen(&self, name: &str) -> bool {
         self.world
             .get_entity(name)
@@ -2392,13 +2407,19 @@ impl TurnSimulator {
     }
 
     pub(crate) fn finish_manual_insert(
-        &mut self, action: crate::vm::world::PendingInsertAction,
+        &mut self,
+        action: crate::vm::world::PendingInsertAction,
     ) -> Result<bool, String> {
-        let still_alive = self
-            .world
-            .get_entity(&action.actor_id)
-            .is_some_and(|e| e.current_hp > 0.0 || e.is_infinite_hp);
-        if self.world.scheduler.continuous_action_hold() && still_alive {
+        let still_alive = self.world.get_entity(&action.actor_id).is_some_and(|e| {
+            e.death_state() == crate::entity::DeathState::Alive
+                && !e.is_departed
+                && !e.removed_from_battle
+        });
+        if self.world.scheduler.continuous_action_hold()
+            && still_alive
+            && self.has_living_side(true)
+            && self.has_living_side(false)
+        {
             self.paused_insert_action = Some(action);
             self.paused_insert_in_hold = true;
             return Ok(true);
@@ -2413,6 +2434,7 @@ impl TurnSimulator {
         self.world.in_insert_action = self.paused_insert_prev_in_insert;
         self.paused_insert_in_hold = false;
         self.strict.insert_source = None;
+        self.strict.clear_held_target(&action.actor_id);
         if action.emit_insert_events {
             let mut ev_ctx = ExecutionContext::new(action.actor_id.clone(), String::new());
             ev_ctx.param_entity_id = Some(action.actor_id.clone());
@@ -2938,7 +2960,7 @@ impl TurnSimulator {
                                 }
                             }
                         }
-                        ScheduledPayload::InsertAction { action, source } => {
+                        ScheduledPayload::InsertAction { mut action, source } => {
                             let run_abort = |world: &mut BattleWorld, on_abort: &Option<Value>, pred_ctx: &ExecutionContext, actor_id: &str| -> Result<(), String> {
                                 if let Some(Value::Array(arr)) = on_abort {
                                     let mut actx = pred_ctx.clone();
@@ -2966,44 +2988,107 @@ impl TurnSimulator {
                                     continue;
                                 }
                             }
-                            let Some((alive, is_enemy)) = self
-                                .world
-                                .get_entity(&action.actor_id)
-                                .map(|e| (e.current_hp > 0.0 || e.is_infinite_hp, e.is_enemy))
+                            let Some((alive, active, is_enemy, is_memosprite_actor)) =
+                                self.world.get_entity(&action.actor_id).map(|e| {
+                                    (
+                                        e.current_hp > 0.0 || e.is_infinite_hp,
+                                        e.death_state() == crate::entity::DeathState::Alive
+                                            && !e.is_departed
+                                            && !e.removed_from_battle,
+                                        e.is_enemy,
+                                        e.is_memosprite,
+                                    )
+                                })
                             else {
                                 continue;
                             };
                             if !alive {
                                 continue;
                             }
+                            if !active {
+                                if action.emit_insert_events {
+                                    run_abort(
+                                        &mut self.world,
+                                        &action.on_insert_abort,
+                                        &action.pred_ctx,
+                                        &action.actor_id,
+                                    )?;
+                                }
+                                continue;
+                            }
+                            let mut automatic = None;
+                            let mut automatic_resolved = false;
                             if action.emit_insert_events {
-                                let has_sel_enemy = self.world.entities.iter().any(|e| {
-                                    e.is_enemy
-                                        && !e.is_unselectable
-                                        && !e.is_countdown
-                                        && !e.is_battle_event
-                                        && e.current_hp > 0.0
-                                });
-                                if !is_enemy && !has_sel_enemy {
-                                    run_abort(&mut self.world, &action.on_insert_abort, &action.pred_ctx, &action.actor_id)?;
+                                if self.world.modifier_engine.has_behavior_flag(
+                                    &action.actor_id,
+                                    "DisableAction",
+                                    None,
+                                ) || self.world.modifier_engine.has_behavior_flag(
+                                    &action.actor_id,
+                                    "STAT_CTRL",
+                                    None,
+                                ) || (self.strict.active
+                                    && self.world.modifier_engine.has_behavior_flag(
+                                        &action.actor_id,
+                                        "Charm",
+                                        None,
+                                    ))
+                                {
+                                    run_abort(
+                                        &mut self.world,
+                                        &action.on_insert_abort,
+                                        &action.pred_ctx,
+                                        &action.actor_id,
+                                    )?;
                                     continue;
                                 }
-                                if self.world.modifier_engine.has_behavior_flag(&action.actor_id, "DisableAction", None)
-                                    || self.world.modifier_engine.has_behavior_flag(&action.actor_id, "STAT_CTRL", None)
-                                {
-                                    run_abort(&mut self.world, &action.on_insert_abort, &action.pred_ctx, &action.actor_id)?;
-                                    continue;
+                                let has_sel_enemy = self.has_selectable_enemy(false);
+                                if !is_enemy && !has_sel_enemy {
+                                    let allow_without_enemy = if self.strict.active
+                                        && self.has_living_side(true)
+                                        && self.has_living_side(false)
+                                    {
+                                        automatic = self.automatic_insert(&action)?;
+                                        automatic_resolved = true;
+                                        if let Some((_, Some(ref targets))) = automatic {
+                                            !targets.is_empty()
+                                                && targets.iter().all(|t| {
+                                                    self.world
+                                                        .get_entity(t)
+                                                        .is_some_and(|e| !e.is_enemy)
+                                                })
+                                        } else if self.manual_pause_on_insert
+                                            && self.replay_plan.is_none()
+                                            && !is_memosprite_actor
+                                            && action.override_ability.is_none()
+                                            && action.category != ActionScheduleCategory::AutoSkill
+                                        {
+                                            let actor = action.actor_id.clone();
+                                            let kind = action.action_kind;
+                                            self.paused_insert_action = Some(action);
+                                            let res = self.can_cast_paused_insert(&actor, kind);
+                                            action = self.paused_insert_action.take().unwrap();
+                                            res?
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    if !allow_without_enemy {
+                                        run_abort(
+                                            &mut self.world,
+                                            &action.on_insert_abort,
+                                            &action.pred_ctx,
+                                            &action.actor_id,
+                                        )?;
+                                        continue;
+                                    }
                                 }
                             }
-                            let is_memosprite_actor = self
-                                .world
-                                .get_entity(&action.actor_id)
-                                .is_some_and(|e| e.is_memosprite);
-                            let automatic = if self.strict.active {
-                                self.automatic_insert(&action)?
-                            } else {
-                                None
-                            };
+                            if !automatic_resolved && self.strict.active {
+                                automatic = self.automatic_insert(&action)?;
+                            }
                             if self.manual_pause_on_insert
                                 && automatic.is_none()
                                 && self.replay_plan.is_none()

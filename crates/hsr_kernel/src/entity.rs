@@ -111,6 +111,8 @@ pub struct Entity {
     pub body_part_owner: Option<String>,
     #[serde(default)]
     pub body_part_name: Option<String>,
+    #[serde(default)]
+    pub body_part_identify_type: Option<i32>,
     pub is_countdown: bool,
     pub is_battle_event: bool,
     pub battle_event_sub_type: String,
@@ -272,6 +274,7 @@ impl Entity {
             is_body_part: false,
             body_part_owner: None,
             body_part_name: None,
+            body_part_identify_type: None,
             is_player_controlled: false,
             is_countdown: false,
             is_battle_event: false,

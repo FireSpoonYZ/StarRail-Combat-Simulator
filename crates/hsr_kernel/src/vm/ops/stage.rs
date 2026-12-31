@@ -597,15 +597,7 @@ impl BattleWorld {
                 }
             }
 
-            let bp_opt = self
-                .summon_blueprints
-                .get(&mid)
-                .or_else(|| {
-                    self.summon_blueprints
-                        .values()
-                        .find(|b| b.monster_template_id == mid)
-                })
-                .cloned();
+            let bp_opt = resolve_summon_blueprint(&self.summon_blueprints, mid, &caster_summon_ids);
             let Some(bp) = bp_opt else {
                 if self.diag.trace_enabled {
                     self.diag.delay_diag.push((
@@ -791,7 +783,13 @@ impl BattleWorld {
         let mid = self
             .eval_dynamic_value(map.get("MonsterID"), ctx, 0.0)
             .round() as i32;
-        let Some(bp) = self.summon_blueprints.get(&mid).cloned() else {
+        let caster_id = ctx.caster_id.clone();
+        let caster_summon_ids: Vec<i32> = self
+            .get_entity(&caster_id)
+            .map(|e| e.summon_ids.clone())
+            .unwrap_or_default();
+        let Some(bp) = resolve_summon_blueprint(&self.summon_blueprints, mid, &caster_summon_ids)
+        else {
             return Ok(());
         };
         let part_name = map
@@ -799,11 +797,11 @@ impl BattleWorld {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        let identify_type = map.get("IdentifyType").and_then(Value::as_i64).unwrap_or(1) as i32;
         let offset = map
             .get("TeamLocationOffset")
             .and_then(Value::as_i64)
             .unwrap_or(0) as i32;
-        let caster_id = ctx.caster_id.clone();
 
         let mut summon_name = {
             let s = self
@@ -846,6 +844,7 @@ impl BattleWorld {
         ent.is_body_part = true;
         ent.body_part_owner = Some(caster_id.clone());
         ent.body_part_name = (!part_name.is_empty()).then_some(part_name.clone());
+        ent.body_part_identify_type = Some(identify_type);
         ent.custom_value_tag_hashes = bp.custom_value_tag_hashes.clone();
         ent.max_phase = bp.max_phase.max(bp.phase_max_hps.len() as i32).max(1);
         ent.phase_max_hps = bp.phase_max_hps.clone();
@@ -2123,7 +2122,295 @@ impl BattleWorld {
         }
         Ok(())
     }
+}
 
+fn unique_caster_summon_match<'a>(
+    blueprints: &'a FxHashMap<i32, SummonMonsterBlueprint>,
+    caster_summon_ids: &[i32],
+    pred: impl Fn(&SummonMonsterBlueprint) -> bool,
+) -> Option<&'a SummonMonsterBlueprint> {
+    let mut matched: Option<&'a SummonMonsterBlueprint> = None;
+    for sid in caster_summon_ids {
+        let Some(bp) = blueprints.get(sid) else {
+            continue;
+        };
+        if !pred(bp) {
+            continue;
+        }
+        match matched {
+            None => matched = Some(bp),
+            Some(prev) if prev.monster_id == bp.monster_id => {}
+            Some(_) => return None,
+        }
+    }
+    matched
+}
+
+fn resolve_summon_blueprint(
+    blueprints: &FxHashMap<i32, SummonMonsterBlueprint>,
+    mid: i32,
+    caster_summon_ids: &[i32],
+) -> Option<SummonMonsterBlueprint> {
+    if let Some(bp) = blueprints.get(&mid) {
+        return Some(bp.clone());
+    }
+    if let Some(bp) = unique_caster_summon_match(blueprints, caster_summon_ids, |bp| {
+        bp.monster_template_id == mid
+    }) {
+        return Some(bp.clone());
+    }
+    let mut exact_tmpl: Vec<&SummonMonsterBlueprint> = blueprints
+        .values()
+        .filter(|bp| bp.monster_template_id == mid)
+        .collect();
+    if exact_tmpl.len() == 1 {
+        return Some(exact_tmpl.remove(0).clone());
+    }
+    // Some ability configs (e.g. Monster_W2_Feixiao_00_Ability_IF `203302200`,
+    // Monster_W2_Valkyrie02_00_Ability_RLElite `200203200`) encode a `*00`
+    // template-ID-times-100 placeholder that is absent from MonsterConfig while
+    // `mid / 100` matches the compiled summon blueprint's `monster_template_id`.
+    if mid >= 100 && mid % 100 == 0 {
+        let tmpl_id = mid / 100;
+        if let Some(bp) =
+            unique_caster_summon_match(blueprints, caster_summon_ids, |bp| bp.monster_id == tmpl_id)
+        {
+            return Some(bp.clone());
+        }
+        if let Some(bp) = unique_caster_summon_match(blueprints, caster_summon_ids, |bp| {
+            bp.monster_template_id == tmpl_id
+        }) {
+            return Some(bp.clone());
+        }
+        if let Some(bp) = blueprints.get(&tmpl_id) {
+            return Some(bp.clone());
+        }
+        let mut div_tmpl: Vec<&SummonMonsterBlueprint> = blueprints
+            .values()
+            .filter(|bp| bp.monster_template_id == tmpl_id)
+            .collect();
+        if div_tmpl.len() == 1 {
+            return Some(div_tmpl.remove(0).clone());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod summon_blueprint_tests {
+    use super::*;
+    use crate::vm::target_alias::resolve_target_alias;
+    use serde_json::json;
+
+    fn mk_bp(monster_id: i32, template_id: i32, name: &str) -> SummonMonsterBlueprint {
+        SummonMonsterBlueprint {
+            monster_id,
+            monster_template_id: template_id,
+            name: name.to_string(),
+            rank: "Elite".to_string(),
+            level: 95,
+            max_hp: 1000.0,
+            base_atk: 100.0,
+            base_def: 100.0,
+            base_speed: 120.0,
+            max_toughness: 100.0,
+            initial_distance: 10000.0,
+            initial_delay_ratio: 0.0,
+            is_boss: false,
+            weaknesses: Vec::new(),
+            damage_res: FxHashMap::default(),
+            debuff_resist: FxHashMap::default(),
+            effect_res: 0.0,
+            effect_hit_rate: 0.0,
+            ability_list: Vec::new(),
+            passive_start_abilities: Vec::new(),
+            initial_dynamics: FxHashMap::default(),
+            custom_value_tag_hashes: FxHashSet::default(),
+            ai_spec_json: None,
+            max_phase: 1,
+            phase_max_hps: Vec::new(),
+            phase_max_toughnesses: Vec::new(),
+            stance_count: 1,
+            summon_ids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn resolves_star_00_template_id_preferring_caster_summon_ids() {
+        let mut bps = FxHashMap::default();
+        bps.insert(2033022, mk_bp(2033022, 2033022, "Monster_2033022"));
+        bps.insert(200203201, mk_bp(200203201, 2002032, "Monster_200203201"));
+        bps.insert(200203202, mk_bp(200203202, 2002032, "Monster_200203202"));
+        bps.insert(3021021, mk_bp(3021021, 3021021, "Monster_3021021"));
+        bps.insert(501209201, mk_bp(501209201, 5012092, "Monster_501209201"));
+
+        // Exact Feixiao AS pattern: mid=203302200, caster SummonIDList=[2033022]
+        assert_eq!(
+            resolve_summon_blueprint(&bps, 203302200, &[2033022]).map(|b| b.monster_id),
+            Some(2033022)
+        );
+        // Repeated identical ID in SummonIDList stays unambiguous
+        assert_eq!(
+            resolve_summon_blueprint(&bps, 203302200, &[2033022, 2033022]).map(|b| b.monster_id),
+            Some(2033022)
+        );
+        // Valkyrie RL pattern: mid=200203200 with multiple variants, disambiguated by caster_summon_ids
+        assert_eq!(
+            resolve_summon_blueprint(&bps, 200203200, &[200203201]).map(|b| b.monster_id),
+            Some(200203201)
+        );
+        // Ambiguous *00 when caster_summon_ids itself lists multiple distinct variants must NOT guess
+        assert!(resolve_summon_blueprint(&bps, 200203200, &[200203201, 200203202]).is_none());
+        // Ambiguous *00 without caster_summon_ids and without exact mid/100 key must NOT guess
+        assert!(resolve_summon_blueprint(&bps, 200203200, &[]).is_none());
+        // Level/event *00 with exact mid/100 key resolves cleanly
+        assert_eq!(
+            resolve_summon_blueprint(&bps, 302102100, &[]).map(|b| b.monster_id),
+            Some(3021021)
+        );
+        // Level/event *00 with unique monster_template_id == mid/100 resolves cleanly
+        assert_eq!(
+            resolve_summon_blueprint(&bps, 501209200, &[]).map(|b| b.monster_id),
+            Some(501209201)
+        );
+        // Non-*00 unknown IDs and unrelated *00 IDs never match unrelated blueprints
+        assert!(resolve_summon_blueprint(&bps, 203302299, &[2033022]).is_none());
+        assert!(resolve_summon_blueprint(&bps, 9004021, &[2033022]).is_none());
+        assert!(resolve_summon_blueprint(&bps, 999999900, &[2033022]).is_none());
+    }
+
+    #[test]
+    fn exec_summon_monster_spawns_feixiao_part_from_203302200() {
+        let mut world = BattleWorld::new();
+        let mut boss = Entity::new(EntityId(1), "Monster_203501202", 144.0, 5000.0, true);
+        boss.monster_id = 203501202;
+        boss.monster_template_id = 2035012;
+        boss.summon_ids = vec![2033022];
+        world.add_entity(boss);
+        world
+            .summon_blueprints
+            .insert(2033022, mk_bp(2033022, 2033022, "Monster_2033022"));
+
+        let task = json!({
+            "$type": "RPG.GameCore.SummonMonster",
+            "SummonMonsterDataList": [{
+                "MonsterID": { "IsDynamic": false, "FixedValue": { "Value": 203302200 } },
+                "LocationType": "BeforeCaster"
+            }]
+        });
+        let mut ctx =
+            ExecutionContext::new("Monster_203501202", "Monster_W2_Feixiao_00_IF_Passive01");
+        world.execute_task(&task, &mut ctx).unwrap();
+
+        let summoned: Vec<&Entity> = world
+            .entities
+            .iter()
+            .filter(|e| e.monster_id == 2033022)
+            .collect();
+        assert_eq!(summoned.len(), 1);
+        assert_eq!(
+            summoned[0].master_name.as_deref(),
+            Some("Monster_203501202")
+        );
+        assert_eq!(
+            world.named_targets_map.get("LastSummonMonsters"),
+            Some(&vec![summoned[0].name.clone()])
+        );
+    }
+
+    #[test]
+    fn construct_body_part_records_identify_type_and_resolves_part_entities_across_revive() {
+        let mut world = BattleWorld::new();
+        let mut core = Entity::new(EntityId(1), "Monster_801501204", 120.0, 5000.0, true);
+        core.monster_id = 801501204;
+        core.monster_template_id = 8015012;
+        core.is_unselectable = true;
+        core.summon_ids = vec![801214604, 801314504, 801214704];
+        world.add_entity(core);
+        world
+            .summon_blueprints
+            .insert(801214604, mk_bp(801214604, 8012146, "Monster_801214604"));
+        world
+            .summon_blueprints
+            .insert(801314504, mk_bp(801314504, 8013145, "Monster_801314504"));
+        world
+            .summon_blueprints
+            .insert(801214704, mk_bp(801214704, 8012147, "Monster_801214704"));
+
+        let mut boss_ctx = ExecutionContext::new("Monster_801501204", "Monster_AML_Boss_00_IF");
+        let make_part = |name: &str, mid: i32, offset: i32, identify: Option<i32>| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("$type".into(), json!("RPG.GameCore.ConstructBodyPart"));
+            obj.insert("PartName".into(), json!(name));
+            obj.insert(
+                "MonsterID".into(),
+                json!({ "IsDynamic": false, "FixedValue": { "Value": mid } }),
+            );
+            obj.insert("TeamLocationOffset".into(), json!(offset));
+            if let Some(id_ty) = identify {
+                obj.insert("IdentifyType".into(), json!(id_ty));
+            }
+            Value::Object(obj)
+        };
+
+        // R_Hand omits IdentifyType -> defaults to 1; Middle = 2; L_Hand = 3.
+        world
+            .execute_task(&make_part("R_Hand", 801214604, -3, None), &mut boss_ctx)
+            .unwrap();
+        world
+            .execute_task(&make_part("Middle", 801314504, -2, Some(2)), &mut boss_ctx)
+            .unwrap();
+        world
+            .execute_task(&make_part("L_Hand", 801214704, -1, Some(3)), &mut boss_ctx)
+            .unwrap();
+
+        let r_hand = world.get_entity("Monster_801214604_1").unwrap();
+        let middle = world.get_entity("Monster_801314504_1").unwrap();
+        let l_hand = world.get_entity("Monster_801214704_1").unwrap();
+        assert_eq!(r_hand.body_part_identify_type, Some(1));
+        assert_eq!(middle.body_part_identify_type, Some(2));
+        assert_eq!(l_hand.body_part_identify_type, Some(3));
+
+        // From Middle's AI context, PartEntity0 resolves to the unselectable Core, and PartEntity1..3 resolve to parts.
+        let part2_ctx = ExecutionContext::new("Monster_801314504_1", "Monster_AML_Boss_00_Part2");
+        assert_eq!(
+            resolve_target_alias(&world, "PartEntity0", &part2_ctx),
+            vec!["Monster_801501204".to_string()]
+        );
+        assert_eq!(
+            resolve_target_alias(&world, "PartEntity1", &part2_ctx),
+            vec!["Monster_801214604_1".to_string()]
+        );
+        assert_eq!(
+            resolve_target_alias(&world, "PartEntity2", &part2_ctx),
+            vec!["Monster_801314504_1".to_string()]
+        );
+        assert_eq!(
+            resolve_target_alias(&world, "PartEntity3", &part2_ctx),
+            vec!["Monster_801214704_1".to_string()]
+        );
+
+        // Kill R_Hand -> PartEntity1 becomes empty so ListenPartDie can trigger revive.
+        world
+            .get_entity_mut("Monster_801214604_1")
+            .unwrap()
+            .current_hp = 0.0;
+        world.sync_views();
+        assert!(resolve_target_alias(&world, "PartEntity1", &boss_ctx).is_empty());
+
+        // Reconstruct R_Hand -> PartEntity1 resolves to the newly constructed R_Hand_2 (higher spawn_seq).
+        world
+            .execute_task(&make_part("R_Hand", 801214604, -3, None), &mut boss_ctx)
+            .unwrap();
+        assert_eq!(
+            resolve_target_alias(&world, "PartEntity1", &boss_ctx),
+            vec!["Monster_801214604_2".to_string()]
+        );
+        assert_eq!(
+            resolve_target_alias(&world, "PartEntity1", &part2_ctx),
+            vec!["Monster_801214604_2".to_string()]
+        );
+    }
 }
 
 #[cfg(test)]

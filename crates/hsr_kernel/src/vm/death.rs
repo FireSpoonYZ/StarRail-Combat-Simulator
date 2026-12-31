@@ -52,6 +52,8 @@ pub(in crate::vm) struct DyingBatch {
     remaining: std::collections::VecDeque<(String, String)>,
     pending_commit: Option<(String, String)>,
     notifications: std::collections::VecDeque<(String, String)>,
+    #[serde(default)]
+    pending_part_teardown: Option<(String, String)>,
     pub(in crate::vm) finalized: Vec<String>,
 }
 
@@ -146,6 +148,9 @@ impl BattleWorld {
 
     pub(in crate::vm) fn run_dying_batch(&mut self, batch: &mut DyingBatch, can_suspend: bool) -> RunResult {
         loop {
+            if let Some((dead_tid, killer_id)) = batch.pending_part_teardown.take() {
+                self.teardown_owned_body_parts(&dead_tid, &killer_id)?;
+            }
             // OnBeforeDying may heal the victim. Recheck HP only after the callback returns.
             if let Some((dead_tid, killer_id)) = batch.pending_commit.take() {
                 let dead_info = self
@@ -251,6 +256,7 @@ impl BattleWorld {
                 continue;
             }
             if let Some((tid, killer)) = batch.notifications.pop_front() {
+                batch.pending_part_teardown = Some((tid.clone(), killer.clone()));
                 self.run_listen_die_once(&tid, &killer, can_suspend)?;
                 continue;
             }
@@ -314,6 +320,11 @@ impl BattleWorld {
         }
         self.added_abilities.retain(|(owner, _)| owner != &tail.owner);
         self.active_bp_features.retain(|_, (o, _)| o != &tail.owner);
+        if self.get_entity(&tail.owner).is_some_and(|e| {
+            e.current_hp <= 0.0 && !e.is_infinite_hp && e.listen_die_dispatched
+        }) {
+            self.teardown_owned_body_parts(&tail.owner, "")?;
+        }
         Ok(())
     }
 
@@ -420,7 +431,101 @@ impl BattleWorld {
     }
 
     pub fn dispatch_listen_die_once(&mut self, dead_tid: &str, killer_id: &str) -> Result<(), String> {
-        self.run_listen_die_once(dead_tid, killer_id, false).map_err(Stop::error)
+        self.run_listen_die_once(dead_tid, killer_id, false)
+            .map_err(Stop::error)?;
+        self.teardown_owned_body_parts(dead_tid, killer_id)
+    }
+
+    fn teardown_owned_body_parts(&mut self, dead_tid: &str, killer_id: &str) -> Result<(), String> {
+        let owned_parts: Vec<String> = self
+            .entities
+            .iter()
+            .filter(|e| {
+                e.is_body_part
+                    && e.body_part_owner.as_deref() == Some(dead_tid)
+                    && (e.current_hp > 0.0
+                        || e.is_infinite_hp
+                        || !e.is_unselectable
+                        || !e.listen_die_dispatched
+                        || e.deferred_listen_die
+                        || e.death_state() != crate::entity::DeathState::Dead)
+            })
+            .map(|e| e.name.clone())
+            .collect();
+        if owned_parts.is_empty() {
+            return Ok(());
+        }
+        // Collapse all owned parts simultaneously and clear any pending limbo or
+        // deferred-death state before dispatching their death notifications.
+        let mut part_killers: Vec<(String, String)> = Vec::with_capacity(owned_parts.len());
+        for part_name in owned_parts {
+            let mut part_killer = killer_id.to_string();
+            if let Some(pe) = self.get_entity_mut(&part_name) {
+                let deferred_die_killer = std::mem::take(&mut pe.deferred_listen_die_killer);
+                let deferred_insert_killer = std::mem::take(&mut pe.deferred_insert_death_killer);
+                if !deferred_die_killer.is_empty() {
+                    part_killer = deferred_die_killer;
+                } else if !deferred_insert_killer.is_empty() {
+                    part_killer = deferred_insert_killer;
+                }
+                pe.current_hp = 0.0;
+                pe.is_infinite_hp = false;
+                pe.is_unselectable = true;
+                pe.vm_limbo_pending = false;
+                pe.vm_phase_change_pending = false;
+                pe.clear_limbo_flags();
+                pe.deferred_listen_die = false;
+                pe.locked_hp_thresholds.clear();
+            }
+            self.ready_queue.retain(|n| n != &part_name);
+            self.natural_due_names.remove(&part_name);
+            self.pending_dying_entities.retain(|(n, _)| n != &part_name);
+            self.pending_limbo_after_dying
+                .retain(|(n, _)| n != &part_name);
+            self.pending_skip_dead_enemies
+                .retain(|(n, _)| n != &part_name);
+            self.active_deathrattle_entities.remove(&part_name);
+            part_killers.push((part_name, part_killer));
+        }
+        self.sync_views();
+        // Dispatch each part's OnTriggerDeath/OnListenCharacterDie while its own
+        // modifiers remain inspectable, temporarily detaching the already-dead
+        // owner's modifiers so dead-owner part listeners do not misfire before
+        // finalize_attack_deaths destroys them.
+        let detached_owner_mods: Vec<(u64, bool)> = self
+            .modifier_engine
+            .get_owner_modifier_uids(dead_tid, None)
+            .into_iter()
+            .filter_map(|uid| {
+                let m = self.modifier_engine.get_modifier_mut(uid)?;
+                if m.destroyed {
+                    return None;
+                }
+                let prev = m.stats_detached;
+                m.stats_detached = true;
+                Some((uid, prev))
+            })
+            .collect();
+        let mut notify_res = Ok(());
+        for (part_name, part_killer) in &part_killers {
+            if let Err(err) = self.dispatch_listen_die_once(part_name, part_killer) {
+                notify_res = Err(err);
+                break;
+            }
+        }
+        for (uid, prev) in detached_owner_mods {
+            if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                if !m.destroyed {
+                    m.stats_detached = prev;
+                }
+            }
+        }
+        notify_res?;
+        for (part_name, _) in &part_killers {
+            self.destroy_all_modifiers_with_lifecycle(part_name)?;
+        }
+        self.sync_views();
+        Ok(())
     }
 
     fn run_listen_die_once(&mut self, dead_tid: &str, killer_id: &str, can_suspend: bool) -> RunResult {
@@ -431,29 +536,6 @@ impl BattleWorld {
         }
         if let Some(e) = self.get_entity_mut(dead_tid) {
             e.listen_die_dispatched = true;
-        }
-        let owned_parts: Vec<String> = self
-            .entities
-            .iter()
-            .filter(|e| {
-                e.is_body_part
-                    && e.body_part_owner.as_deref() == Some(dead_tid)
-                    && (e.current_hp > 0.0 || !e.is_unselectable)
-            })
-            .map(|e| e.name.clone())
-            .collect();
-        let owned_parts_any = !owned_parts.is_empty();
-        for part_name in owned_parts {
-            if let Some(pe) = self.get_entity_mut(&part_name) {
-                pe.current_hp = 0.0;
-                pe.is_unselectable = true;
-            }
-            self.ready_queue.retain(|n| n != &part_name);
-            self.natural_due_names.remove(&part_name);
-            self.destroy_all_modifiers_with_lifecycle(&part_name)?;
-        }
-        if owned_parts_any {
-            self.sync_views();
         }
         let (dead_is_enemy, dead_is_memosprite, dead_master) = self
             .get_entity(dead_tid)
@@ -619,9 +701,13 @@ impl BattleWorld {
             let mut result = self.run_listen_die_once(tid, &killer, can_suspend);
             if let Err(Stop::Paused(p)) = &mut result {
                 // Listeners read the dead entity's modifiers until the last callback returns.
-                p.push_limbo_cleanup(tid, is_memosprite, None);
+                // Keep `Some(killer)` so resume tears down owned body parts with the exact
+                // killer before `run_death_modifiers`; `run_listen_die_once` is idempotent once
+                // `listen_die_dispatched` is set.
+                p.push_limbo_cleanup(tid, is_memosprite, Some(killer.clone()));
             }
             result?;
+            self.teardown_owned_body_parts(tid, &killer)?;
         }
         let mut result = self.run_death_modifiers(tid, can_suspend);
         if is_memosprite {
@@ -632,5 +718,538 @@ impl BattleWorld {
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity::DeathState;
+    use serde_json::json;
+
+    #[test]
+    fn owner_death_tears_down_alive_part_with_listen_die_before_cleanup_and_silences_dead_owner() {
+        let mut world = BattleWorld::new();
+        world.add_entity(Entity::new(EntityId(1), "Ally", 100.0, 1000.0, false));
+        let mut boss = Entity::new(EntityId(10), "Boss", 100.0, 1000.0, true);
+        boss.current_hp = 0.0;
+        world.add_entity(boss);
+
+        let mut part = Entity::new(EntityId(11), "Boss_Part", 100.0, 500.0, true);
+        part.is_body_part = true;
+        part.body_part_owner = Some("Boss".to_string());
+        part.locked_hp_thresholds.insert("lock".to_string(), 1.0);
+        world.add_entity(part);
+
+        // Tag modifier on Boss_Part (must still be present during Boss_Part's OnListenCharacterDie,
+        // and removed afterwards).
+        world
+            .bundle_mut()
+            .load_global_modifier_value("PartTagMod", &json!({}));
+        // Caster-bound modifier cast by Boss_Part onto Ally (must be removed during part teardown).
+        world.bundle_mut().load_global_modifier_value(
+            "PartAuraOnAlly",
+            &json!({ "BehaviorFlagList": ["RemoveWhenCasterDead"] }),
+        );
+        // Ally observer: counts OnListenCharacterDie events, checks PartTagMod visibility on the
+        // dying part, and counts OnTriggerDeath on Ally.
+        world.bundle_mut().load_global_modifier_value(
+            "AllyDeathObserver",
+            &json!({
+                "_CallbackList": [
+                    {
+                        "Event": "OnListenCharacterDie",
+                        "CallbackConfig": [
+                            {
+                                "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                                "TargetType": { "Alias": "ModifierOwnerEntity" },
+                                "DynamicKey": { "Value": "TotalDieCount" },
+                                "ContextScope": "TargetEntity",
+                                "Value": { "FixedValue": { "Value": 1 } }
+                            },
+                            {
+                                "$type": "RPG.GameCore.PredicateTaskList",
+                                "Predicate": {
+                                    "$type": "RPG.GameCore.ByIsContainModifier",
+                                    "TargetType": { "Alias": "ParamEntity" },
+                                    "ModifierName": { "Value": "PartTagMod" }
+                                },
+                                "SuccessTaskList": [{
+                                    "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                                    "TargetType": { "Alias": "ModifierOwnerEntity" },
+                                    "DynamicKey": { "Value": "SawPartTagOnDie" },
+                                    "ContextScope": "TargetEntity",
+                                    "Value": { "FixedValue": { "Value": 1 } }
+                                }]
+                            }
+                        ]
+                    },
+                    {
+                        "Event": "OnTriggerDeath",
+                        "CallbackConfig": [{
+                            "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                            "TargetType": { "Alias": "ModifierOwnerEntity" },
+                            "DynamicKey": { "Value": "AllyTriggerDeath" },
+                            "ContextScope": "TargetEntity",
+                            "Value": { "FixedValue": { "Value": 1 } }
+                        }]
+                    }
+                ]
+            }),
+        );
+        // Boss-owned part-death listener (models AML_Boss ListenAllPartDie / DawnsEye BreakController):
+        // must NOT fire during Boss's own OnListenCharacterDie (parts still alive -> AllTeammate > 0)
+        // and must NOT fire during Boss_Part's teardown OnListenCharacterDie (Boss mods detached).
+        world.bundle_mut().load_global_modifier_value(
+            "BossListenAllPartDie",
+            &json!({
+                "_CallbackList": [{
+                    "Event": "OnListenCharacterDie",
+                    "CallbackConfig": [{
+                        "$type": "RPG.GameCore.PredicateTaskList",
+                        "Predicate": {
+                            "$type": "RPG.GameCore.ByCompareCharacterNumber",
+                            "TargetType": { "Alias": "AllTeammate" },
+                            "CompareType": "Equal",
+                            "CompareNumber": { "FixedValue": { "Value": 0 } }
+                        },
+                        "SuccessTaskList": [{
+                            "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                            "TargetType": { "Alias": "ModifierOwnerEntity" },
+                            "DynamicKey": { "Value": "DeadBossMisfired" },
+                            "ContextScope": "TargetEntity",
+                            "Value": { "FixedValue": { "Value": 1 } }
+                        }]
+                    }]
+                }]
+            }),
+        );
+        // Boss self-die modifier (models MMonster_AML_Boss_00_IF_Die_Camera): MUST still fire on
+        // Boss's own OnListenCharacterDie.
+        world.bundle_mut().load_global_modifier_value(
+            "BossDieCamera",
+            &json!({
+                "_CallbackList": [{
+                    "Event": "OnListenCharacterDie",
+                    "CallbackConfig": [{
+                        "$type": "RPG.GameCore.PredicateTaskList",
+                        "Predicate": {
+                            "$type": "RPG.GameCore.ByIsContainModifier",
+                            "TargetType": { "Alias": "ParamEntity" },
+                            "ModifierName": { "Value": "BossDieCamera" }
+                        },
+                        "SuccessTaskList": [{
+                            "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                            "TargetType": { "Alias": "ModifierOwnerEntity" },
+                            "DynamicKey": { "Value": "BossCameraFired" },
+                            "ContextScope": "TargetEntity",
+                            "Value": { "FixedValue": { "Value": 1 } }
+                        }]
+                    }]
+                }]
+            }),
+        );
+
+        world
+            .grant_modifier_simple("Boss_Part", "Boss_Part", "PartTagMod")
+            .unwrap();
+        world
+            .grant_modifier_simple("Ally", "Boss_Part", "PartAuraOnAlly")
+            .unwrap();
+        world
+            .grant_modifier_simple("Ally", "Ally", "AllyDeathObserver")
+            .unwrap();
+        world
+            .grant_modifier_simple("Boss", "Boss", "BossListenAllPartDie")
+            .unwrap();
+        world
+            .grant_modifier_simple("Boss", "Boss", "BossDieCamera")
+            .unwrap();
+
+        world.ready_queue.push("Boss_Part".to_string());
+        world.natural_due_names.insert("Boss_Part".to_string());
+        world
+            .pending_dying_entities
+            .push(("Boss".to_string(), "Ally".to_string()));
+        world
+            .pending_limbo_after_dying
+            .push(("Boss_Part".to_string(), "Ally".to_string()));
+        world
+            .pending_skip_dead_enemies
+            .push(("Boss_Part".to_string(), "Ally".to_string()));
+
+        // Settle through the normal dying batch + finalize_attack_deaths path.
+        world.settle_attack_boundary().unwrap();
+
+        let part_after = world.get_entity("Boss_Part").unwrap();
+        assert_eq!(part_after.current_hp, 0.0);
+        assert!(part_after.is_unselectable);
+        assert!(part_after.listen_die_dispatched);
+        assert!(!part_after.deferred_listen_die);
+        assert_eq!(part_after.death_state(), DeathState::Dead);
+        assert!(part_after.locked_hp_thresholds.is_empty());
+
+        // Queues and part modifiers (including RemoveWhenCasterDead on Ally) are cleaned up.
+        assert!(!world.ready_queue.iter().any(|n| n == "Boss_Part"));
+        assert!(!world.natural_due_names.contains("Boss_Part"));
+        assert!(world.pending_dying_entities.is_empty());
+        assert!(world.pending_limbo_after_dying.is_empty());
+        assert!(world.pending_skip_dead_enemies.is_empty());
+        assert!(world
+            .modifier_engine
+            .get_owner_modifier_uids("Boss_Part", None)
+            .is_empty());
+        assert!(!world
+            .modifier_engine
+            .has_modifier("Ally", "PartAuraOnAlly", None));
+
+        // Event semantics: Boss + Boss_Part both dispatched OnListenCharacterDie & OnTriggerDeath,
+        // PartTagMod was inspectable during Boss_Part's OnListenCharacterDie, BossDieCamera fired,
+        // and BossListenAllPartDie never misfired on the dead Boss.
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("Ally", dotnet_hash("TotalDieCount")),
+            Some(2.0)
+        );
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("Ally", dotnet_hash("SawPartTagOnDie")),
+            Some(1.0)
+        );
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("Ally", dotnet_hash("AllyTriggerDeath")),
+            Some(2.0)
+        );
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("Boss", dotnet_hash("BossCameraFired")),
+            Some(1.0)
+        );
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("Boss", dotnet_hash("DeadBossMisfired")),
+            None
+        );
+    }
+
+    #[test]
+    fn owner_death_clears_unselectable_limbo_and_deferred_insert_parts_without_double_fire() {
+        let mut world = BattleWorld::new();
+        world.add_entity(Entity::new(EntityId(1), "AllyA", 100.0, 1000.0, false));
+        world.add_entity(Entity::new(EntityId(2), "AllyB", 100.0, 1000.0, false));
+
+        let mut boss = Entity::new(EntityId(10), "Boss", 100.0, 1000.0, true);
+        boss.current_hp = 0.0;
+        world.add_entity(boss);
+
+        // Part 1: already at 0 HP and already is_unselectable=true, stuck in DeathrattleLimbo
+        // with deferred_listen_die (e.g. AML_Boss_00_Part1/Part3 in 420291).
+        let mut limbo_part = Entity::new(EntityId(11), "LimboPart", 100.0, 500.0, true);
+        limbo_part.is_body_part = true;
+        limbo_part.body_part_owner = Some("Boss".to_string());
+        limbo_part.current_hp = 0.0;
+        limbo_part.is_unselectable = true;
+        limbo_part.in_deathrattle_limbo = true;
+        limbo_part.deferred_listen_die = true;
+        limbo_part.deferred_listen_die_killer = "AllyA".to_string();
+        limbo_part.pending_deathrattle_actions = 1;
+        limbo_part.die_immediately_after_deathrattle = true;
+        world.add_entity(limbo_part);
+
+        // Part 2: already at 0 HP and is_unselectable=true, waiting in DeferredInsertDeath.
+        let mut insert_part = Entity::new(EntityId(12), "InsertPart", 100.0, 500.0, true);
+        insert_part.is_body_part = true;
+        insert_part.body_part_owner = Some("Boss".to_string());
+        insert_part.current_hp = 0.0;
+        insert_part.is_unselectable = true;
+        insert_part.deferred_insert_death_killer = "AllyA".to_string();
+        world.add_entity(insert_part);
+
+        // Part 3: already confirmed dead earlier (listen_die_dispatched=true) with
+        // is_unselectable=false; must become unselectable without double-firing OnListenCharacterDie.
+        let mut dead_part = Entity::new(EntityId(13), "AlreadyDeadPart", 100.0, 500.0, true);
+        dead_part.is_body_part = true;
+        dead_part.body_part_owner = Some("Boss".to_string());
+        dead_part.current_hp = 0.0;
+        dead_part.is_unselectable = false;
+        dead_part.listen_die_dispatched = true;
+        world.add_entity(dead_part);
+
+        world.bundle_mut().load_global_modifier_value(
+            "CountTriggerDeath",
+            &json!({
+                "_CallbackList": [{
+                    "Event": "OnTriggerDeath",
+                    "CallbackConfig": [{
+                        "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                        "TargetType": { "Alias": "ModifierOwnerEntity" },
+                        "DynamicKey": { "Value": "TDCount" },
+                        "ContextScope": "TargetEntity",
+                        "Value": { "FixedValue": { "Value": 1 } }
+                    }]
+                }]
+            }),
+        );
+        world.bundle_mut().load_global_modifier_value(
+            "CountListenDie",
+            &json!({
+                "_CallbackList": [{
+                    "Event": "OnListenCharacterDie",
+                    "CallbackConfig": [{
+                        "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                        "TargetType": { "Alias": "ModifierOwnerEntity" },
+                        "DynamicKey": { "Value": "DieCount" },
+                        "ContextScope": "TargetEntity",
+                        "Value": { "FixedValue": { "Value": 1 } }
+                    }]
+                }]
+            }),
+        );
+        world
+            .grant_modifier_simple("AllyA", "AllyA", "CountTriggerDeath")
+            .unwrap();
+        world
+            .grant_modifier_simple("AllyB", "AllyB", "CountTriggerDeath")
+            .unwrap();
+        world
+            .grant_modifier_simple("AllyB", "AllyB", "CountListenDie")
+            .unwrap();
+
+        world.dispatch_listen_die_once("Boss", "AllyB").unwrap();
+
+        for name in ["LimboPart", "InsertPart", "AlreadyDeadPart"] {
+            let e = world.get_entity(name).unwrap();
+            assert_eq!(e.current_hp, 0.0, "{name} current_hp");
+            assert!(e.is_unselectable, "{name} is_unselectable");
+            assert!(e.listen_die_dispatched, "{name} listen_die_dispatched");
+            assert!(!e.deferred_listen_die, "{name} deferred_listen_die");
+            assert!(e.deferred_listen_die_killer.is_empty(), "{name} die killer");
+            assert!(
+                e.deferred_insert_death_killer.is_empty(),
+                "{name} insert killer"
+            );
+            assert_eq!(e.death_state(), DeathState::Dead, "{name} death_state");
+        }
+        // Deferred killers on LimboPart and InsertPart are preserved (AllyA x2),
+        // while Boss attributes OnTriggerDeath to AllyB (x1).
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("AllyA", dotnet_hash("TDCount")),
+            Some(2.0)
+        );
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("AllyB", dotnet_hash("TDCount")),
+            Some(1.0)
+        );
+        // Total OnListenCharacterDie = Boss + LimboPart + InsertPart (3), NOT AlreadyDeadPart.
+        assert_eq!(
+            world
+                .entity_dynamics
+                .get_str("AllyB", dotnet_hash("DieCount")),
+            Some(3.0)
+        );
+    }
+
+    #[test]
+    fn finalize_limbo_pause_in_listen_die_preserves_killer_and_matches_direct_parity() {
+        let mut base = BattleWorld::new();
+        base.set_free_run_rng_seed(Some(71));
+        base.add_entity(Entity::new(EntityId(1), "AllyA", 100.0, 1000.0, false));
+        base.add_entity(Entity::new(EntityId(2), "AllyB", 100.0, 1000.0, false));
+
+        let mut boss = Entity::new(EntityId(10), "Boss", 100.0, 1000.0, true);
+        boss.current_hp = 0.0;
+        boss.in_deathrattle_limbo = true;
+        boss.deferred_listen_die = true;
+        boss.deferred_listen_die_killer = "AllyA".to_string();
+        base.add_entity(boss);
+
+        let mut part = Entity::new(EntityId(11), "Boss_Part", 100.0, 500.0, true);
+        part.is_body_part = true;
+        part.body_part_owner = Some("Boss".to_string());
+        base.add_entity(part);
+
+        base.bundle_mut()
+            .load_global_modifier_value("BossTag", &json!({}));
+        base.bundle_mut()
+            .load_global_modifier_value("PartTag", &json!({}));
+        base.bundle_mut().load_global_modifier_value(
+            "StochasticOnBossDie",
+            &json!({
+                "_CallbackList": [
+                    {
+                        "Event": "OnListenCharacterDie",
+                        "CallbackConfig": [
+                            {
+                                "$type": "RPG.GameCore.PredicateTaskList",
+                                "Predicate": {
+                                    "$type": "RPG.GameCore.ByIsContainModifier",
+                                    "TargetType": { "Alias": "ParamEntity" },
+                                    "ModifierName": { "Value": "BossTag" }
+                                },
+                                "SuccessTaskList": [{
+                                    "$type": "RPG.GameCore.Retarget",
+                                    "TargetType": { "Alias": "AllLightTeam" },
+                                    "ByRandom": true,
+                                    "MaxNumber": { "FixedValue": { "Value": 1 } },
+                                    "TaskList": [{
+                                        "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                                        "TargetType": { "Alias": "ParamEntity" },
+                                        "DynamicKey": { "Value": "PickedOnBossDie" },
+                                        "ContextScope": "TargetEntity",
+                                        "Value": { "FixedValue": { "Value": 1 } }
+                                    }]
+                                }]
+                            },
+                            {
+                                "$type": "RPG.GameCore.PredicateTaskList",
+                                "Predicate": {
+                                    "$type": "RPG.GameCore.ByIsContainModifier",
+                                    "TargetType": { "Alias": "ParamEntity" },
+                                    "ModifierName": { "Value": "PartTag" }
+                                },
+                                "SuccessTaskList": [{
+                                    "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                                    "TargetType": { "Alias": "ModifierOwnerEntity" },
+                                    "DynamicKey": { "Value": "SawPartDieWithTag" },
+                                    "ContextScope": "TargetEntity",
+                                    "Value": { "FixedValue": { "Value": 1 } }
+                                }]
+                            }
+                        ]
+                    },
+                    {
+                        "Event": "OnTriggerDeath",
+                        "CallbackConfig": [{
+                            "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                            "TargetType": { "Alias": "ModifierOwnerEntity" },
+                            "DynamicKey": { "Value": "AllyATriggerDeath" },
+                            "ContextScope": "TargetEntity",
+                            "Value": { "FixedValue": { "Value": 1 } }
+                        }]
+                    }
+                ]
+            }),
+        );
+        base.bundle_mut().load_global_modifier_value(
+            "BossDeadPartGuard",
+            &json!({
+                "_CallbackList": [{
+                    "Event": "OnListenCharacterDie",
+                    "CallbackConfig": [{
+                        "$type": "RPG.GameCore.PredicateTaskList",
+                        "Predicate": {
+                            "$type": "RPG.GameCore.ByIsContainModifier",
+                            "TargetType": { "Alias": "ParamEntity" },
+                            "ModifierName": { "Value": "PartTag" }
+                        },
+                        "SuccessTaskList": [{
+                            "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                            "TargetType": { "Alias": "ModifierOwnerEntity" },
+                            "DynamicKey": { "Value": "DeadBossMisfired" },
+                            "ContextScope": "TargetEntity",
+                            "Value": { "FixedValue": { "Value": 1 } }
+                        }]
+                    }]
+                }]
+            }),
+        );
+
+        base.grant_modifier_simple("Boss", "Boss", "BossTag")
+            .unwrap();
+        base.grant_modifier_simple("Boss", "Boss", "BossDeadPartGuard")
+            .unwrap();
+        base.grant_modifier_simple("Boss_Part", "Boss_Part", "PartTag")
+            .unwrap();
+        base.grant_modifier_simple("AllyA", "AllyA", "StochasticOnBossDie")
+            .unwrap();
+
+        let mut direct = base.clone();
+        direct.finalize_limbo_entity("Boss").unwrap();
+
+        let mut paused = base;
+        paused.pause_retargets(true).unwrap();
+        let mut cont = paused.finalize_limbo_at_draw("Boss", true).unwrap();
+        assert!(cont.is_some(), "expected pause on stochastic Retarget");
+        assert!(paused.pending_random().is_some());
+        // While paused mid-OnListenCharacterDie, Boss's modifiers remain live and Boss_Part
+        // has not been torn down yet.
+        assert!(paused.modifier_engine.has_modifier("Boss", "BossTag", None));
+        assert_eq!(paused.get_entity("Boss_Part").unwrap().current_hp, 500.0);
+
+        let mut stops = 0;
+        while cont.is_some() {
+            let point = paused.pending_random().unwrap();
+            stops += 1;
+            paused.resume_ability(&mut cont, &point.id, None).unwrap();
+        }
+        assert_eq!(stops, 1);
+        assert!(paused.pending_random().is_none());
+
+        // Bit-for-bit parity between paused resume and direct execution:
+        // AllyA receives OnTriggerDeath for BOTH Boss and torn-down Boss_Part (2.0).
+        for (label, w) in [("direct", &direct), ("paused", &paused)] {
+            let part_after = w.get_entity("Boss_Part").unwrap();
+            assert_eq!(part_after.current_hp, 0.0, "{label} part HP");
+            assert!(part_after.is_unselectable, "{label} part unselectable");
+            assert!(part_after.listen_die_dispatched, "{label} part listen_die");
+            assert_eq!(
+                part_after.death_state(),
+                DeathState::Dead,
+                "{label} part dead"
+            );
+            assert!(
+                w.modifier_engine
+                    .get_owner_modifier_uids("Boss", None)
+                    .is_empty(),
+                "{label} boss mods destroyed"
+            );
+            assert!(
+                w.modifier_engine
+                    .get_owner_modifier_uids("Boss_Part", None)
+                    .is_empty(),
+                "{label} part mods destroyed"
+            );
+            assert_eq!(
+                w.entity_dynamics
+                    .get_str("AllyA", dotnet_hash("AllyATriggerDeath")),
+                Some(2.0),
+                "{label} killer OnTriggerDeath preserved"
+            );
+            assert_eq!(
+                w.entity_dynamics
+                    .get_str("AllyA", dotnet_hash("SawPartDieWithTag")),
+                Some(1.0),
+                "{label} part tag visible on die"
+            );
+            assert_eq!(
+                w.entity_dynamics
+                    .get_str("Boss", dotnet_hash("DeadBossMisfired")),
+                None,
+                "{label} dead boss did not misfire"
+            );
+        }
+        assert_eq!(paused.random_cursor(), direct.random_cursor());
+        assert_eq!(paused.random_events(), direct.random_events());
+        for ally in ["AllyA", "AllyB"] {
+            assert_eq!(
+                paused
+                    .entity_dynamics
+                    .get_str(ally, dotnet_hash("PickedOnBossDie")),
+                direct
+                    .entity_dynamics
+                    .get_str(ally, dotnet_hash("PickedOnBossDie")),
+                "{ally} PickedOnBossDie parity"
+            );
+        }
     }
 }
