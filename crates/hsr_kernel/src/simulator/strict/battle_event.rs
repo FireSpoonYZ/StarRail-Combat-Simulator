@@ -1,6 +1,7 @@
 //! Player-controlled TurnInsertAction: an event skill can open a fresh control
 //! choice via UseSkillOneMore without ending the insert or the enclosing turn.
 use super::{ActionKind, TurnSimulator};
+use crate::entity::Entity;
 use crate::vm::world::BattleEventSkillMeta;
 
 impl TurnSimulator {
@@ -11,6 +12,44 @@ impl TurnSimulator {
             .world
             .get_entity(actor)
             .is_some_and(|e| e.is_battle_event && e.is_player_controlled && !e.is_enemy)
+    }
+
+    pub(crate) fn is_manual_assist_ultra_entity(&self, e: &Entity) -> bool {
+        if !self.strict.manual_assist_ultra
+            || !e.is_battle_event
+            || e.is_enemy
+            || e.is_countdown
+            || e.is_dummy
+            || e.is_stage_controller
+            || e.have_action_delay
+            || !e.is_player_controlled
+            || e.battle_event_sub_type != "AssistEvent"
+            || e.max_energy <= 0.0
+        {
+            return false;
+        }
+        let key = self
+            .world
+            .control_skill_mapping
+            .get(&(e.name.clone(), "ControlSkill03".into()))
+            .map(String::as_str)
+            .unwrap_or("Skill03");
+        self.world
+            .battle_event_skills
+            .get(&e.name)
+            .and_then(|skills| skills.get(key))
+            .is_some_and(|meta| {
+                meta.skill_type == "Ultra"
+                    && !meta.entry_ability.is_empty()
+                    && matches!(meta.use_type.as_str(), "SelectEntity" | "UIButtonClick")
+                    && (meta.sp_need > 0.0 || self.ultimate_energy_required(&e.name) > 0.0)
+            })
+    }
+
+    pub(crate) fn is_manual_assist_ultra(&self, actor: &str) -> bool {
+        self.world
+            .get_entity(actor)
+            .is_some_and(|e| self.is_manual_assist_ultra_entity(e))
     }
 
     pub(super) fn event_skill(

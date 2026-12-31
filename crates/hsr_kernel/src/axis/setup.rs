@@ -35,6 +35,8 @@ pub struct BattleInput {
     pub initial_bp: i32,
     pub max_turns: usize,
     pub elation_damage: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual_assist_ultra: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -421,7 +423,7 @@ impl BattleInput {
             spec.entry_toughness = Some(stance);
             attack_id = Some(id);
         }
-        let (sim, opening) = prepare_battle(
+        let (mut sim, opening) = prepare_battle(
             loader,
             &spec,
             Some(AxisSetup {
@@ -432,6 +434,7 @@ impl BattleInput {
                 setup_only,
             }),
         )?;
+        sim.set_manual_assist_ultra(self.manual_assist_ultra)?;
         Ok(PreparedBattle {
             config: self,
             index: loader
@@ -506,6 +509,15 @@ impl ResolvedSetup {
 }
 
 impl PreparedBattle<'_> {
+    /// Static wave and environment descriptions, before any entry RNG.
+    pub fn stage(&self) -> &CompiledStageSpec {
+        &self.setup.opening.stage
+    }
+
+    pub fn environment_buff_id(&self) -> Option<i64> {
+        self.setup.environment_buff_id
+    }
+
     pub(super) fn checkpoint_bundle(&self) -> &Arc<crate::vm::ir::CompiledAbilityBundle> {
         &self.sim.world.bundle
     }
@@ -719,6 +731,12 @@ mod tests {
         assert_eq!(input(ORIGINAL).training, None);
         assert_eq!(input(ORIGINAL).pre_battle, None);
         assert_eq!(input(TRAINED).training, Some(Training::MaxAvailable));
+        assert!(!input(TRAINED).manual_assist_ultra);
+        let mut manual = input(TRAINED);
+        manual.manual_assist_ultra = true;
+        let encoded = json!(manual);
+        assert_eq!(encoded["manualAssistUltra"], json!(true));
+        assert_eq!(serde_json::from_value::<BattleInput>(encoded).unwrap(), manual);
         for invalid in [
             json!({"mode":"MEMORY_OF_CHAOS", "tierce":false}),
             json!({"mode":"APOCALYPTIC_SHADOW", "groupId":3024}),

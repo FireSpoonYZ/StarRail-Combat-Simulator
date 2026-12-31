@@ -1207,3 +1207,401 @@ fn pearl_rank01_shared_limit_force_kill_and_blocked_heal() {
     );
     assert!(sim.world.pending_dying_entities.is_empty());
 }
+
+#[test]
+#[ignore = "requires fixed 4.8.0 battle data and a large Rust test stack"]
+fn peak_30512022_manual_assist_60051_menu_defer_settle_and_replay() {
+    use hsr_kernel::axis::{
+        coverage::{audit_branch_coverage, AuditVerdict, BranchAuditOptions},
+        session::{verify_axis, Session},
+        PeakOptions, Tier,
+    };
+    use hsr_kernel::simulator::strict::Reject;
+
+    const ASSIST: &str = "BattleEvent_60051";
+    const COMPANION: &str = "BattleEvent_60052";
+    const ASSIST_ABILITY: &str = "Monster_W5_Gluttony_01_BE_Phase01";
+    let (legacy_cfg, mut loader) = peak_fixture();
+    let axis = axis_sources::peak_current_verdict();
+    assert_eq!(axis.len(), 437);
+
+    // 1. Default mode keeps the 437-step automatic replay intact (2 auto_ultras).
+    let (legacy_summary, legacy_session) = replay_axis(&legacy_cfg, &mut loader, &axis, 71);
+    assert_eq!(legacy_summary.consumed, 437);
+    assert!(matches!(legacy_summary.outcome, Outcome::Victory(_)));
+    let legacy_session = legacy_session.unwrap();
+    let legacy_trace = legacy_session.trace();
+    assert_eq!(legacy_trace.auto_ultras.len(), 2);
+    assert!(legacy_trace.auto_ultras.iter().all(|a| a.actor == ASSIST && a.skill_key == "Skill03"));
+    assert_eq!(legacy_trace.damage.len(), 5890);
+
+    // 2. Explicit manual mode on the same 30512022 seed 71 battle.
+    let mut manual_cfg = legacy_cfg.clone();
+    manual_cfg.manual_assist_ultra = true;
+    let assist_cmd = Command::Cast {
+        actor: ASSIST.into(),
+        kind: ActionKind::Ultimate,
+        skill_key: "Skill03".into(),
+        targets: vec![KING.into()],
+    };
+    let assist_energy = |s: &Session<'_>| {
+        s.snapshot()
+            .units
+            .iter()
+            .find(|u| u.entity.name == ASSIST)
+            .map(|u| u.entity.energy)
+    };
+    let boss_hp = |s: &Session<'_>| {
+        let snap = s.snapshot();
+        let u = snap.units.iter().find(|u| u.entity.name == KING).unwrap();
+        (u.entity.current_hp, u.max_hp)
+    };
+
+    let mut session = Session::new(&manual_cfg, &mut loader, 71).unwrap();
+    let mut saw_cup = 0usize;
+    let mut saw_gun = 0usize;
+    let mut saw_below_full = 0usize;
+    let mut saw_energy_blocker = 0usize;
+    let mut saw_insert_blocker = 0usize;
+    let mut max_below_full = 0.0_f64;
+
+    let first_full = loop {
+        let Boundary::Decision(d) = session.advance() else {
+            panic!("expected decision before 60051 reached full energy");
+        };
+        if d.anchor.actor == "BattleEvent_20053" {
+            saw_cup += 1;
+            assert!(!d.legal.contains(&assist_cmd));
+        }
+        if d.anchor.actor == "BattleEvent_20042" {
+            saw_gun += 1;
+            assert!(!d.legal.contains(&assist_cmd));
+        }
+        assert!(
+            !d.legal.iter().any(|c| matches!(c, Command::Cast { actor, .. } if actor == COMPANION))
+                && !d.unavailable.iter().any(|u| u.actor == COMPANION),
+            "non-player companion 60052 must never appear in menu"
+        );
+        if let Some(ep) = assist_energy(&session) {
+            if ep >= 100.0 - 1e-4 {
+                break d;
+            }
+            saw_below_full += 1;
+            max_below_full = max_below_full.max(ep);
+            assert!(!d.legal.contains(&assist_cmd), "60051 must not appear at energy {ep}");
+            if let Some(u) = d.unavailable.iter().find(|u| u.actor == ASSIST) {
+                if u.reason.contains("energy") {
+                    saw_energy_blocker += 1;
+                } else if u.reason.contains("current insert does not allow an ultimate") {
+                    saw_insert_blocker += 1;
+                } else {
+                    panic!("unexpected 60051 unavailable reason at {:?}: {u:?}", d.anchor);
+                }
+            }
+            let mut probe = session.fork();
+            assert!(matches!(
+                probe.submit(&Step {
+                    anchor: d.anchor.clone(),
+                    command: assist_cmd.clone(),
+                }),
+                Err(Reject::Illegal(_))
+            ));
+        } else {
+            assert!(!d.legal.contains(&assist_cmd));
+        }
+        let step = &axis[session.prefix().len()];
+        assert_eq!(d.anchor, step.anchor, "prefix diverged before 60051 reached 100 SP");
+        session.submit(step).unwrap();
+    };
+
+    assert!(saw_cup >= 3 && saw_gun >= 5, "cup={saw_cup} gun={saw_gun}");
+    assert!(
+        saw_below_full > 0 && saw_energy_blocker > 0 && saw_insert_blocker > 0
+            && max_below_full > 0.0 && max_below_full < 100.0,
+        "below={saw_below_full} energy_blk={saw_energy_blocker} insert_blk={saw_insert_blocker} max_ep={max_below_full}"
+    );
+    assert_eq!(assist_energy(&session), Some(100.0));
+    assert!(session.trace().auto_ultras.is_empty(), "must not auto-consume before menu opens");
+    assert!(first_full.legal.contains(&assist_cmd), "legal={:?}", first_full.legal);
+    let view = session.player_view().unwrap();
+    assert_eq!(
+        view.target_options(ASSIST, ActionKind::Ultimate, "Skill03"),
+        vec![&[KING.to_string()][..]]
+    );
+    // Reject illegal target lists without mutating state.
+    let cursor_before = session.snapshot().random_cursor;
+    for bad_targets in [vec![], vec!["UID_1506".into()], vec![HAND.into()]] {
+        assert!(matches!(
+            session.submit(&Step {
+                anchor: first_full.anchor.clone(),
+                command: Command::Cast {
+                    actor: ASSIST.into(),
+                    kind: ActionKind::Ultimate,
+                    skill_key: "Skill03".into(),
+                    targets: bad_targets,
+                },
+            }),
+            Err(Reject::Illegal(_))
+        ));
+    }
+    assert_eq!(assist_energy(&session), Some(100.0));
+    assert_eq!(session.snapshot().random_cursor, cursor_before);
+
+    // 3. Branch A: press immediately at the first full-energy window.
+    let mut press_now = session.fork();
+    let (hp_before, boss_max_hp) = boss_hp(&press_now);
+    let elation_before = press_now.snapshot().elation_points;
+    let receipt = press_now
+        .submit(&Step {
+            anchor: first_full.anchor.clone(),
+            command: assist_cmd.clone(),
+        })
+        .unwrap();
+    assert_eq!(receipt.ability.as_deref(), Some(ASSIST_ABILITY));
+    assert_eq!(receipt.executed_targets.as_deref(), Some(&[KING.to_string()][..]));
+    assert_eq!(
+        (receipt.energy_before, receipt.energy_after, receipt.energy_spent, receipt.completed),
+        (Some(100.0), Some(0.0), 100.0, true)
+    );
+    assert_eq!(assist_energy(&press_now), Some(0.0));
+    let (hp_after, _) = boss_hp(&press_now);
+    assert!(((hp_before - hp_after) - boss_max_hp * 0.04).abs() < 1e-4);
+    assert!(press_now.snapshot().elation_points > elation_before);
+    let trace_now = press_now.trace();
+    let hits = &trace_now.damage[receipt.dmg_log_start..receipt.dmg_log_end];
+    assert_eq!(hits.len(), 8);
+    assert!(hits
+        .iter()
+        .all(|h| h.actor == ASSIST && h.target == KING && (h.final_dmg - boss_max_hp * 0.005).abs() < 1e-6));
+    assert!(trace_now.turns.iter().any(|t| t.action_seq == receipt.action
+        && t.actor_name == ASSIST
+        && t.action_kind == "Ultimate"
+        && t.ability_name == ASSIST_ABILITY
+        && t.targets == [KING]));
+    assert!(trace_now.auto_ultras.is_empty());
+    // Next decision cannot double-cast 60051, and advancing across ResetTurn never auto-fires it.
+    let mut advanced_turns = 0usize;
+    let start_turn = first_full.anchor.turn;
+    while advanced_turns < 2 {
+        let Boundary::Decision(d) = press_now.advance() else {
+            panic!("expected decision after immediate 60051 cast");
+        };
+        assert!(!d.legal.contains(&assist_cmd));
+        assert!(press_now.trace().auto_ultras.is_empty());
+        if d.anchor.turn > start_turn {
+            advanced_turns += 1;
+        }
+        let cmd = if d.legal.contains(&Command::Wait) {
+            Command::Wait
+        } else {
+            d.legal[0].clone()
+        };
+        press_now.submit(&Step { anchor: d.anchor, command: cmd }).unwrap();
+    }
+    let rec_now = press_now.prefix().to_vec();
+    let (rep_now, rep_now_s) = replay_axis(&manual_cfg, &mut loader, &rec_now, 71);
+    assert_eq!(rep_now.consumed, rec_now.len());
+    assert!(matches!(rep_now.outcome, Outcome::Exhausted { .. }));
+    let rep_now_s = rep_now_s.unwrap();
+    assert_eq!(rep_now_s.trace().damage, press_now.trace().damage);
+    assert_eq!(rep_now_s.trace().random, press_now.trace().random);
+    assert!(rep_now_s.trace().controls.is_empty());
+    assert!(rep_now_s.trace().auto_ultras.is_empty());
+    assert!(rep_now_s.trace().random.iter().all(|e| e.source == RandomSource::Natural));
+    // Replaying the manual axis under legacy auto mode must fail instead of silently drifting.
+    let (wrong_mode, _) = replay_axis(&legacy_cfg, &mut loader, &rec_now, 71);
+    assert!(
+        matches!(wrong_mode.outcome, Outcome::WrongAnchor { .. } | Outcome::Illegal { .. }),
+        "unexpected wrong-mode outcome: {wrong_mode:?}"
+    );
+
+    // 4. Branch B: defer at first full-energy window across ResetTurn -> later turn, then press!
+    let mut defer = session.fork();
+    let defer_cmd = if first_full.legal.contains(&Command::Wait) {
+        Command::Wait
+    } else {
+        first_full
+            .legal
+            .iter()
+            .find(|c| *c != &assist_cmd)
+            .unwrap()
+            .clone()
+    };
+    defer
+        .submit(&Step {
+            anchor: first_full.anchor.clone(),
+            command: defer_cmd,
+        })
+        .unwrap();
+    let mut saw_after_turn = false;
+    let later_window = loop {
+        let Boundary::Decision(d) = defer.advance() else {
+            panic!("expected later decision while holding 60051");
+        };
+        assert_eq!(assist_energy(&defer), Some(100.0), "60051 was auto-consumed while deferred at {:?}", d.anchor);
+        assert!(defer.trace().auto_ultras.is_empty());
+        if d.anchor.window == Window::AfterTurn {
+            saw_after_turn = true;
+            assert!(d.legal.contains(&assist_cmd), "60051 must still be legal at AfterTurn");
+            assert!(d.legal.contains(&Command::Wait));
+        }
+        if d.anchor.turn > start_turn && d.legal.contains(&assist_cmd) {
+            break d;
+        }
+        let next_cmd = if d.legal.contains(&Command::Wait) {
+            Command::Wait
+        } else {
+            d.legal.iter().find(|c| *c != &assist_cmd).unwrap().clone()
+        };
+        defer.submit(&Step { anchor: d.anchor, command: next_cmd }).unwrap();
+    };
+    assert!(saw_after_turn, "must hold across ResetTurn -> AfterTurn without auto-consumption");
+    assert!(later_window.anchor.turn > start_turn);
+
+    // Branch C: keep deferring from enemy BeforeAction into a later ally Primary turn,
+    // cast 60051 inside Primary, and confirm the ally's Primary menu re-opens without 60051.
+    let mut hold_to_primary = defer.fork();
+    let mut cursor_window = later_window.clone();
+    let primary_window = loop {
+        if cursor_window.anchor.window == Window::Primary && cursor_window.legal.contains(&assist_cmd) {
+            break cursor_window;
+        }
+        let next_cmd = if cursor_window.legal.contains(&Command::Wait) {
+            Command::Wait
+        } else {
+            cursor_window.legal.iter().find(|c| *c != &assist_cmd).unwrap().clone()
+        };
+        hold_to_primary
+            .submit(&Step {
+                anchor: cursor_window.anchor,
+                command: next_cmd,
+            })
+            .unwrap();
+        let Boundary::Decision(d) = hold_to_primary.advance() else {
+            panic!("expected later ally Primary window while holding 60051");
+        };
+        assert_eq!(assist_energy(&hold_to_primary), Some(100.0));
+        assert!(hold_to_primary.trace().auto_ultras.is_empty());
+        cursor_window = d;
+    };
+    let primary_receipt = hold_to_primary
+        .submit(&Step {
+            anchor: primary_window.anchor.clone(),
+            command: assist_cmd.clone(),
+        })
+        .unwrap();
+    assert_eq!(
+        (primary_receipt.energy_before, primary_receipt.energy_after, primary_receipt.energy_spent),
+        (Some(100.0), Some(0.0), 100.0)
+    );
+    let Boundary::Decision(reopened) = hold_to_primary.advance() else {
+        panic!("expected ally Primary menu to reopen after 60051 cast");
+    };
+    assert_eq!(reopened.anchor.window, Window::Primary);
+    assert_eq!(reopened.anchor.actor, primary_window.anchor.actor);
+    assert_eq!(reopened.anchor.turn, primary_window.anchor.turn);
+    assert!(!reopened.legal.contains(&assist_cmd));
+    assert!(hold_to_primary.trace().auto_ultras.is_empty());
+
+    // Checkpoint save/load at the deferred full-energy boundary preserves manual mode and rejects mismatch.
+    let ckpt_dir = std::env::temp_dir().join(format!("hsr-assist60051-{}", std::process::id()));
+    std::fs::create_dir_all(&ckpt_dir).unwrap();
+    let ckpt = ckpt_dir.join("deferred.ckpt");
+    let identity = "554588df961c0d13cd68b274265f07024e89e4abbbde1b16e1ad31482780a029";
+    defer.save_checkpoint(&ckpt, identity).unwrap();
+    let wrong_prep = legacy_cfg.prepare(&mut loader).unwrap();
+    assert!(Session::load_checkpoint(&wrong_prep, &ckpt, identity).is_err());
+    let right_prep = manual_cfg.prepare(&mut loader).unwrap();
+    let mut loaded = Session::load_checkpoint(&right_prep, &ckpt, identity).unwrap();
+    std::fs::remove_dir_all(&ckpt_dir).unwrap();
+    assert_eq!(loaded.decision(), Some(&later_window));
+
+    let (hp_before_defer, _) = boss_hp(&defer);
+    let elation_before_defer = defer.snapshot().elation_points;
+    let defer_receipt = defer
+        .submit(&Step {
+            anchor: later_window.anchor.clone(),
+            command: assist_cmd.clone(),
+        })
+        .unwrap();
+    let loaded_receipt = loaded
+        .submit(&Step {
+            anchor: later_window.anchor.clone(),
+            command: assist_cmd.clone(),
+        })
+        .unwrap();
+    assert_eq!(defer_receipt, loaded_receipt);
+    assert_eq!(defer_receipt.ability.as_deref(), Some(ASSIST_ABILITY));
+    assert_eq!(
+        (defer_receipt.energy_before, defer_receipt.energy_after, defer_receipt.energy_spent),
+        (Some(100.0), Some(0.0), 100.0)
+    );
+    let (hp_after_defer, _) = boss_hp(&defer);
+    assert!(((hp_before_defer - hp_after_defer) - boss_max_hp * 0.04).abs() < 1e-4);
+    assert!(defer.snapshot().elation_points > elation_before_defer);
+    assert!(defer.trace().auto_ultras.is_empty());
+
+    // Replay + verify_axis + all-pauses branch coverage audit on the deferred manual recording.
+    let rec_defer = defer.prefix().to_vec();
+    let verified = verify_axis(&manual_cfg, &mut loader, &rec_defer, &[], &[71]).unwrap();
+    assert_eq!(verified.len(), 1);
+    assert_eq!(verified[0].consumed, rec_defer.len());
+    assert!(matches!(verified[0].outcome, Outcome::Exhausted { .. }));
+    let audit = audit_branch_coverage(
+        &manual_cfg,
+        &mut loader,
+        &rec_defer,
+        71,
+        BranchAuditOptions {
+            include_static: false,
+            check_fork_immutability: false,
+            ..Default::default()
+        },
+    );
+    assert_eq!(audit.verdict, AuditVerdict::Clean, "{}", audit.summary_line());
+    assert_eq!(audit.dynamic.baseline.auto_ultras, 0);
+    assert_eq!(audit.dynamic.paused.auto_ultras, 0);
+    assert_eq!(audit.dynamic.baseline.consumed_steps, rec_defer.len());
+
+    // 5. Other modes with manual_assist_ultra = true must not mis-expose BattleEvents.
+    let mut moc_cfg = axis_sources::moc_30128041(legacy_cfg.clone());
+    moc_cfg.manual_assist_ultra = true;
+    let mut knight_cfg = legacy_cfg;
+    knight_cfg.stage_id = 30512012;
+    knight_cfg.manual_assist_ultra = true;
+    knight_cfg.endgame = hsr_kernel::axis::Endgame::AnomalyArbitration(PeakOptions {
+        tier: Tier::Knight,
+        cycle_limit: 7,
+        rage_window_cycles: 4,
+        reset_cycle_gauge_on_wave_switch: false,
+        tag_buff_ids: vec![3033090],
+        selected_buff_id: None,
+    });
+    for other_cfg in [moc_cfg, knight_cfg] {
+        let mut s = Session::new(&other_cfg, &mut loader, 71).unwrap();
+        for _ in 0..12 {
+            let Boundary::Decision(d) = s.advance() else {
+                break;
+            };
+            assert!(
+                !d.legal.iter().any(|c| matches!(c, Command::Cast { actor, .. } if actor.starts_with("BattleEvent_"))),
+                "unexpected BattleEvent in stage {} legal menu: {:?}",
+                other_cfg.stage_id,
+                d.legal
+            );
+            let cmd = if d.legal.contains(&Command::Wait) {
+                Command::Wait
+            } else {
+                d.legal[0].clone()
+            };
+            s.submit(&Step { anchor: d.anchor, command: cmd }).unwrap();
+        }
+    }
+    println!(
+        "manual 60051 verified: first_full={:?}, later={:?}, rec_now={}, rec_defer={}",
+        first_full.anchor,
+        later_window.anchor,
+        rec_now.len(),
+        rec_defer.len()
+    );
+}

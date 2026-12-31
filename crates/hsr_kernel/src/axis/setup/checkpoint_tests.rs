@@ -127,7 +127,7 @@ fn run_child(dir: &Path, write: bool) {
     ))
     .unwrap();
     let moc = axis_sources::moc_30128041(peak.clone());
-    let steps = axis_sources::peak_verdict();
+    let steps = axis_sources::peak_current_verdict();
     let mut scenarios = vec![
         (
             peak,
@@ -278,7 +278,7 @@ fn run_child(dir: &Path, write: bool) {
                     if name == "enemy2" {
                         let end = drive(&mut s, &steps);
                         assert!(matches!(end, Boundary::Terminal(_)));
-                        assert_eq!(s.prefix().len(), 431);
+                        assert_eq!(s.prefix(), steps);
                         evidence("finish", &s, end);
                     }
                 }
@@ -306,16 +306,22 @@ fn run_child(dir: &Path, write: bool) {
                 s.submit(&steps[0]).unwrap();
                 cut("submitted", Some(&s));
                 s.pause_enemy_targets(true).unwrap();
-                for (cursor, name) in [(2834, "enemy"), (2836, "enemy2")] {
+                // First shooting game: keep both four-way targets, not the earlier group lock-on.
+                for (cursor, name) in [(2102, "enemy"), (2104, "enemy2")] {
                     let Boundary::Chance(p) = drive(&mut s, &steps) else {
                         panic!("missing {name}")
                     };
-                    assert_eq!((p.cursor, s.prefix().len()), (cursor, 261));
+                    assert_eq!((p.cursor, s.prefix().len()), (cursor, 195));
+                    assert_eq!(p.candidates.len(), 4);
                     cut(name, Some(&s));
                     s.resolve_random(&p.id, None).unwrap();
                 }
                 assert!(matches!(drive(&mut s, &steps), Boundary::Terminal(_)));
-                assert_eq!((s.prefix().len(), s.trace().auto_ultras.len()), (431, 1));
+                assert_eq!(s.prefix(), steps);
+                assert_eq!(
+                    (s.trace().random.len(), s.trace().auto_ultras.len()),
+                    (3645, 2)
+                );
                 cut("verdict", Some(&s));
             }
             "root" => {
@@ -390,6 +396,11 @@ fn run_child(dir: &Path, write: bool) {
 fn drive<'cfg>(s: &mut Session<'cfg>, steps: &[Step]) -> Boundary<'cfg> {
     loop {
         match s.advance() {
+            Boundary::Chance(p)
+                if p.id.kind == RandomKind::EnemyTarget && !matches!(p.cursor, 2102 | 2104) =>
+            {
+                s.resolve_random(&p.id, None).unwrap();
+            }
             Boundary::Decision(d) => {
                 let step = &steps[s.prefix().len()];
                 assert_eq!(d.anchor, step.anchor);

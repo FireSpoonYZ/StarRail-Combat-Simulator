@@ -142,7 +142,12 @@ impl TurnSimulator {
         if window != Window::Confirm && !self.world.scheduler.fake_skill_pending_ultra
             && self.has_living_side(true) && self.has_living_side(false)
         {
-            for e in self.world.entities.iter().filter(|e| player(e)) {
+            for e in self
+                .world
+                .entities
+                .iter()
+                .filter(|e| player(e) || self.is_manual_assist_ultra_entity(e))
+            {
                 self.offer(&mut menu, &e.name, ActionKind::Ultimate)?;
             }
         }
@@ -204,7 +209,9 @@ impl TurnSimulator {
         let Some(parent) = self.world.control_skill_mapping.get(&(actor.into(), control.clone())) else {
             return Ok(Vec::new());
         };
-        let skills = &self.skill_sets[actor];
+        let Some(skills) = self.skill_sets.get(actor) else {
+            return Ok(Vec::new());
+        };
         let keys = match (child, skills.skill_child_lists.get(parent)) {
             (Some(_), Some(list)) => list.as_slice(),
             (Some(i), None) => return Err(format!("{actor}/{parent}: missing child {i}")),
@@ -280,7 +287,9 @@ impl TurnSimulator {
         actor: &str,
         kind: ActionKind,
     ) -> Result<(String, String), String> {
-        if self.is_event_selection(actor) {
+        if self.is_event_selection(actor)
+            || (kind == ActionKind::Ultimate && self.is_manual_assist_ultra(actor))
+        {
             let (key, meta) = self.event_skill(actor, kind)?;
             return Ok((key, meta.entry_ability.clone()));
         }
@@ -324,7 +333,8 @@ impl TurnSimulator {
             .world
             .get_entity(actor)
             .ok_or_else(|| format!("missing actor {actor}"))?;
-        if (!player(e) && !self.is_event_selection(actor))
+        let assist_ultra = kind == ActionKind::Ultimate && self.is_manual_assist_ultra(actor);
+        if (!player(e) && !self.is_event_selection(actor) && !assist_ultra)
             || e.removed_from_battle
             || e.is_departed
             || e.death_state() != DeathState::Alive
@@ -360,10 +370,12 @@ impl TurnSimulator {
                 return Ok(Some(format!("{actor}: restricted to {allowed:?}")));
             }
         }
-        if e.is_battle_event {
+        if self.is_event_selection(actor) {
             return Ok(None);
         }
-        let ss = &self.skill_sets[actor];
+        if e.is_battle_event && !assist_ultra {
+            return Ok(Some(format!("{actor} is not an active player combatant")));
+        }
         if kind == ActionKind::Ultimate && self.strict.ultimate.is_none() {
             if self
                 .paused_insert_action
@@ -372,7 +384,7 @@ impl TurnSimulator {
             {
                 return Ok(Some("current insert does not allow an ultimate".into()));
             }
-            if self.pending_ult_actors.contains(actor) {
+            if self.pending_ult_actors.contains(actor) || self.world.in_auto_ultra.contains(actor) {
                 return Ok(Some(format!("{actor}: ultimate already pending")));
             }
             let need = self.ultimate_energy_required(actor);
@@ -383,6 +395,7 @@ impl TurnSimulator {
                 )));
             }
         } else if kind != ActionKind::Ultimate {
+            let ss = &self.skill_sets[actor];
             if kind == ActionKind::Skill
                 && self
                     .world
@@ -419,7 +432,11 @@ impl TurnSimulator {
         if !self.world.bundle.abilities.contains_key(ability) {
             return Err(format!("missing {actor}/{key} ability {ability}"));
         }
-        let Some(preds) = ss.skill_usable_conditions.get(key) else {
+        let Some(preds) = self
+            .skill_sets
+            .get(actor)
+            .and_then(|ss| ss.skill_usable_conditions.get(key))
+        else {
             return Ok(None);
         };
         self.probe_menu(|probe, cursor| {
@@ -448,8 +465,13 @@ impl TurnSimulator {
         key: &str,
         ability: &str,
     ) -> Result<Vec<Vec<String>>, String> {
-        let info = if self.is_event_selection(actor) {
-            let meta = &self.world.battle_event_skills[actor][key];
+        let info = if self.is_event_selection(actor) || self.is_manual_assist_ultra(actor) {
+            let meta = self
+                .world
+                .battle_event_skills
+                .get(actor)
+                .and_then(|skills| skills.get(key))
+                .ok_or_else(|| format!("missing {actor}/{key} event skill"))?;
             match meta.use_type.as_str() {
                 "SelectEntity" => meta.target_info.as_ref(),
                 "UIButtonClick" => return Ok(vec![vec![]]),

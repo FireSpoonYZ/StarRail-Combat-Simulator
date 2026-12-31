@@ -2219,7 +2219,7 @@ impl TurnSimulator {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         for (tid, tgt_spec) in entries {
-            if self.world.in_auto_ultra.contains(&tid) {
+            if self.world.in_auto_ultra.contains(&tid) || self.is_manual_assist_ultra(&tid) {
                 continue;
             }
             let Some(actor) = self.world.get_entity(&tid).filter(|e| {

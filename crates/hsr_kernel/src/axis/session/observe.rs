@@ -4,7 +4,7 @@ use super::{ControlChange, Session, Step};
 use crate::diag::DamageDiagRecord;
 use crate::entity::{DeathState, Entity};
 use crate::scheduler::ScheduledActionIntent;
-use crate::simulator::strict::{Decision, Receipt};
+use crate::simulator::strict::{Command, Decision, Receipt};
 use crate::simulator::{AutoUltraRecord, TurnEventRecord};
 use crate::sp::{SPRecord, SPSummary};
 use crate::stage::modes::ModeProgress;
@@ -197,6 +197,63 @@ pub struct Trace<'s> {
 }
 
 impl Session<'_> {
+    /// Current panel value, not a hit-specific or future conditional damage projection.
+    pub fn panel_stat(&self, entity: &str, stat: StatType) -> f64 {
+        self.sim
+            .world
+            .calculate_entity_stat_ref(entity, stat, false, None)
+    }
+
+    /// Read only a displayed command's costs, targeting rule and skill level.
+    pub fn command_info(&self, cmd: &Command) -> Option<(&str, i32, f64, f64, i64)> {
+        use crate::priority_table::ActionKind;
+        let Command::Cast {
+            actor,
+            kind,
+            skill_key,
+            ..
+        } = cmd
+        else {
+            return None;
+        };
+        let sim = &self.sim;
+        let skills = sim.skill_sets.get(actor);
+        let event = sim
+            .world
+            .battle_event_skills
+            .get(actor)
+            .and_then(|m| m.get(skill_key));
+        let target_type = event
+            .and_then(|meta| meta.target_info.as_ref())
+            .or_else(|| skills.and_then(|s| s.skill_target_infos.get(skill_key)))
+            .and_then(|info| info["TargetType"].as_str())
+            .unwrap_or("");
+        let bp = match (kind, skills) {
+            (ActionKind::Basic, Some(s)) => {
+                sim.resolve_sp_delta(actor, skill_key, s.basic_sp_delta)
+            }
+            (ActionKind::Skill, Some(s)) => {
+                sim.resolve_sp_delta(actor, skill_key, s.skill_sp_delta)
+            }
+            _ => 0,
+        };
+        let need = if *kind == ActionKind::Ultimate {
+            sim.ultimate_energy_required(actor)
+        } else {
+            0.0
+        };
+        let base = skills
+            .and_then(|s| s.skill_sp_bases.get(skill_key))
+            .copied()
+            .unwrap_or(0.);
+        let level = sim
+            .world
+            .avatar_skill_level_dynamics
+            .get(&(actor.clone(), skill_key.clone()))
+            .map_or(0, |v| v.0);
+        Some((target_type, bp, need, base, level))
+    }
+
     /// A raw entity-owned counter. Missing keys are not inferred from other scopes or set to zero.
     pub fn entity_dynamic(&self, actor: &str, key_hash: i32) -> Option<f64> {
         self.sim.world.entity_dynamics.get_str(actor, key_hash)

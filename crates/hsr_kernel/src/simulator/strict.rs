@@ -160,6 +160,8 @@ enum Phase {
 pub(crate) struct StrictState {
     pub(crate) active: bool,
     pub(crate) draining: bool,
+    #[serde(default)]
+    pub(crate) manual_assist_ultra: bool,
     phase: Phase,
     decision: Option<Decision>,
     pub(crate) skill: Option<Box<SuspendedSkill>>,
@@ -233,6 +235,18 @@ impl TurnSimulator {
             }
         };
         Ok(Some((action.action_kind, Some(targets))))
+    }
+
+    pub fn manual_assist_ultra(&self) -> bool {
+        self.strict.manual_assist_ultra
+    }
+
+    pub fn set_manual_assist_ultra(&mut self, enabled: bool) -> Result<(), String> {
+        if self.strict.active {
+            return Err("manual_assist_ultra must be configured before strict execution starts".into());
+        }
+        self.strict.manual_assist_ultra = enabled;
+        Ok(())
     }
 
     pub(crate) fn set_skill_use_type(&mut self, actor: &str, key: &str, use_type: &str) {

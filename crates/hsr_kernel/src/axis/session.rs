@@ -55,6 +55,7 @@ pub enum Control {
     /// From before entry callbacks, for the entire session including forks.
     ExpectedCrit,
     AuditDeterministicCrit,
+    PauseResumable(bool),
     Pause {
         kind: RandomKind,
         enabled: bool,
@@ -376,6 +377,7 @@ impl<'cfg> Session<'cfg> {
             || !w.strict_unknown_tasks
             || !w.native_challenge
             || !session.sim.manual_pause_on_insert
+            || session.sim.manual_assist_ultra() != config.manual_assist_ultra
             || session.sim.auto_ult
             || w.auto_ult
         {
@@ -499,6 +501,14 @@ impl<'cfg> Session<'cfg> {
     pub fn round_robin_all_bounces(&mut self, enabled: bool) -> Result<(), String> {
         self.sim.world.round_robin_all_bounces(enabled)?;
         self.record_control(Control::RoundRobinAll(enabled));
+        Ok(())
+    }
+
+    /// Search only. Sample synchronous and continuous draws normally. Explicit
+    /// per-kind pause switches still require complete coverage for strict audits.
+    pub fn pause_resumable(&mut self, enabled: bool) -> Result<(), String> {
+        self.sim.world.pause_resumable(enabled)?;
+        self.record_control(Control::PauseResumable(enabled));
         Ok(())
     }
 

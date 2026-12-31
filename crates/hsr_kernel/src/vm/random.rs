@@ -228,6 +228,8 @@ pub(crate) struct RandomState {
     pause_random_chances: bool,
     pause_modifier_chances: bool,
     pause_enemy_targets: bool,
+    #[serde(default)]
+    pause_resumable: bool,
     pending: Option<RandomPoint>,
     error: Option<String>,
     unresolved_target: Option<Box<UnresolvedTarget>>,
@@ -719,6 +721,7 @@ impl BattleWorld {
             || state.pause_random_chances
             || state.pause_modifier_chances
             || state.pause_enemy_targets
+            || state.pause_resumable
             || state.pending.is_some()
             || !state.forced.is_empty()
             || state.script.is_some()
@@ -728,6 +731,11 @@ impl BattleWorld {
             return Err("verification requires an uncontrolled seeded world".into());
         }
         state.natural_only = true;
+        Ok(())
+    }
+
+    pub(crate) fn pause_resumable(&mut self, enabled: bool) -> Result<(), String> {
+        self.controllable_rng()?.pause_resumable = enabled;
         Ok(())
     }
 
@@ -1189,7 +1197,7 @@ impl BattleWorld {
             RandomKind::ModifierChance => self.random.borrow().pause_modifier_chances,
             RandomKind::EnemyTarget => self.random.borrow().pause_enemy_targets,
         };
-        if pause {
+        if pause || (can_suspend && self.random.borrow().pause_resumable) {
             if !can_suspend {
                 return Err(self.random_gap(ctx, kind, "unsupported random continuation"));
             }
@@ -1715,6 +1723,33 @@ mod tests {
         let mut world = BattleWorld::new();
         world.set_free_run_rng_seed(Some(71));
         world
+    }
+
+    #[test]
+    fn exploratory_pauses_preserve_synchronous_draws_and_strict_errors() {
+        let ctx = ExecutionContext::new("actor", "skill");
+        let mut search = seeded();
+        search.pause_resumable(true).unwrap();
+        assert!(search.require_natural_rng().is_err());
+        let baseline = seeded();
+        for can_suspend in [false, true] {
+            let draw = |w: &BattleWorld| {
+                w.pick_chance(&ctx, RandomKind::ByRandomChance, None, 0.5, can_suspend).unwrap()
+            };
+            let expected = draw(&baseline);
+            let observed = draw(&search);
+            if can_suspend {
+                assert_eq!(observed, None);
+                let point = search.pending_random().unwrap();
+                let i = search.resolve_random(&point.id, None).unwrap();
+                assert_eq!(Some(i == 0), expected);
+            } else {
+                assert_eq!(observed, expected);
+            }
+            assert_eq!(search.random_events(), baseline.random_events());
+        }
+        search.pause_random_chances(true).unwrap();
+        assert!(search.pick_chance(&ctx, RandomKind::ByRandomChance, None, 0.5, false).is_err());
     }
 
     #[test]

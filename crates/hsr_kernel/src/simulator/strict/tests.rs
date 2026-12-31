@@ -1633,3 +1633,215 @@ fn mecha_480_taunt_only_restricts_the_hit_players_enemy_selection() {
     assert_eq!(parent.advance(), direct.advance());
     assert_eq!(parent.trace().random, direct.trace().random);
 }
+
+fn add_assist_event(
+    sim: &mut TurnSimulator,
+    id: u32,
+    sub_type: &str,
+    player_controlled: bool,
+    use_type: &str,
+    energy: f64,
+    auto_register: bool,
+) -> String {
+    use crate::vm::world::BattleEventSkillMeta;
+    let name = format!("BattleEvent_{id}");
+    sim.world
+        .bundle_mut()
+        .load_ability_value(
+            "assist_burst",
+            &json!({
+                "OnStart": [{
+                    "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                    "TargetType": {"Alias": "Caster"},
+                    "DynamicKey": {"Hash": 60051},
+                    "AddValue": 1
+                }]
+            }),
+        );
+    let mut ent = Entity::new(EntityId(id), name.clone(), 1.0, 100.0, false);
+    ent.avatar_id = id;
+    ent.is_battle_event = true;
+    ent.is_countdown = false;
+    ent.have_action_delay = false;
+    ent.distance_remaining = 1e12;
+    ent.is_player_controlled = player_controlled;
+    ent.battle_event_sub_type = sub_type.into();
+    ent.max_energy = 100.0;
+    ent.energy = energy;
+    sim.world.add_entity(ent);
+    sim.world.battle_event_skills.insert(
+        name.clone(),
+        [(
+            "Skill03".to_string(),
+            BattleEventSkillMeta {
+                skill_id: (id * 100 + 1) as i32,
+                entry_ability: "assist_burst".into(),
+                skill_type: "Ultra".into(),
+                attack_type: "Ultra".into(),
+                use_type: use_type.into(),
+                target_info: Some(json!({"TargetType": "AllEnemy"})),
+                always_auto_lock: false,
+                sp_need: 100.0,
+            },
+        )]
+        .into_iter()
+        .collect(),
+    );
+    if auto_register {
+        sim.world
+            .auto_use_entity_ultra_skills
+            .insert(name.clone(), Some(json!({"Alias": "AllEnemy"})));
+    }
+    name
+}
+
+#[test]
+fn manual_assist_ultra_gating_defer_cast_validation_and_mode_separation() {
+    let cast_count = |s: &TurnSimulator, actor: &str| {
+        s.world
+            .entity_dynamics
+            .get_str(actor, 60051)
+            .unwrap_or(0.0)
+    };
+    let assist_cmd = |actor: &str, targets: Vec<&str>| Command::Cast {
+        actor: actor.into(),
+        kind: ActionKind::Ultimate,
+        skill_key: "Skill03".into(),
+        targets: targets.into_iter().map(str::to_owned).collect(),
+    };
+
+    // 1. Default mode preserves legacy automatic ResetTurn settlement and does not expose menu item.
+    let mut legacy = battle(71);
+    legacy.world.native_challenge = true;
+    legacy.world.get_entity_mut("hero").unwrap().energy = 0.0;
+    let be = add_assist_event(&mut legacy, 60051, "AssistEvent", true, "SelectEntity", 100.0, true);
+    let primary = next(&mut legacy);
+    assert_eq!(primary.anchor.window, Window::Primary);
+    assert!(!primary.legal.iter().any(|c| matches!(c, Command::Cast { actor, .. } if actor == &be)));
+    let basic = primary
+        .legal
+        .iter()
+        .find(|c| matches!(c, Command::Cast { kind: ActionKind::Basic, .. }))
+        .unwrap()
+        .clone();
+    legacy.submit_strict(&primary.anchor, &basic).unwrap();
+    let _next_turn = next(&mut legacy);
+    assert_eq!(legacy.auto_ultra_log.len(), 1);
+    assert_eq!(legacy.auto_ultra_log[0].actor, be);
+    assert_eq!(legacy.world.get_entity(&be).unwrap().energy, 0.0);
+    assert_eq!(cast_count(&legacy, &be), 1.0);
+    assert!(legacy.set_manual_assist_ultra(true).is_err());
+
+    // 2. Manual mode: below SPNeed does not appear; non-manual events are never exposed.
+    let mut sim = battle(71);
+    sim.world.native_challenge = true;
+    sim.set_manual_assist_ultra(true).unwrap();
+    sim.world.get_entity_mut("hero").unwrap().energy = 0.0;
+    let be = add_assist_event(&mut sim, 60051, "AssistEvent", true, "SelectEntity", 96.0, true);
+    let npc = add_assist_event(&mut sim, 60052, "AssistEvent", false, "SelectEntity", 100.0, true);
+    let select = add_assist_event(&mut sim, 20053, "SelectAvatar", true, "SelectEntity", 100.0, false);
+    let auto_only = add_assist_event(&mut sim, 60099, "AssistEvent", true, "AutoUse", 100.0, false);
+    let primary = next(&mut sim);
+    assert_eq!(primary.anchor.window, Window::Primary);
+    for actor in [&be, &npc, &select, &auto_only] {
+        assert!(!primary.legal.iter().any(|c| matches!(c, Command::Cast { actor: a, .. } if a == actor)));
+    }
+    assert!(primary.unavailable.iter().any(|u| u.actor == be && u.reason.contains("energy")));
+    let expected = assist_cmd(&be, vec!["target2", "target3"]);
+    assert!(matches!(
+        sim.submit_strict(&primary.anchor, &expected),
+        Err(Reject::Illegal(msg)) if msg.contains("energy")
+    ));
+
+    // 3. Manual mode at full SP: branch press-now vs defer across ResetTurn, check targets & CC.
+    let mut full = battle(71);
+    full.world.native_challenge = true;
+    full.set_manual_assist_ultra(true).unwrap();
+    full.world.get_entity_mut("hero").unwrap().energy = 0.0;
+    let be = add_assist_event(&mut full, 60051, "AssistEvent", true, "SelectEntity", 100.0, true);
+    let npc = add_assist_event(&mut full, 60052, "AssistEvent", false, "SelectEntity", 100.0, true);
+    let open = next(&mut full);
+    assert_eq!(open.anchor.window, Window::Opening);
+    assert_eq!(open.legal, [expected.clone(), Command::Wait]);
+    // Wrong targets rejected without mutating state.
+    for bad in [
+        assist_cmd(&be, vec![]),
+        assist_cmd(&be, vec!["target2"]),
+        assist_cmd(&be, vec!["hero"]),
+        assist_cmd(&npc, vec!["target2", "target3"]),
+    ] {
+        assert!(matches!(full.submit_strict(&open.anchor, &bad), Err(Reject::Illegal(_))));
+    }
+    assert_eq!(full.world.get_entity(&be).unwrap().energy, 100.0);
+
+    // Branch A: press immediately; consumes energy once, no auto-ultra duplicate.
+    let mut press_now = full.clone();
+    let receipt = press_now.submit_strict(&open.anchor, &expected).unwrap();
+    assert_eq!(receipt.ability.as_deref(), Some("assist_burst"));
+    assert_eq!(receipt.executed_targets.as_deref(), Some(&["target2".into(), "target3".into()][..]));
+    assert_eq!((receipt.energy_before, receipt.energy_after, receipt.energy_spent), (Some(100.0), Some(0.0), 100.0));
+    assert!(receipt.completed);
+    let after_press = next(&mut press_now);
+    assert_eq!(after_press.anchor.window, Window::Primary);
+    assert!(!after_press.legal.contains(&expected));
+    assert!(matches!(press_now.submit_strict(&after_press.anchor, &expected), Err(Reject::Illegal(_))));
+    assert!(press_now.auto_ultra_log.is_empty());
+    assert_eq!(cast_count(&press_now, &be), 1.0);
+
+    // Branch B: defer via Wait -> Primary basic -> AfterAction Wait -> ResetTurn -> AfterTurn!
+    // Must NOT be auto-consumed in ResetTurn; non-player NPC still auto-fires in ResetTurn.
+    let mut defer = full.clone();
+    defer.submit_strict(&open.anchor, &Command::Wait).unwrap();
+    let primary = next(&mut defer);
+    assert_eq!(primary.anchor.window, Window::Primary);
+    assert!(primary.legal.contains(&expected));
+    let basic = primary
+        .legal
+        .iter()
+        .find(|c| matches!(c, Command::Cast { kind: ActionKind::Basic, .. }))
+        .unwrap()
+        .clone();
+    defer.submit_strict(&primary.anchor, &basic).unwrap();
+    let after_act = next(&mut defer);
+    assert_eq!(after_act.anchor.window, Window::AfterAction);
+    assert_eq!(after_act.legal, [expected.clone(), Command::Wait]);
+    defer.submit_strict(&after_act.anchor, &Command::Wait).unwrap();
+    let after_turn = next(&mut defer);
+    assert_eq!(after_turn.anchor.window, Window::AfterTurn);
+    assert_eq!(after_turn.legal, [expected.clone(), Command::Wait]);
+    assert_eq!(defer.world.get_entity(&be).unwrap().energy, 100.0);
+    assert_eq!(cast_count(&defer, &be), 0.0);
+    // Non-player-controlled AssistEvent 60052 STILL auto-fired in ResetTurn, while 60051 waited!
+    assert_eq!(defer.auto_ultra_log.len(), 1);
+    assert_eq!(defer.auto_ultra_log[0].actor, npc);
+    // Hold even further into the next turn's Primary, then past it to the enemy's BeforeAction.
+    defer.world.get_entity_mut("target2").unwrap().base_speed = 200.0;
+    defer.submit_strict(&after_turn.anchor, &Command::Wait).unwrap();
+    let before_enemy = next(&mut defer);
+    assert_eq!(before_enemy.anchor.window, Window::BeforeAction);
+    assert_eq!(before_enemy.anchor.actor, "target2");
+    assert_eq!(before_enemy.legal, [expected.clone(), Command::Wait]);
+    let receipt = defer.submit_strict(&before_enemy.anchor, &expected).unwrap();
+    assert_eq!((receipt.energy_before, receipt.energy_after, receipt.energy_spent), (Some(100.0), Some(0.0), 100.0));
+    assert_eq!(cast_count(&defer, &be), 1.0);
+    assert_eq!(defer.auto_ultra_log.len(), 1);
+
+    // 4. Control / Disable gating blocks manual assist ultra even at 100 energy.
+    for (flag, disable_type) in [(Some("STAT_CTRL"), None), (Some("DisableAction"), None), (None, Some("Ultra"))] {
+        let mut blocked = battle(71);
+        blocked.set_manual_assist_ultra(true).unwrap();
+        blocked.world.get_entity_mut("hero").unwrap().energy = 0.0;
+        let be = add_assist_event(&mut blocked, 60051, "AssistEvent", true, "SelectEntity", 100.0, true);
+        if let Some(f) = flag {
+            blocked.world.bundle_mut().load_global_modifier_value("cc", &json!({"BehaviorFlagList": [f]}));
+            blocked.world.grant_modifier_simple(&be, "target2", "cc").unwrap();
+        }
+        if let Some(ty) = disable_type {
+            blocked.world.direct_skill_type_disables.entry(be.clone()).or_default().insert(ty.into());
+        }
+        let d = next(&mut blocked);
+        assert_eq!(d.anchor.window, Window::Primary);
+        assert!(!d.legal.contains(&expected));
+        assert!(d.unavailable.iter().any(|u| u.actor == be));
+    }
+}

@@ -181,6 +181,7 @@ impl<'cfg> Session<'cfg> {
             || !w.strict_unknown_tasks
             || !w.native_challenge
             || !self.sim.manual_pause_on_insert
+            || self.sim.manual_assist_ultra() != self.config.manual_assist_ultra
             || self.sim.auto_ult
             || w.auto_ult
             || self.sim.replay_plan.is_some()
