@@ -564,6 +564,8 @@ pub struct CasterSnapshot {
     pub is_enemy: bool,
     pub element: String,
     pub base_elem_dmg_boost: f64,
+    #[serde(default)]
+    pub base_elem_dmg_boosts: [f64; 7],
     pub use_snapshot_entity: bool,
     pub atk: f64,
     pub base_atk: f64,
@@ -585,6 +587,16 @@ pub struct CasterSnapshot {
 }
 
 impl CasterSnapshot {
+    #[inline]
+    pub fn base_elem_dmg_boost_for(&self, hit_element: &str) -> f64 {
+        crate::entity::resolve_base_elem_dmg_boost(
+            &self.element,
+            self.base_elem_dmg_boost,
+            &self.base_elem_dmg_boosts,
+            hit_element,
+        )
+    }
+
     pub fn read_property(&self, prop: &str) -> Option<f64> {
         match prop {
             "Attack" => Some(self.atk),
@@ -5584,6 +5596,7 @@ mod tests {
             is_enemy: false,
             element: "Fire".to_string(),
             base_elem_dmg_boost: 0.0,
+            base_elem_dmg_boosts: [0.0; 7],
             use_snapshot_entity: false,
             atk: 1000.0,
             base_atk: 1000.0,

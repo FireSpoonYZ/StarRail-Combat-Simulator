@@ -37,6 +37,60 @@ fn loader() -> GameDataLoader {
 
 #[test]
 #[ignore = "requires fixed 4.8.0 battle data and a large test stack"]
+fn eagle_on_imaginary_wearer_keeps_wind_bonus_and_advances_only_after_ultimate() {
+    use hsr_kernel::vm::target_alias::ExecutionContext;
+
+    let mut loader = loader();
+    let mut input: BattleInput = serde_json::from_str(MAX).unwrap();
+    input.avatars.truncate(1);
+    input.pre_battle = None;
+    input.manual_assist_ultra = true;
+    let owner = "UID_1506";
+    let mut baseline = None;
+    for pieces in [0, 2, 4] {
+        for relic in &mut input.avatars[0].relics[..pieces] {
+            relic.id = 61100 + relic.id % 10;
+        }
+        let (mut sim, setup) = input.build_with_summary(&mut loader, 71).unwrap();
+        let sets = &setup.members[0].relic_sets;
+        assert_eq!(sets.contains(&(110, 2)), pieces >= 2);
+        assert_eq!(sets.contains(&(110, 4)), pieces == 4);
+        let world = &mut sim.world;
+        let hero = world.get_entity(owner).unwrap();
+        assert_eq!(hero.element, "Imaginary");
+        let boosts = (
+            hero.base_dmg_boost,
+            hero.base_elem_dmg_boost_for("Imaginary"),
+        );
+        assert_eq!(boosts, *baseline.get_or_insert(boosts));
+        let wind = if pieces >= 2 { 0.10 } else { 0.0 };
+        assert!((hero.base_elem_dmg_boost_for("Wind") - wind).abs() < 1e-8);
+        let effects = world
+            .modifier_engine
+            .get_owner_modifier_uids(owner, Some("MRelic_110_Main"));
+        assert_eq!(effects.len(), usize::from(pieces == 4));
+        world.get_entity_mut(owner).unwrap().distance_remaining = 10000.0;
+        for skill in ["BPSkill", "Ultra"] {
+            let mut ctx = ExecutionContext::new(owner, "");
+            ctx.current_skill_type = skill.into();
+            world
+                .dispatch_event_to_modifiers(&effects, "OnAfterSkillUse", &mut ctx)
+                .unwrap();
+            let expected = if pieces == 4 && skill == "Ultra" {
+                7500.0
+            } else {
+                10000.0
+            };
+            assert_eq!(
+                world.get_entity(owner).unwrap().distance_remaining,
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires fixed 4.8.0 battle data and a large test stack"]
 fn retraining_reuses_anchors_only_until_the_actual_next_actor_changes() {
     let mut loader = loader();
     let steps = &axis_sources::peak_verdict()[..8];

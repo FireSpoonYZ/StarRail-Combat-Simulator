@@ -1289,6 +1289,7 @@ impl BattleWorld {
             ent.base_err = master.base_err;
             ent.base_dmg_boost = master.base_dmg_boost;
             ent.base_elem_dmg_boost = master.base_elem_dmg_boost;
+            ent.base_elem_dmg_boosts = master.base_elem_dmg_boosts;
             ent.base_elation = master.base_elation;
             ent.base_aggro = master.base_aggro;
             ent.in_deathrattle_limbo = false;
@@ -1343,6 +1344,7 @@ impl BattleWorld {
             ent.base_err = master.base_err;
             ent.base_dmg_boost = master.base_dmg_boost;
             ent.base_elem_dmg_boost = master.base_elem_dmg_boost;
+            ent.base_elem_dmg_boosts = master.base_elem_dmg_boosts;
             ent.base_elation = master.base_elation;
             ent.base_aggro = master.base_aggro;
             self.next_spawn_seq += 1;

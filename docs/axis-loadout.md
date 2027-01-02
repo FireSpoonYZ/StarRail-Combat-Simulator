@@ -30,7 +30,7 @@ RUST_MIN_STACK=33554432 mise x rust@1.99.1 -- cargo test --offline --locked -p h
 
 ## 换装和重复模板
 
-- 光锥白值按突破行及等级计算，异命途保留白值但 `lightConeSkillActive=false`，不应用锥被动和叠影属性。遗器逐件按 `id` 的部位与词条组查表；`subs[].count` 为该副词条出现次数，`steps` 为各次档位之和，不是单次档位或总数值。套装按同一持有人实际件数触发。`relicItems` 返回原始件，`relicSets` 为触发项。同模板不表示同一件。
+- 光锥白值按突破行及等级计算，异命途保留白值但 `lightConeSkillActive=false`，不应用锥被动和叠影属性。遗器逐件按 `id` 的部位与词条组查表；`subs[].count` 为该副词条出现次数，`steps` 为各次档位之和，不是单次档位或总数值。套装按同一持有人实际件数触发。`relicItems` 返回原始件，`relicSets` 为触发项。同模板不表示同一件。七种静态元素增伤（含非风角色穿戴 110 风套等异元素词条，`Lightning` 对应 `ThunderAddedRatio`）均按元素独立保留，仅在命中同元素伤害时生效；未知属性仍拒绝。
 - 有真实实例标识时传角色的 `lightConeInstanceId`、每件遗器的 `instanceId`（非空字符串、无首尾空白，光锥与遗器分开校验）。它们只用于[占用核对](axis-modes.md)，不参与属性计算；没有就省略，不用模板 ID 或槽位伪造。校验战斗配置不等于验证账号持有、材料或低星遗器的掉落来源。
 
 ## 同一数据源批量重开

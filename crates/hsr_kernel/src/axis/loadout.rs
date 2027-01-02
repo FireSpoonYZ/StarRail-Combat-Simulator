@@ -200,19 +200,13 @@ impl Loadout {
                 "BreakDamageAddedRatioBase" => e.base_break_effect += amount,
                 "SPRatioBase" => e.base_err += amount,
                 "AllDamageTypeAddedRatio" => e.base_dmg_boost += amount,
-                _ if *k
-                    == format!(
-                        "{}AddedRatio",
-                        if e.element == "Lightning" {
-                            "Thunder"
-                        } else {
-                            &e.element
-                        }
-                    ) =>
-                {
-                    e.base_elem_dmg_boost += amount
+                _ => {
+                    if let Some(elem) = crate::entity::element_dmg_boost_prop_to_element(k) {
+                        e.add_base_elem_dmg_boost(elem, amount);
+                    } else {
+                        return Err(format!("{}: unsupported property {k}", e.name));
+                    }
                 }
-                _ => return Err(format!("{}: unsupported property {k}", e.name)),
             }
         }
         Ok(())
@@ -568,4 +562,71 @@ pub(super) fn require_ability(idx: &AbilityIndex, name: &str) -> Result<(), Stri
     idx.get_ability(name)
         .map(|_| ())
         .ok_or_else(|| format!("ConfigAbility: missing {name}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity::{EntityId, STATIC_ELEM_DMG_PROPS};
+
+    #[test]
+    fn loadout_apply_preserves_seven_static_elem_boosts_and_fails_closed() {
+        // Non-Wind (Lightning) avatar wearing Eagle 2pc (WindAddedRatio) + Lightning orb + universal DMG.
+        let mut e = Entity::new(EntityId(1), "UID_1204", 100.0, 1000.0, false);
+        e.element = "Lightning".to_string();
+        let mut loadout = Loadout::default();
+        loadout.add("ThunderAddedRatio", 0.3888);
+        loadout.add("WindAddedRatio", 0.10);
+        loadout.add("FireAddedRatio", 0.144);
+        loadout.add("AllDamageTypeAddedRatio", 0.24);
+        loadout.apply(&mut e).unwrap();
+
+        assert!((e.base_dmg_boost - 0.24).abs() < 1e-12);
+        assert!((e.base_elem_dmg_boost - 0.3888).abs() < 1e-12);
+        assert!((e.base_elem_dmg_boost_for("Lightning") - 0.3888).abs() < 1e-12);
+        assert!((e.base_elem_dmg_boost_for("Thunder") - 0.3888).abs() < 1e-12);
+        assert!((e.base_elem_dmg_boost_for("Wind") - 0.10).abs() < 1e-12);
+        assert!((e.base_elem_dmg_boost_for("Fire") - 0.144).abs() < 1e-12);
+        assert_eq!(e.base_elem_dmg_boost_for("Quantum"), 0.0);
+
+        // Same-element Wind avatar must not double-count WindAddedRatio.
+        let mut wind = Entity::new(EntityId(2), "UID_1002", 100.0, 1000.0, false);
+        wind.element = "Wind".to_string();
+        let mut wind_loadout = Loadout::default();
+        wind_loadout.add("WindAddedRatio", 0.10);
+        wind_loadout.add("WindAddedRatio", 0.3888);
+        wind_loadout.apply(&mut wind).unwrap();
+        assert!((wind.base_elem_dmg_boost - 0.4888).abs() < 1e-12);
+        assert!((wind.base_elem_dmg_boost_for("Wind") - 0.4888).abs() < 1e-12);
+        assert_eq!(wind.base_elem_dmg_boost_for("Fire"), 0.0);
+
+        // All seven official static elemental properties are retained distinctly.
+        let mut all = Entity::new(EntityId(3), "UID_1506", 100.0, 1000.0, false);
+        all.element = "Quantum".to_string();
+        let mut all_loadout = Loadout::default();
+        for (i, (prop, _)) in STATIC_ELEM_DMG_PROPS.iter().enumerate() {
+            all_loadout.add(prop, (i + 1) as f64 * 0.05);
+        }
+        all_loadout.apply(&mut all).unwrap();
+        assert!((all.base_elem_dmg_boost - 0.30).abs() < 1e-12);
+        for (i, (_, elem)) in STATIC_ELEM_DMG_PROPS.iter().enumerate() {
+            assert!(
+                (all.base_elem_dmg_boost_for(elem) - (i + 1) as f64 * 0.05).abs() < 1e-12,
+                "{elem}"
+            );
+        }
+
+        // Unknown properties (including unmapped *AddedRatio spellings) stay fail-closed.
+        for bad in ["LightningAddedRatio", "VoidAddedRatio", "BogusProperty"] {
+            let mut target = Entity::new(EntityId(4), "UID_bad", 100.0, 1000.0, false);
+            target.element = "Lightning".to_string();
+            let mut bad_loadout = Loadout::default();
+            bad_loadout.add(bad, 0.10);
+            let err = bad_loadout.apply(&mut target).unwrap_err();
+            assert!(
+                err.contains(&format!("unsupported property {bad}")),
+                "{err}"
+            );
+        }
+    }
 }

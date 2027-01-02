@@ -140,6 +140,148 @@ fn removing_extra_sp_capacity_clamps_only_the_overflow_and_notifies_watchers() {
 }
 
 #[test]
+fn static_elemental_damage_boosts_select_by_hit_element_live_and_snapshot() {
+    use hsr_kernel::{damage::CritMode, vm::world::ServantBlueprint};
+    use rustc_hash::FxHashMap;
+
+    let mut world = BattleWorld::new();
+    world.crit_mode = CritMode::Never;
+
+    let mut hero = Entity::new(EntityId(1), "hero", 100.0, 1000.0, false);
+    hero.element = "Quantum".to_string();
+    hero.base_atk = 1000.0;
+    hero.base_dmg_boost = 0.24;
+    hero.add_base_elem_dmg_boost("Quantum", 0.3888);
+    hero.add_base_elem_dmg_boost("Wind", 0.10);
+    hero.add_base_elem_dmg_boost("Lightning", 0.20);
+    world.add_entity(hero);
+
+    let mut wind = Entity::new(EntityId(2), "wind_hero", 100.0, 1000.0, false);
+    wind.element = "Wind".to_string();
+    wind.base_atk = 1000.0;
+    wind.add_base_elem_dmg_boost("Wind", 0.10);
+    wind.add_base_elem_dmg_boost("Wind", 0.3888);
+    world.add_entity(wind);
+
+    let mut enemy = Entity::new(EntityId(3), "dummy", 100.0, 100_000.0, true);
+    enemy.level = 80;
+    enemy.is_broken = true;
+    world.add_entity(enemy);
+
+    let attack = |elem: &str| {
+        json!({
+            "$type": "RPG.GameCore.DamageByAttackProperty",
+            "TargetType": {"Alias": "AbilityTargetEntity"},
+            "AttackProperty": {"DamagePercentage": 1.0, "DamageType": elem}
+        })
+    };
+
+    // Live hits: own + off-element coexist without leaking or double-counting.
+    for (caster, elem, expected_boost) in [
+        ("hero", "Quantum", 0.24 + 0.3888),
+        ("hero", "Wind", 0.24 + 0.10),
+        ("hero", "Thunder", 0.24 + 0.20),
+        ("hero", "Fire", 0.24),
+        ("wind_hero", "Wind", 0.4888),
+        ("wind_hero", "Fire", 0.0),
+    ] {
+        let mut ctx = ExecutionContext::new(caster, "elem_test");
+        ctx.ability_target_ids = vec!["dummy".into()];
+        world.execute_task(&attack(elem), &mut ctx).unwrap();
+        let bd = &world.damage_log.last().unwrap().breakdown;
+        near(bd.dmg_boost, expected_boost);
+        near(bd.dmg_boost_mult, 1.0 + expected_boost);
+    }
+
+    // Memosprite inherits all static elemental boosts on both initial spawn and resummon.
+    world.servant_blueprints.insert(
+        9001,
+        ServantBlueprint {
+            servant_id: 9001,
+            name: "memo".into(),
+            hp_base: 500.0,
+            hp_inherit: 0.5,
+            speed_base: 100.0,
+            speed_inherit: 0.0,
+            ability_list: Vec::new(),
+            passive_start_abilities: Vec::new(),
+            initial_dynamics: FxHashMap::default(),
+            basic_ability: String::new(),
+            skill_ability: String::new(),
+            skill_abilities_by_key: FxHashMap::default(),
+            skill_sp_bases: FxHashMap::default(),
+            skill_ids_by_key: FxHashMap::default(),
+            skill_target_infos: FxHashMap::default(),
+            is_player_controlled: false,
+        },
+    );
+    let summon = json!({
+        "$type": "RPG.GameCore.CreateServant",
+        "ServantID": {"IsDynamic": false, "FixedValue": {"Value": 9001}}
+    });
+    for round in 0..2 {
+        if round == 1 {
+            world.get_entity_mut("memo").unwrap().current_hp = 0.0;
+        }
+        let mut sctx = ExecutionContext::new("hero", "summon");
+        world.execute_task(&summon, &mut sctx).unwrap();
+        for (elem, expected_boost) in [
+            ("Quantum", 0.24 + 0.3888),
+            ("Wind", 0.24 + 0.10),
+            ("Fire", 0.24),
+        ] {
+            let mut ctx = ExecutionContext::new("memo", "memo_hit");
+            ctx.ability_target_ids = vec!["dummy".into()];
+            world.execute_task(&attack(elem), &mut ctx).unwrap();
+            near(
+                world.damage_log.last().unwrap().breakdown.dmg_boost,
+                expected_boost,
+            );
+        }
+    }
+
+    // CasterSnapshot (both UseSnapshotEntity=false and true) preserves per-element boosts after caster removal.
+    let ability = r#"{
+        "Modifiers": {
+            "snap_base": {},
+            "snap_full": {"UseSnapshotEntity": true}
+        }
+    }"#;
+    world
+        .bundle_mut()
+        .load_ability_json("snap_ab", ability)
+        .unwrap();
+    let uid_base = world
+        .grant_modifier_simple("dummy", "hero", "snap_base")
+        .unwrap()
+        .unwrap();
+    let uid_full = world
+        .grant_modifier_simple("dummy", "hero", "snap_full")
+        .unwrap()
+        .unwrap();
+    world.entities.retain(|e| e.name != "hero");
+
+    for uid in [uid_base, uid_full] {
+        for (elem, expected_boost) in [
+            ("Quantum", 0.24 + 0.3888),
+            ("Wind", 0.24 + 0.10),
+            ("Thunder", 0.24 + 0.20),
+            ("Fire", 0.24),
+        ] {
+            let mut ctx = ExecutionContext::new("hero", "snap_ab");
+            ctx.modifier_uid = Some(uid);
+            ctx.modifier_owner_id = Some("dummy".into());
+            ctx.ability_target_ids = vec!["dummy".into()];
+            world.execute_task(&attack(elem), &mut ctx).unwrap();
+            near(
+                world.damage_log.last().unwrap().breakdown.dmg_boost,
+                expected_boost,
+            );
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires fixed 4.8.0 battle data and a large Rust test stack"]
 fn peak_30512022_defense_and_silver_wolf_multipliers() {
     let root = std::env::var_os("HSR_AXIS_DATA")

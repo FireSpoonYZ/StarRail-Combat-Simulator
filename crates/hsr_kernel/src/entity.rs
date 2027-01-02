@@ -6,6 +6,73 @@ use crate::priority_table::FollowUpPhase;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
+/// Official static elemental damage boost property -> canonical element name,
+/// ordered to match `Entity::base_elem_dmg_boosts`.
+pub const STATIC_ELEM_DMG_PROPS: [(&str, &str); 7] = [
+    ("PhysicalAddedRatio", "Physical"),
+    ("FireAddedRatio", "Fire"),
+    ("IceAddedRatio", "Ice"),
+    ("ThunderAddedRatio", "Lightning"),
+    ("WindAddedRatio", "Wind"),
+    ("QuantumAddedRatio", "Quantum"),
+    ("ImaginaryAddedRatio", "Imaginary"),
+];
+
+#[inline]
+pub fn element_dmg_boost_prop_to_element(prop: &str) -> Option<&'static str> {
+    match prop {
+        "PhysicalAddedRatio" => Some("Physical"),
+        "FireAddedRatio" => Some("Fire"),
+        "IceAddedRatio" => Some("Ice"),
+        "ThunderAddedRatio" => Some("Lightning"),
+        "WindAddedRatio" => Some("Wind"),
+        "QuantumAddedRatio" => Some("Quantum"),
+        "ImaginaryAddedRatio" => Some("Imaginary"),
+        _ => None,
+    }
+}
+
+#[inline]
+pub(crate) fn elem_dmg_boost_index(element: &str) -> Option<usize> {
+    match crate::vm::predicates::normalize_element(element) {
+        "Physical" => Some(0),
+        "Fire" => Some(1),
+        "Ice" => Some(2),
+        "Lightning" => Some(3),
+        "Wind" => Some(4),
+        "Quantum" => Some(5),
+        "Imaginary" => Some(6),
+        _ => None,
+    }
+}
+
+#[inline]
+pub(crate) fn resolve_base_elem_dmg_boost(
+    entity_element: &str,
+    own_boost: f64,
+    per_elem: &[f64; 7],
+    hit_element: &str,
+) -> f64 {
+    if hit_element.is_empty() {
+        return own_boost;
+    }
+    let Some(idx) = elem_dmg_boost_index(hit_element) else {
+        return 0.0;
+    };
+    if elem_dmg_boost_index(entity_element) == Some(idx) {
+        return own_boost;
+    }
+    let v = per_elem[idx];
+    if v != 0.0 {
+        return v;
+    }
+    if entity_element.is_empty() {
+        own_boost
+    } else {
+        0.0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct EntityId(pub u32);
 
@@ -69,6 +136,9 @@ pub struct Entity {
     pub base_err: f64,
     pub base_dmg_boost: f64,
     pub base_elem_dmg_boost: f64,
+    /// Static per-element damage boosts indexed by `STATIC_ELEM_DMG_PROPS`.
+    #[serde(default)]
+    pub base_elem_dmg_boosts: [f64; 7],
     pub base_elation: f64,
     pub base_aggro: f64,
 
@@ -241,6 +311,7 @@ impl Entity {
             base_err: 1.0,
             base_dmg_boost: 0.0,
             base_elem_dmg_boost: 0.0,
+            base_elem_dmg_boosts: [0.0; 7],
             base_elation: 0.0,
             base_aggro: 100.0,
             current_hp: max_hp,
@@ -351,6 +422,40 @@ impl Entity {
             enemy_target_policy: None,
             wave_enemy_target_policies: FxHashMap::default(),
         }
+    }
+
+    #[inline]
+    pub fn add_base_elem_dmg_boost(&mut self, element: &str, amount: f64) {
+        let Some(idx) = elem_dmg_boost_index(element) else {
+            return;
+        };
+        if elem_dmg_boost_index(&self.element) == Some(idx) {
+            self.base_elem_dmg_boost += amount;
+            self.base_elem_dmg_boosts[idx] = self.base_elem_dmg_boost;
+        } else {
+            self.base_elem_dmg_boosts[idx] += amount;
+        }
+    }
+
+    #[inline]
+    pub fn set_base_elem_dmg_boost(&mut self, element: &str, value: f64) {
+        let Some(idx) = elem_dmg_boost_index(element) else {
+            return;
+        };
+        self.base_elem_dmg_boosts[idx] = value;
+        if elem_dmg_boost_index(&self.element) == Some(idx) {
+            self.base_elem_dmg_boost = value;
+        }
+    }
+
+    #[inline]
+    pub fn base_elem_dmg_boost_for(&self, hit_element: &str) -> f64 {
+        resolve_base_elem_dmg_boost(
+            &self.element,
+            self.base_elem_dmg_boost,
+            &self.base_elem_dmg_boosts,
+            hit_element,
+        )
     }
 
     #[inline]

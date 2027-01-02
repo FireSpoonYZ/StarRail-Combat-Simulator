@@ -308,6 +308,7 @@ impl BattleWorld {
             is_enemy,
             element,
             base_elem_dmg_boost,
+            base_elem_dmg_boosts,
             base_atk,
             base_hp,
             base_def,
@@ -331,6 +332,7 @@ impl BattleWorld {
                 ent.is_enemy,
                 ent.element.clone(),
                 ent.base_elem_dmg_boost,
+                ent.base_elem_dmg_boosts,
                 if ent.base_white_atk > 0.0 {
                     ent.base_white_atk
                 } else {
@@ -408,6 +410,7 @@ impl BattleWorld {
                 is_enemy,
                 element,
                 base_elem_dmg_boost,
+                base_elem_dmg_boosts,
                 use_snapshot_entity: true,
                 atk,
                 base_atk,
@@ -434,6 +437,7 @@ impl BattleWorld {
                 is_enemy,
                 element,
                 base_elem_dmg_boost,
+                base_elem_dmg_boosts,
                 use_snapshot_entity: false,
                 atk: ent_base_atk,
                 base_atk,

@@ -852,13 +852,10 @@ fn apply_pre_battle_panel(ent: &mut Entity, panel: &PreBattlePanelStats) {
         ent.base_dmg_boost = v;
     }
 
-    let elem_key = match ent.element.as_str() {
-        "Lightning" => "Thunder",
-        other => other,
-    };
-    let elem_prop = format!("{elem_key}AddedRatio");
-    if let Some(v) = panel.get(&elem_prop) {
-        ent.base_elem_dmg_boost = v;
+    for (prop, elem) in crate::entity::STATIC_ELEM_DMG_PROPS {
+        if let Some(v) = panel.get(prop) {
+            ent.set_base_elem_dmg_boost(elem, v);
+        }
     }
     if let Some(v) = panel.get("MaxSP").or_else(|| panel.get("MaxSpecialSP")) {
         if v > 0.0 {
@@ -3997,5 +3994,24 @@ mod tests {
         }
         assert_eq!(world.entity_dynamic_value("Hero", h_counter), 0.0);
         assert_eq!(world.entity_dynamic_value("Hero", h_signed), -1.0);
+    }
+
+    #[test]
+    fn apply_pre_battle_panel_preserves_all_seven_elem_boosts() {
+        let mut ent = Entity::new(EntityId(1), "Hero", 100.0, 1000.0, false);
+        ent.element = "Lightning".to_string();
+        let mut raw = FxHashMap::default();
+        raw.insert("AllDamageTypeAddedRatio".to_string(), 0.24);
+        raw.insert("ThunderAddedRatio".to_string(), 0.3888);
+        raw.insert("WindAddedRatio".to_string(), 0.10);
+        raw.insert("QuantumAddedRatio".to_string(), 0.12);
+        apply_pre_battle_panel(&mut ent, &PreBattlePanelStats::from_map(raw));
+
+        assert!((ent.base_dmg_boost - 0.24).abs() < 1e-12);
+        assert!((ent.base_elem_dmg_boost - 0.3888).abs() < 1e-12);
+        assert!((ent.base_elem_dmg_boost_for("Lightning") - 0.3888).abs() < 1e-12);
+        assert!((ent.base_elem_dmg_boost_for("Wind") - 0.10).abs() < 1e-12);
+        assert!((ent.base_elem_dmg_boost_for("Quantum") - 0.12).abs() < 1e-12);
+        assert_eq!(ent.base_elem_dmg_boost_for("Fire"), 0.0);
     }
 }

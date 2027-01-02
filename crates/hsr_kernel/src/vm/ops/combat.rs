@@ -2026,27 +2026,10 @@ impl BattleWorld {
         } else {
             None
         };
-        let (attacker_level, attacker_is_enemy, elem_dmg_boost) = if let Some(e) = live_prop_ent
-        {
-            let edb = if elem.is_empty()
-                || e.element.is_empty()
-                || normalize_element(&e.element) == elem
-            {
-                e.base_elem_dmg_boost
-            } else {
-                0.0
-            };
-            (e.level, e.is_enemy, edb)
+        let (attacker_level, attacker_is_enemy, elem_dmg_boost) = if let Some(e) = live_prop_ent {
+            (e.level, e.is_enemy, e.base_elem_dmg_boost_for(elem))
         } else if let Some(snap) = caster_snap.as_ref() {
-            let edb = if elem.is_empty()
-                || snap.element.is_empty()
-                || normalize_element(&snap.element) == elem
-            {
-                snap.base_elem_dmg_boost
-            } else {
-                0.0
-            };
-            (snap.level, snap.is_enemy, edb)
+            (snap.level, snap.is_enemy, snap.base_elem_dmg_boost_for(elem))
         } else {
             (80, false, 0.0)
         };
